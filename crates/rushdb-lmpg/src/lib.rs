@@ -1307,7 +1307,34 @@ impl Lmpg {
         mut tx: BatchTx,
         expected_commit_index: u64,
     ) -> Result<CommittedBatch, LmpgError> {
-        self.run_batch_keyed_gen_version(Uuid::now_v7(), &mut tx, None, Some(expected_commit_index))
+        self.run_batch_keyed_gen_version(
+            Uuid::now_v7(),
+            &mut tx,
+            None,
+            Some((expected_commit_index, None)),
+        )
+    }
+
+    /// Commit a batch planned at `expected_commit_index` only if no later
+    /// commit wrote a key in `reads`, the keys and ranges its planning read
+    /// (recorded by a [`rushdb_storage::ReadRecorder`]). Writes the batch did
+    /// not depend on, to this tenant or any other, do not refuse it.
+    ///
+    /// # Errors
+    /// Returns [`LmpgError`] if planning fails, authorization is denied, a
+    /// later commit wrote what the batch read, or the commit conflicts.
+    pub fn run_batch_at_version_with_reads(
+        &self,
+        mut tx: BatchTx,
+        expected_commit_index: u64,
+        reads: rushdb_storage::DependencySet,
+    ) -> Result<CommittedBatch, LmpgError> {
+        self.run_batch_keyed_gen_version(
+            Uuid::now_v7(),
+            &mut tx,
+            None,
+            Some((expected_commit_index, Some(reads))),
+        )
     }
 
     /// Run a batch under a caller-chosen commit key so retries discover the
@@ -1344,17 +1371,21 @@ impl Lmpg {
         commit_key: Uuid,
         tx: &mut BatchTx,
         expected_generation: Option<u64>,
-        expected_commit_index: Option<u64>,
+        expected_commit_index: Option<(u64, Option<rushdb_storage::DependencySet>)>,
     ) -> Result<CommittedBatch, LmpgError> {
         let tenant = self.tenant;
         let build = self.batch_build(std::mem::take(&mut tx.ops), expected_generation);
         // A batch planned at a snapshot (query-language writes) commits only
-        // if no later commit wrote this tenant's keys; other tenants' commits
-        // do not invalidate it.
+        // if no later commit wrote what it read: the recorded reads when the
+        // caller has them, otherwise any key of this tenant. Other tenants'
+        // commits never invalidate it.
         let outcome = match expected_commit_index {
-            Some(snapshot) => {
-                let mut deps = rushdb_storage::DependencySet::default();
-                deps.record_prefix(&rushdb_types::keys::tenant_prefix(tenant));
+            Some((snapshot, reads)) => {
+                let deps = reads.unwrap_or_else(|| {
+                    let mut deps = rushdb_storage::DependencySet::default();
+                    deps.record_prefix(&rushdb_types::keys::tenant_prefix(tenant));
+                    deps
+                });
                 match self.store.commit_for_tenant_since(
                     &self.tenant,
                     commit_key,
@@ -1371,7 +1402,10 @@ impl Lmpg {
                         commit_index,
                     }) => {
                         return Err(LmpgError::WriteConflict(format!(
-                            "conflict history for commit {commit_index} is gone"
+                            "{}: this request started too long ago to check what \
+                             changed since (commit {commit_index}); nothing was \
+                             written, retry the request",
+                            rushdb_storage::SERIALIZABLE_CONFLICT
                         )));
                     }
                     other => other,

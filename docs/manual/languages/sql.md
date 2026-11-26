@@ -294,11 +294,18 @@ How DML is applied:
    target table.
 2. RushDB compares the result with the original rows by `__id` and builds
    one change set (records created, fields changed, records deleted).
-3. The change set is published as one atomic commit, but only if the tenant
-   has not changed since the statement's snapshot. Otherwise the statement
-   fails and nothing is published. Retry it. Because of this check, DML is
-   best suited to moderate write rates; for high-throughput loads, batch
-   rows into fewer statements or use the native ingest and write operations.
+3. The change set is published as one atomic commit, but only if no commit
+   after the statement's snapshot wrote what the statement read: the rows it
+   read, the index or label ranges it scanned (so a row that would now match
+   its `WHERE` counts too), and the records it changes. Otherwise the
+   statement fails with `write_conflict` and nothing is published. Retry it.
+   Writes to other labels, and to rows of the same label the statement
+   neither read nor scanned past, do not refuse it. A statement that reads
+   `pg_catalog`, `information_schema` or `text_search` depends on the whole
+   tenant: any commit after its snapshot refuses it. (Before 3.0.16 every
+   DML statement depended on the whole tenant.) For high-throughput loads,
+   batch rows into fewer statements or use the native ingest and write
+   operations.
 
 Rules:
 
@@ -409,7 +416,7 @@ with `unauthorized`.
 | Cancelled or deadline elapsed | `cancelled` | `57014` |
 | Syntax error, a statement that does not plan (ambiguous name, operand types that do not combine), or DML sent through `query.statement` | `invalid_request` | `42601` |
 | A filter without a usable index over more records than the server's or the request's unindexed-walk limit | `invalid_request` | `42601` |
-| A DML statement lost to another write to the same tenant after its snapshot (retry it) | `write_conflict` | `40001` |
+| A DML statement whose reads another commit changed after its snapshot (retry it) | `write_conflict` | `40001` |
 | Other failures | `execution_failed` | `XX000` |
 
 ## Not supported

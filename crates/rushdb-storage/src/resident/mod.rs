@@ -290,11 +290,13 @@ impl<R: Resident> Layer<R> {
     }
 
     /// The entry for `key`, if it holds for a reader at `view`: no write to
-    /// its deps since it was made, and the view includes its version.
+    /// its deps since it was made, and the view includes its version. A view
+    /// that records its reads always misses: an entry's answer is not
+    /// described as keys, so the reader computes it from storage, where every
+    /// read is recorded.
     #[must_use]
     pub fn get(self: &Arc<Self>, key: &R::Key, view: &ReadView) -> Option<Arc<R::Value>> {
-        let found = self
-            .enabled()
+        let found = (self.enabled() && !view.records_reads())
             .then(|| self.lookup(key, view.commit_index()))
             .flatten();
         let Some((value, version)) = found else {
@@ -337,7 +339,8 @@ impl<R: Resident> Layer<R> {
     /// Keep `value`, computed by a reader at `view`, without a rebuild. Not
     /// kept when a dep was written after the view's snapshot.
     pub fn offer(&self, key: R::Key, view: &ReadView, value: Arc<R::Value>) {
-        if !self.enabled() {
+        // A recording view would record the deps lookup as its own reads.
+        if !self.enabled() || view.records_reads() {
             return;
         }
         let Ok(deps) = self.resident.deps(&key, view) else {
@@ -378,7 +381,7 @@ impl<R: Resident> Layer<R> {
     /// (the cost of one build), the entry is built in the background at a
     /// fresh view; the reader keeps its storage answer.
     pub fn rent(self: &Arc<Self>, key: &R::Key, view: &ReadView, rows: u64, build_rows: u64) {
-        if !self.enabled() || self.shared.store.get().is_none() {
+        if !self.enabled() || view.records_reads() || self.shared.store.get().is_none() {
             return;
         }
         // Already resident for this reader: nothing to pay for.

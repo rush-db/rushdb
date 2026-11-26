@@ -42,6 +42,7 @@ pub mod parallel;
 mod persist;
 mod phase;
 mod publish;
+mod read_recorder;
 mod read_view;
 mod receipt;
 mod redb_backend;
@@ -64,6 +65,7 @@ pub use observability::{
     WRITER_HOLD_BOUNDS,
 };
 pub use overlay_view::OverlayView;
+pub use read_recorder::{PlanningGuard, ReadRecorder};
 pub use read_view::{
     ReadCancellation, ReadLimits, ReadPin, ReadView, ScanBatch, ScanBounds, ScanCursor,
     ScanDirection, ScanProjection, ScanRow,

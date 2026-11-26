@@ -8,11 +8,21 @@
 //! the indexes like any `SELECT`, and only the touched rows are decoded. The
 //! implied record writes are committed atomically at the snapshot version, as
 //! before; their size (not the label's) is charged to the request budget.
+//!
+//! The statement reads through a recording view, so its commit is refused
+//! only when a later commit wrote a key or range the statement read (its
+//! rows, the index or label ranges it scanned, the definitions it resolved).
+//! A read that is not described as keys (a `text_search` call) widens that to
+//! every key of the tenant, which is how every DML statement conflicted
+//! before 3.0.16.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::datasource::source_as_provider;
+use datafusion::logical_expr::LogicalPlan;
 use datafusion::sql::parser::{DFParser, Statement as DFStatement};
 use datafusion::sql::sqlparser::ast::{
     AssignmentTarget, Expr, FromTable, Ident, ObjectName, SetExpr, Statement, TableFactor,
@@ -22,11 +32,13 @@ use datafusion::sql::sqlparser::dialect::PostgreSqlDialect;
 use futures::StreamExt;
 use rushdb_lmpg::reader::try_access as access;
 use rushdb_lmpg::{BatchOp, BatchTx, FieldChange, Lmpg, RecordRef};
-use rushdb_storage::ReadView;
+use rushdb_storage::{ReadRecorder, ReadView};
 use rushdb_textsearch::TextIndexes;
 use rushdb_types::value::ID_FIELD;
 use serde_json::Value as Json;
 
+use crate::edge_provider::EdgeTable;
+use crate::scan_provider::LabelTable;
 use crate::{
     append_batch_rows_with_budget, bind_parameters, canonical_uuid, context_in_view,
     planning_error, with_table_hint, Row, SqlError, SqlMutationResult,
@@ -505,6 +517,27 @@ impl Writes<'_> {
     }
 }
 
+/// Whether every table `plan` reads (subqueries included) is a label or edge
+/// table, whose rows are read through the statement's recording view when
+/// the plan runs. Any other table was filled while planning.
+fn reads_only_recorded_tables(plan: &LogicalPlan) -> bool {
+    let mut recorded = true;
+    let _ = plan.apply_with_subqueries(|node| {
+        if let LogicalPlan::TableScan(scan) = node {
+            let known = source_as_provider(&scan.source).is_ok_and(|provider| {
+                provider.downcast_ref::<LabelTable>().is_some()
+                    || provider.downcast_ref::<EdgeTable>().is_some()
+            });
+            if !known {
+                recorded = false;
+                return Ok(TreeNodeRecursion::Stop);
+            }
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    recorded
+}
+
 /// Execute one DML statement against a pinned view (see the module docs).
 ///
 /// # Errors
@@ -520,6 +553,13 @@ pub(crate) async fn execute(
 ) -> Result<SqlMutationResult, SqlError> {
     let plan = plan(sql)?;
     let snapshot_version = snapshot.commit_index();
+    let reads = Arc::new(ReadRecorder::new(&rushdb_types::keys::tenant_prefix(
+        lmpg.tenant,
+    )));
+    let snapshot = snapshot.recording(Arc::clone(&reads));
+    // Resolving the target and planning read catalogs and statistics; the
+    // rows are read, recorded, when the plan runs.
+    let planning = reads.planning();
     let label = target_label(lmpg, &snapshot, &plan.target)?;
     let context = context_in_view(lmpg, &snapshot, text)?;
     // The target's schema, when the table exists (an INSERT may create the
@@ -573,9 +613,18 @@ pub(crate) async fn execute(
             "INSERT source columns must have distinct names",
         ));
     }
-    let mut stream = dataframe
-        .execute_stream()
+    if !reads_only_recorded_tables(dataframe.logical_plan()) {
+        // A table built while planning (pg_catalog, information_schema, a
+        // text search's hits) holds answers no recorded key describes.
+        snapshot.record_opaque_read();
+    }
+    let task = Arc::new(dataframe.task_ctx());
+    let physical = dataframe
+        .create_physical_plan()
         .await
+        .map_err(|error| context.stream_error(&error))?;
+    drop(planning);
+    let mut stream = datafusion::physical_plan::execute_stream(physical, task)
         .map_err(|error| context.stream_error(&error))?;
     let mut writes = Writes {
         lmpg,
@@ -604,7 +653,7 @@ pub(crate) async fn execute(
     let commit_index = if writes.batch.ops.is_empty() {
         snapshot_version
     } else {
-        lmpg.run_batch_at_version(writes.batch, snapshot_version)
+        lmpg.run_batch_at_version_with_reads(writes.batch, snapshot_version, reads.dependencies())
             .map_err(|error| match error {
                 rushdb_lmpg::LmpgError::WriteConflict(reason) => SqlError::WriteConflict(reason),
                 other => SqlError::Commit(other.to_string()),

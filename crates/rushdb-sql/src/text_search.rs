@@ -101,6 +101,10 @@ impl TableFunctionImpl for TextSearchFunction {
         let Some(text) = &self.text else {
             return failed("text_search is unavailable in this context".into());
         };
+        // The index answers from its own segments, not from keys a commit
+        // can be checked against: a statement that searches depends on all
+        // of its tenant's data.
+        self.snapshot.record_opaque_read();
         let found = text
             .search(
                 self.tenant,
