@@ -13,7 +13,7 @@ On HTTP a protocol error has this shape:
   "protocolVersion": 1,
   "error": {
     "code": "write_conflict",
-    "message": "serializable_conflict on write at ci 4812",
+    "message": "serializable_conflict: another write changed data this request read after it started (commit 4812); nothing was written, retry the request",
     "retryable": true
   }
 }

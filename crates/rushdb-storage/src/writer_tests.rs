@@ -306,10 +306,16 @@ fn actual_write_summaries_detect_conflicts_without_reexpansion() {
     let mut deps = DependencySet::default();
     deps.record(b"a".to_vec(), b"a".to_vec());
     let next = Uuid::new_v4();
-    assert!(matches!(
-        store.commit_serializable(next, 0, deps, |_| Ok((batch(next), ()))),
-        Ok(CommitOutcome::Conflicted(_))
-    ));
+    let Ok(CommitOutcome::Conflicted(reason)) =
+        store.commit_serializable(next, 0, deps, |_| Ok((batch(next), ())))
+    else {
+        panic!("a read of `a` written after the snapshot conflicts");
+    };
+    // The token leads (error mapping and retries match on it); the rest says
+    // what happened and that retrying is the remedy.
+    assert!(reason.starts_with(crate::SERIALIZABLE_CONFLICT), "{reason}");
+    assert!(reason.contains("(commit 1)"), "{reason}");
+    assert!(reason.ends_with("retry the request"), "{reason}");
     assert_eq!(expansions.load(Ordering::SeqCst), 1);
     assert_eq!(
         store.try_outcome_for(next).unwrap(),

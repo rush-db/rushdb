@@ -347,8 +347,9 @@ impl Store {
             }
             if let Some(probe) = self.first_conflict_since(state, snapshot_ci, deps)? {
                 self.record_aborted_outcome_admitted(commit_key)?;
-                return Ok(CommitOutcome::Conflicted(format!(
-                    "{SERIALIZABLE_CONFLICT} on write at ci {probe}"
+                return Ok(CommitOutcome::Conflicted(crate::conflict_reason(
+                    SERIALIZABLE_CONFLICT,
+                    probe,
                 )));
             }
         }
@@ -689,8 +690,9 @@ impl Store {
                 // outcome is keyed by the commit key, so the contiguous
                 // publisher never has to fill a hole for it.
                 self.record_outcome_locked(commit_key, OutcomeStatus::Aborted, 0)?;
-                return Ok(CommitOutcome::Conflicted(format!(
-                    "{SERIALIZABLE_CONFLICT} on write at ci {probe}"
+                return Ok(CommitOutcome::Conflicted(crate::conflict_reason(
+                    SERIALIZABLE_CONFLICT,
+                    probe,
                 )));
             }
 
@@ -1137,8 +1139,9 @@ impl Store {
             }
             if let Some(probe) = conflicted {
                 self.record_outcome_locked(commit_key, OutcomeStatus::Aborted, 0)?;
-                return Err(StorageError::Builder(format!(
-                    "transaction_conflict on write at ci {probe}"
+                return Err(StorageError::Builder(crate::conflict_reason(
+                    crate::TRANSACTION_CONFLICT,
+                    probe,
                 )));
             }
             for pc in &tx.preconditions {
