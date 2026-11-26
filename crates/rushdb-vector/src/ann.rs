@@ -1150,6 +1150,28 @@ impl VectorEngine {
     /// Returns an error string when the snapshot, alias lookup, provider
     /// build, manifest commit, or ANN cache lock fails.
     pub fn build_ann(&self, space_alias: &str) -> Result<AnnGeneration, String> {
+        self.assemble_and_publish(space_alias, false)
+    }
+
+    /// Like [`Self::build_ann`], but reopens the space's persisted segments
+    /// first and builds only the bindings none of them covers: a segment
+    /// entry whose binding was retired, rebound or changed (slot and value
+    /// hash compared) is dropped from it, so the generation is the same as a
+    /// full rebuild's at the cost of the changed bindings alone. Used after
+    /// a revalidation, which retires stale bindings and changes little else.
+    ///
+    /// # Errors
+    ///
+    /// The same as [`Self::build_ann`].
+    pub fn refresh_ann(&self, space_alias: &str) -> Result<AnnGeneration, String> {
+        self.assemble_and_publish(space_alias, true)
+    }
+
+    fn assemble_and_publish(
+        &self,
+        space_alias: &str,
+        reopen: bool,
+    ) -> Result<AnnGeneration, String> {
         let snap = self.snapshot().map_err(|e| e.to_string())?;
         let space = self
             .lookup_space_in_view(&snap, space_alias)
@@ -1159,7 +1181,7 @@ impl VectorEngine {
         let (_, version) =
             space_version(&snap, self.tenant(), space.space_id).map_err(|e| e.to_string())?;
         let (generation, backing, reservation) = self
-            .assemble(&snap, &space, false, None)
+            .assemble(&snap, &space, reopen, None)
             .map_err(|error| match error {
                 VectorError::AnnBudget(reason) => format!("ANN build memory budget: {reason}"),
                 other => other.to_string(),

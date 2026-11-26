@@ -129,6 +129,55 @@ fn dropping_a_space_removes_its_persisted_segments() {
 }
 
 #[test]
+fn a_refresh_reopens_persisted_segments_and_indexes_only_new_bindings() {
+    let dir = tempfile::tempdir().unwrap();
+    let lmpg = Arc::new(Lmpg::new(
+        Arc::new(Store::new_in_memory()),
+        TenantId::from_ordinal(75),
+    ));
+    let engine = VectorEngine::new(Arc::clone(&lmpg)).with_segments_dir(dir.path().to_path_buf());
+    let (_, space, _) = fixture(&engine, "refresh");
+    assert_eq!(engine.build_ann("refresh").unwrap().entries.len(), 1);
+    let space_dir = dir.path().join(format!("space-{}", space.space_id));
+    let built = segment_files(&space_dir);
+    assert!(!built.is_empty(), "the build persisted");
+
+    let other = engine
+        .lmpg
+        .create_record(
+            "Doc",
+            None,
+            vec![("name".into(), FieldChange::Set(json!("later")))],
+        )
+        .unwrap();
+    engine
+        .bind_external(
+            "refresh",
+            SourceRef {
+                kind: OwnerKind::Record,
+                owner_ord: other.ordinal,
+                pid: 0,
+                elem: 0,
+            },
+            &[0., 1.],
+        )
+        .unwrap();
+    let refreshed = engine.refresh_ann("refresh").unwrap();
+    assert_eq!(refreshed.entries.len(), 2, "the new binding is indexed");
+    // The segment built before is reopened and kept, not rebuilt.
+    let after = segment_files(&space_dir);
+    assert!(
+        built.iter().all(|name| after.contains(name)),
+        "{built:?} -> {after:?}"
+    );
+    // Same entries as a full rebuild.
+    assert_eq!(
+        engine.build_ann("refresh").unwrap().entries.len(),
+        refreshed.entries.len()
+    );
+}
+
+#[test]
 fn cached_ann_generation_releases_shared_reservation_on_engine_drop() {
     // A built `usearch` index's real measured memory
     // (`FrozenSegment::measured_bytes`) carries a large, roughly

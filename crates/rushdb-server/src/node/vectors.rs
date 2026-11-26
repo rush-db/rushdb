@@ -316,9 +316,10 @@ impl RequestScope<'_> {
         // operation after the binding statuses have already been committed, and
         // the index is rebuilt lazily on the next ANN search. Surface the
         // failure in the response instead of returning an error over a partial
-        // mutation.
+        // mutation. The persisted segments are reopened, so only bindings the
+        // revalidation changed are indexed again.
         let (stale, retired) = vectors.revalidate_bindings(id).map_err(|e| e.to_string())?;
-        let (ann_entries, ann_rebuild_error) = match vectors.build_ann(id) {
+        let (ann_entries, ann_rebuild_error) = match vectors.refresh_ann(id) {
             Ok(generation) => (Some(generation.entries.len()), None),
             Err(error) => (None, Some(error)),
         };
