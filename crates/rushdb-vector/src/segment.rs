@@ -115,12 +115,14 @@ impl GraphScalar {
     }
 
     /// How many candidates a search of breadth `ef` for `k` gathers: an
-    /// I8 graph walks an eighth wider, so a requested `ef` keeps at least
-    /// the recall it had on an F16 graph.
+    /// I8 graph walks at least 16 candidates and a quarter wider, so a
+    /// requested `ef` keeps at least the recall it had on an F16 graph:
+    /// small breadths lose the most to 8-bit distances (an eighth wider was
+    /// 0.822 against 0.853 at ef 16, two candidates more).
     pub(crate) fn breadth(self, k: usize, ef: usize) -> usize {
         match self {
             Self::F16 => k.max(ef),
-            Self::I8 => k.max(ef.saturating_add(ef / 8)),
+            Self::I8 => k.max(ef.saturating_add(16).max(ef.saturating_add(ef.div_ceil(4)))),
         }
     }
 }
@@ -1732,6 +1734,23 @@ mod tests {
     /// fewer nodes, a larger one more, each counted by the filter the walk
     /// consults for every candidate it considers.
     #[test]
+    fn an_i8_graph_walks_at_least_16_and_a_quarter_wider() {
+        for (ef, i8) in [
+            (1, 17),
+            (16, 32),
+            (32, 48),
+            (64, 80),
+            (128, 160),
+            (256, 320),
+        ] {
+            assert_eq!(GraphScalar::I8.breadth(1, ef), i8, "ef {ef}");
+            assert_eq!(GraphScalar::F16.breadth(1, ef), ef, "ef {ef}");
+        }
+        // `k` above the breadth still gathers `k`.
+        assert_eq!(GraphScalar::I8.breadth(500, 128), 500);
+    }
+
+    #[test]
     fn the_walk_follows_the_requested_ef() {
         let vectors = noise(4_000, 16, 7);
         let frozen = FrozenSegment::build_in_memory(
@@ -1763,7 +1782,7 @@ mod tests {
 
     /// The default `ef` (128) walks exactly what a search did when the
     /// breadth was fixed when the index was opened: 128 on an F16 graph,
-    /// an eighth wider on an I8 one.
+    /// [`GraphScalar::breadth`]'s wider walk on an I8 one.
     #[test]
     fn the_default_ef_walks_as_the_fixed_breadth_did() {
         let vectors = noise(4_000, 16, 11);
