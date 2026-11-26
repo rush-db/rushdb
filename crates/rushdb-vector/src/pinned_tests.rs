@@ -1972,6 +1972,60 @@ fn a_search_never_builds_more_than_a_tail_of_the_index() {
 }
 
 #[test]
+fn owner_sets_on_either_side_of_the_pool_threshold_rank_like_a_filter() {
+    // Below MIN_POOLED_OWNERS the owners are scored in one part on the
+    // calling thread, above it in parts on the pool: same top k either way.
+    let engine = VectorEngine::new(Arc::new(Lmpg::new(
+        Arc::new(Store::new_in_memory()),
+        TenantId::from_ordinal(84),
+    )));
+    let count = crate::exact::MIN_POOLED_OWNERS * 2 + 200;
+    bind_many(&engine, "pooled", 3, count);
+    let snap = engine.snapshot().unwrap();
+    let space = engine
+        .lookup_space_in_view(&snap, "pooled")
+        .unwrap()
+        .unwrap();
+    let all: Vec<u64> = engine
+        .search_exact_in_view(&snap, &space, &[1., 2., 3.], count, Candidates::All)
+        .unwrap()
+        .into_iter()
+        .map(|hit| hit.source.owner_ord)
+        .collect();
+    let below: roaring::RoaringTreemap = all
+        .iter()
+        .copied()
+        .take(crate::exact::MIN_POOLED_OWNERS - 1)
+        .collect();
+    let above: roaring::RoaringTreemap = all
+        .iter()
+        .copied()
+        .take(crate::exact::MIN_POOLED_OWNERS * 2)
+        .collect();
+    for owners in [&below, &above] {
+        let ranked = |candidates| {
+            engine
+                .search_exact_in_view(&snap, &space, &[1., 2., 3.], 20, candidates)
+                .unwrap()
+                .iter()
+                .map(|hit| (hit.source.owner_ord, hit.score.to_bits()))
+                .collect::<Vec<_>>()
+        };
+        let by_owner = ranked(Candidates::Owners {
+            kind: OwnerKind::Record,
+            ords: owners,
+        });
+        assert_eq!(by_owner.len(), 20);
+        assert_eq!(
+            by_owner,
+            ranked(Candidates::Check(
+                &|source| owners.contains(source.owner_ord)
+            ))
+        );
+    }
+}
+
+#[test]
 fn an_owner_set_answers_exact_search_like_a_filter_by_seek_or_by_scan() {
     // Below the space size the owner set is answered one owner prefix at a
     // time; above it (owners without a binding) by one scan of the space.
