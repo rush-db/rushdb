@@ -542,10 +542,11 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(10), jobs.drain())
             .await
             .expect("every loop ends once stopped");
-        // A stopped job steps no more.
+        // A stopped job steps no more: its loop has ended, so new work and
+        // a wake reach nothing.
+        assert!(jobs.finished());
         probe.pending.store(1, Ordering::SeqCst);
         notify.notify_one();
-        tokio::time::sleep(Duration::from_millis(20)).await;
         assert_eq!(probe.done.load(Ordering::SeqCst), 55);
     }
 
