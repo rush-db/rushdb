@@ -98,9 +98,8 @@ fn append_bounded_json_response(
     value: serde_json::Value,
     limit: usize,
 ) -> Result<(), String> {
-    let bytes =
-        serde_json::to_vec(&value).map_err(|error| format!("encode response row: {error}"))?;
-    let next = encoded_bytes.saturating_add(bytes.len());
+    let bytes = encoded_len(&value).map_err(|error| format!("encode response row: {error}"))?;
+    let next = encoded_bytes.saturating_add(bytes);
     if next > limit {
         return Err(format!(
             "response exceeds configured byte limit ({next} > {limit})"
@@ -109,6 +108,23 @@ fn append_bounded_json_response(
     *encoded_bytes = next;
     values.push(value);
     Ok(())
+}
+
+/// The length of `value`'s JSON encoding, counted without building it.
+fn encoded_len(value: &serde_json::Value) -> serde_json::Result<usize> {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, value)?;
+    Ok(count.0)
 }
 
 pub fn hex_simple(id: &[u8; 16]) -> String {
