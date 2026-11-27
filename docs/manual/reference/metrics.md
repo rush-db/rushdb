@@ -85,6 +85,12 @@ Bolt, and `pgwire.execute` for PostgreSQL wire.
 | `rushdb_receipts_swept` | gauge | — | Retry receipts removed after the idempotency window. |
 | `rushdb_gc_tick_seconds` | histogram | — | Duration of one maintenance tick (GC, retention, checkpoint). |
 | `rushdb_maintenance_step_seconds` | histogram | `step` | Duration of one step of a maintenance tick: `read_pins`, `vector_segments`, `housekeeping`, `history_gc`, `retention`, `receipts`, `vector_slots`, `checkpoint`. |
+| `rushdb_job_steps_total` | counter | `job` | Steps run by a background job (`history-gc`, `wal-archiver`, `compaction`, `storage-stats`, `memory-watchdog`, and others). |
+| `rushdb_job_failures_total` | counter | `job` | Steps of a background job that failed and were retried. |
+| `rushdb_job_consecutive_failures` | gauge | `job` | Steps failed in a row since the job's last success. |
+| `rushdb_job_failing_seconds` | gauge | `job` | How long the job has been failing without a success (0: its last step succeeded). |
+| `rushdb_job_last_success_timestamp_seconds` | gauge | `job` | Unix time of the job's last successful step (0: none yet). |
+| `rushdb_job_last_step_seconds` | gauge | `job` | How long the job's last step took. |
 | `rushdb_retention_consumers` | gauge | — | Active retention consumers (backups, WAL archive, replicas, cursors). |
 | `rushdb_retention_protected_floor` | gauge | — | Lowest commit protected by a retention consumer. |
 | `rushdb_retention_oldest_reader_commit` | gauge | — | Oldest commit pinned by a live read view (0 = none). |

@@ -53,6 +53,7 @@ pub struct Metrics {
     job_consecutive_failures: prometheus::IntGaugeVec,
     job_last_success: prometheus::GaugeVec,
     job_last_step: prometheus::GaugeVec,
+    job_failing: prometheus::GaugeVec,
     storage_admission_wait_ms: prometheus::IntCounter,
     storage_checkpoints: prometheus::IntCounter,
     storage_checkpoint_wait_ms: prometheus::IntCounter,
@@ -575,6 +576,15 @@ impl Metrics {
             &["job"],
         )
         .expect("valid Prometheus metric");
+        let job_failing = prometheus::GaugeVec::new(
+            job(
+                "rushdb_job_failing_seconds",
+                "Seconds a background job has been failing without a success (0: its last \
+                 step succeeded), by job",
+            ),
+            &["job"],
+        )
+        .expect("valid Prometheus metric");
         let storage_admission_wait_ms = prometheus::IntCounter::new(
             "rushdb_storage_admission_wait_ms_total",
             "Cumulative milliseconds spent waiting for storage admission",
@@ -778,6 +788,7 @@ impl Metrics {
             Box::new(job_consecutive_failures.clone()),
             Box::new(job_last_success.clone()),
             Box::new(job_last_step.clone()),
+            Box::new(job_failing.clone()),
             Box::new(storage_admission_wait_ms.clone()),
             Box::new(storage_checkpoints.clone()),
             Box::new(storage_checkpoint_wait_ms.clone()),
@@ -864,6 +875,7 @@ impl Metrics {
             job_consecutive_failures,
             job_last_success,
             job_last_step,
+            job_failing,
             storage_admission_wait_ms,
             storage_checkpoints,
             storage_checkpoint_wait_ms,
@@ -1135,6 +1147,9 @@ impl Metrics {
             self.job_last_step
                 .with_label_values(&name)
                 .set(job.last_step_us as f64 / 1e6);
+            self.job_failing
+                .with_label_values(&name)
+                .set(job.failing_for.unwrap_or_default().as_secs_f64());
         }
     }
 }
