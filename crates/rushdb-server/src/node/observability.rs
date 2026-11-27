@@ -132,6 +132,9 @@ impl Node {
         });
         self.metrics
             .observe_residency(self.residency.len(), self.residency.resident_bytes());
+        if let Some(jobs) = self.jobs() {
+            self.metrics.observe_jobs(&jobs.snapshot());
+        }
         self.metrics.render(
             &self.store,
             &text_metric,

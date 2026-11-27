@@ -20,6 +20,7 @@ pub use dependency_set::{DependencyIndex, DependencySet};
 pub use transaction_view::Txn;
 use transaction_view::TxnBase;
 mod commit;
+pub use commit::SERIALIZABLE_CONFLICT;
 mod copy_on_write;
 pub use copy_on_write::CopyOnWrite;
 mod conflict_window;
@@ -318,24 +319,6 @@ impl Op {
             Op::Del(k) | Op::Purge(k) => k.len(),
         }
     }
-}
-
-/// Reason prefix of a [`CommitOutcome::Conflicted`] caused by a read
-/// dependency that a later commit wrote (first-committer-wins).
-pub const SERIALIZABLE_CONFLICT: &str = "serializable_conflict";
-
-/// Reason prefix of a cross-request transaction refused at commit because a
-/// later commit wrote what it read or also wrote.
-pub const TRANSACTION_CONFLICT: &str = "transaction_conflict";
-
-/// The reason a commit refused for a conflict carries: `token` first (the
-/// error mapping and retry loops match on it), then what happened in words.
-/// `probe` is the first later commit that wrote what this one read.
-pub(crate) fn conflict_reason(token: &str, probe: u64) -> String {
-    format!(
-        "{token}: another write changed data this request read after it \
-         started (commit {probe}); nothing was written, retry the request"
-    )
 }
 
 /// Prepared metadata for one admitted command. The publisher keeps this

@@ -20,7 +20,7 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::datasource::source_as_provider;
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::sql::parser::{DFParser, Statement as DFStatement};
@@ -538,6 +538,44 @@ fn reads_only_recorded_tables(plan: &LogicalPlan) -> bool {
     recorded
 }
 
+/// The columns an INSERT without a column list writes, and the declared
+/// type of each target column, from the target table's schema when the
+/// table exists (an INSERT may create the label).
+async fn target_columns(
+    context: &datafusion::prelude::SessionContext,
+    plan: &DmlPlan,
+) -> Result<
+    (
+        Vec<String>,
+        std::collections::HashMap<String, rushdb_types::model::LogicalType>,
+    ),
+    SqlError,
+> {
+    let all_columns = plan.kind == DmlKind::Insert && plan.columns.is_empty();
+    Ok(match context.table_provider(plan.target.as_str()).await {
+        Ok(provider) => {
+            let schema = provider.schema();
+            let insert_columns = if all_columns {
+                schema
+                    .fields()
+                    .iter()
+                    .map(|field| field.name().clone())
+                    .collect()
+            } else {
+                plan.columns.clone()
+            };
+            let targets = schema
+                .fields()
+                .iter()
+                .filter_map(|field| Some((field.name().clone(), crate::column_type(field)?)))
+                .collect();
+            (insert_columns, targets)
+        }
+        Err(error) if all_columns => return Err(planning_error(error)),
+        Err(_) => (plan.columns.clone(), std::collections::HashMap::new()),
+    })
+}
+
 /// Execute one DML statement against a pinned view (see the module docs).
 ///
 /// # Errors
@@ -562,32 +600,7 @@ pub(crate) async fn execute(
     let planning = reads.planning();
     let label = target_label(lmpg, &snapshot, &plan.target)?;
     let context = context_in_view(lmpg, &snapshot, text)?;
-    // The target's schema, when the table exists (an INSERT may create the
-    // label).
-    let target = context.context.table_provider(plan.target.as_str()).await;
-    let all_columns = plan.kind == DmlKind::Insert && plan.columns.is_empty();
-    let (insert_columns, targets) = match target {
-        Ok(provider) => {
-            let schema = provider.schema();
-            let insert_columns = if all_columns {
-                schema
-                    .fields()
-                    .iter()
-                    .map(|field| field.name().clone())
-                    .collect()
-            } else {
-                plan.columns.clone()
-            };
-            let targets: std::collections::HashMap<_, _> = schema
-                .fields()
-                .iter()
-                .filter_map(|field| Some((field.name().clone(), crate::column_type(field)?)))
-                .collect();
-            (insert_columns, targets)
-        }
-        Err(error) if all_columns => return Err(planning_error(error)),
-        Err(_) => (plan.columns.clone(), std::collections::HashMap::new()),
-    };
+    let (insert_columns, targets) = target_columns(&context.context, &plan).await?;
     let mut dataframe = context
         .context
         .sql(&plan.query)

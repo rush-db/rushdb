@@ -281,18 +281,17 @@ fn leaf_verdicts(
             Some(Number::Float(float)) if float.is_finite() => Some(Scalar::Float64(float)),
             _ => None,
         };
-        let verdict = match (&leaf.numeric, number) {
-            (Some(kernel), Some(number)) => kernel.holds(&number),
-            _ => {
-                let code = column.code(at);
-                if let Some(verdict) = cached.get(&code) {
-                    *verdict
-                } else {
-                    let verdict =
-                        evaluate(leaf.pred, name, column.cell(at).map(|cell| cell.to_json()))?;
-                    cached.insert(code, verdict);
-                    verdict
-                }
+        let verdict = if let (Some(kernel), Some(number)) = (&leaf.numeric, number) {
+            kernel.holds(&number)
+        } else {
+            let code = column.code(at);
+            if let Some(verdict) = cached.get(&code) {
+                *verdict
+            } else {
+                let verdict =
+                    evaluate(leaf.pred, name, column.cell(at).map(|cell| cell.to_json()))?;
+                cached.insert(code, verdict);
+                verdict
             }
         };
         verdicts.push(verdict);
@@ -477,7 +476,7 @@ mod tests {
             let got = matches(&names, &columns, &filter, &|| false)
                 .unwrap()
                 .expect("every generated leaf is served");
-            for at in 0..rows {
+            for (at, &verdict) in got.iter().enumerate() {
                 let mut row = Map::new();
                 for (name, column) in names.iter().zip(&columns) {
                     if let Some(cell) = column.cell(at) {
@@ -485,7 +484,7 @@ mod tests {
                     }
                 }
                 assert_eq!(
-                    got[at],
+                    verdict,
                     reference(&filter, &row).unwrap(),
                     "seed {seed}, row {at}: {filter:?} on {row:?}"
                 );

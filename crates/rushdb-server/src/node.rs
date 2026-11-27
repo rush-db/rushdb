@@ -266,6 +266,9 @@ pub struct Node {
     /// `eventual` index takes it in milliseconds rather than at the next
     /// tick.
     index_apply_wake: std::sync::Arc<tokio::sync::Notify>,
+    /// The background jobs on the job framework, once the server started
+    /// them (reported by `/metrics` and `/ready`).
+    jobs: std::sync::OnceLock<std::sync::Arc<crate::jobs::Jobs<Node>>>,
 }
 
 impl Drop for Node {
@@ -450,12 +453,23 @@ impl Node {
         &self.maintenance_work
     }
 
-    /// The index builder's wake-up signal (see `http::spawn_index_builder`).
+    /// The index builder's wake-up signal (the `index-builder` job).
     pub(crate) fn index_build_wake(&self) -> std::sync::Arc<tokio::sync::Notify> {
         std::sync::Arc::clone(&self.index_build_wake)
     }
 
-    /// The index appliers' wake-up signal (see `http::spawn_index_applier`).
+    /// Report `jobs` (started for this node) in `/metrics` and `/ready`; the
+    /// first set started wins.
+    pub(crate) fn attach_jobs(&self, jobs: &std::sync::Arc<crate::jobs::Jobs<Node>>) {
+        let _ = self.jobs.set(std::sync::Arc::clone(jobs));
+    }
+
+    /// The background jobs started for this node, if any.
+    pub(crate) fn jobs(&self) -> Option<&std::sync::Arc<crate::jobs::Jobs<Node>>> {
+        self.jobs.get()
+    }
+
+    /// The index appliers' wake-up signal (the `index-applier` job).
     pub(crate) fn index_apply_wake(&self) -> std::sync::Arc<tokio::sync::Notify> {
         std::sync::Arc::clone(&self.index_apply_wake)
     }
@@ -675,6 +689,7 @@ impl Node {
             maintenance_work: crate::lifecycle::MaintenanceWork::default(),
             index_build_wake: std::sync::Arc::default(),
             index_apply_wake: std::sync::Arc::default(),
+            jobs: std::sync::OnceLock::new(),
         };
         // Rewrite rows earlier releases stored in an older form before any
         // reader sees them. A follower receives the leader's rewrites.

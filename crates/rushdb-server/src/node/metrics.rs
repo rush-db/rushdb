@@ -43,6 +43,13 @@ pub struct Metrics {
     phase_token_wait_seconds: prometheus::CounterVec,
     /// Where a request's time goes, by stage ([`crate::http`] names them).
     request_stages: prometheus::HistogramVec,
+    /// Background jobs ([`crate::jobs`]), by job: steps run, failed steps,
+    /// the current run of failures, the last success and step time.
+    job_steps: prometheus::IntCounterVec,
+    job_failures: prometheus::IntCounterVec,
+    job_consecutive_failures: prometheus::IntGaugeVec,
+    job_last_success: prometheus::GaugeVec,
+    job_last_step: prometheus::GaugeVec,
     storage_admission_wait_ms: prometheus::IntCounter,
     storage_checkpoints: prometheus::IntCounter,
     storage_checkpoint_wait_ms: prometheus::IntCounter,
@@ -500,6 +507,44 @@ impl Metrics {
             &["stage"],
         )
         .expect("valid Prometheus metric");
+        let job = |name: &str, help: &str| prometheus::Opts::new(name, help);
+        let job_steps = prometheus::IntCounterVec::new(
+            job("rushdb_job_steps_total", "Background job steps run, by job"),
+            &["job"],
+        )
+        .expect("valid Prometheus metric");
+        let job_failures = prometheus::IntCounterVec::new(
+            job(
+                "rushdb_job_failures_total",
+                "Background job steps that failed (and were retried), by job",
+            ),
+            &["job"],
+        )
+        .expect("valid Prometheus metric");
+        let job_consecutive_failures = prometheus::IntGaugeVec::new(
+            job(
+                "rushdb_job_consecutive_failures",
+                "Background job steps failed in a row since the last success, by job",
+            ),
+            &["job"],
+        )
+        .expect("valid Prometheus metric");
+        let job_last_success = prometheus::GaugeVec::new(
+            job(
+                "rushdb_job_last_success_timestamp_seconds",
+                "Unix time of a background job's last successful step (0: none yet), by job",
+            ),
+            &["job"],
+        )
+        .expect("valid Prometheus metric");
+        let job_last_step = prometheus::GaugeVec::new(
+            job(
+                "rushdb_job_last_step_seconds",
+                "Seconds a background job's last step took, by job",
+            ),
+            &["job"],
+        )
+        .expect("valid Prometheus metric");
         let storage_admission_wait_ms = prometheus::IntCounter::new(
             "rushdb_storage_admission_wait_ms_total",
             "Cumulative milliseconds spent waiting for storage admission",
@@ -695,6 +740,11 @@ impl Metrics {
             Box::new(phase_token_waits.clone()),
             Box::new(phase_token_wait_seconds.clone()),
             Box::new(request_stages.clone()),
+            Box::new(job_steps.clone()),
+            Box::new(job_failures.clone()),
+            Box::new(job_consecutive_failures.clone()),
+            Box::new(job_last_success.clone()),
+            Box::new(job_last_step.clone()),
             Box::new(storage_admission_wait_ms.clone()),
             Box::new(storage_checkpoints.clone()),
             Box::new(storage_checkpoint_wait_ms.clone()),
@@ -773,6 +823,11 @@ impl Metrics {
             phase_token_waits,
             phase_token_wait_seconds,
             request_stages,
+            job_steps,
+            job_failures,
+            job_consecutive_failures,
+            job_last_success,
+            job_last_step,
             storage_admission_wait_ms,
             storage_checkpoints,
             storage_checkpoint_wait_ms,
@@ -997,6 +1052,35 @@ pub(super) fn disk_free_ok(_path: &std::path::Path, _threshold_percent: u8) -> O
 
 /// Advance a counter to a cumulative total read from the engine. Totals only
 /// grow; a smaller reading (never expected) leaves the counter unchanged.
+impl Metrics {
+    /// The background jobs' state, read at this scrape.
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a timestamp in milliseconds and a step time in microseconds fit f64 \
+                  exactly for centuries"
+    )]
+    pub(super) fn observe_jobs(&self, jobs: &[crate::jobs::JobSnapshot]) {
+        let total = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
+        for job in jobs {
+            let name = [job.name];
+            advance(&self.job_steps.with_label_values(&name), total(job.steps));
+            advance(
+                &self.job_failures.with_label_values(&name),
+                total(job.failures),
+            );
+            self.job_consecutive_failures
+                .with_label_values(&name)
+                .set(total(job.consecutive_failures));
+            self.job_last_success
+                .with_label_values(&name)
+                .set(job.last_success_ms as f64 / 1e3);
+            self.job_last_step
+                .with_label_values(&name)
+                .set(job.last_step_us as f64 / 1e6);
+        }
+    }
+}
+
 fn advance(counter: &prometheus::IntCounter, total: i64) {
     let total = u64::try_from(total).unwrap_or(0);
     let current = counter.get();
