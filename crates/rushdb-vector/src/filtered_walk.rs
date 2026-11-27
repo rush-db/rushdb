@@ -12,6 +12,13 @@
 //! candidates descends them and seeds the base-layer walk near the query.
 //! Seeds the filter rejects are bridges like any other.
 //!
+//! An owner set can admit several regions of the space that lie apart
+//! (a filter correlated with the vectors), and the region nearest the
+//! unfiltered seeds can fill the walk's breadth before any other is
+//! reached. So admitted nodes sampled across the key range seed the walk
+//! too: every admitted region large enough to be sampled has an entry
+//! point, and the best-first order decides which ones are walked.
+//!
 //! Distances during the walk come from the graph's own copy of each vector
 //! (dequantized by `usearch`), so which candidates are gathered can differ
 //! from an exact scan; every gathered candidate is reranked exactly by the
@@ -26,6 +33,13 @@ use crate::kernel::PreparedQuery;
 
 /// Unfiltered candidates the upper-layer descent seeds the walk with.
 const SEEDS: usize = 16;
+
+/// Admitted nodes sampled across the key range as further seeds.
+const SAMPLED_SEEDS: usize = 32;
+
+/// Filter checks per sampled seed: the sample stops short of
+/// [`SAMPLED_SEEDS`] when the owner set is sparser than this allows.
+const SAMPLE_PROBES: usize = 64;
 
 /// Most second-hop neighbours a bridge contributes, as a multiple of its
 /// own neighbour count: bounds the work one rejected node can add.
@@ -179,6 +193,31 @@ impl Walk<'_> {
         read
     }
 
+    /// Seed the walk with admitted keys spread over `0..size`: in each of
+    /// [`SAMPLED_SEEDS`] equal stretches, the first admitted key within
+    /// [`SAMPLE_PROBES`] checks from a hashed point of the stretch (its
+    /// start would favour whatever owner set lines up with the stretch
+    /// size, as interleaved inserts do). A rejected key checked here still
+    /// bridges when an expansion meets it.
+    fn sample(&mut self, size: usize) {
+        let stretches = SAMPLED_SEEDS.min(size);
+        for stretch in 0..stretches {
+            let start = stretch * size / stretches;
+            let len = (stretch + 1) * size / stretches - start;
+            if len == 0 {
+                continue;
+            }
+            let hashed = (stretch as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32;
+            let from = usize::try_from(hashed).unwrap_or_default() % len;
+            for at in (0..len.min(SAMPLE_PROBES)).map(|step| start + (from + step) % len) {
+                let key = u64::try_from(at).unwrap_or(u64::MAX);
+                if self.mark(key) == Mark::Unseen && !self.visit(key) {
+                    break;
+                }
+            }
+        }
+    }
+
     /// Use a rejected key as a bridge: look at its unseen neighbours, up to
     /// the two-hop fan-out.
     fn bridge(&mut self, key: u64, cap: usize) {
@@ -255,6 +294,9 @@ pub(crate) fn gather(
     let seeds = index
         .search(query, SEEDS.min(size))
         .map_or_default(|matches| matches.keys);
+    // Sampled first, so a full breadth from the seeds' region cannot
+    // turn them away.
+    walk.sample(size);
     let mut bridges = Vec::new();
     for seed in seeds {
         if walk.mark(seed) == Mark::Unseen && walk.visit(seed) {

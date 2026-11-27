@@ -1891,6 +1891,68 @@ mod tests {
         }
     }
 
+    /// An owner set admitting a few tight clusters apart from each other
+    /// (a filter correlated with the vectors) is found in every cluster,
+    /// not only in the one nearest the walk's unfiltered seeds.
+    #[test]
+    #[expect(clippy::cast_precision_loss, reason = "a ratio of small test counts")]
+    fn a_filtered_walk_reaches_every_admitted_cluster() {
+        const CLUSTERS: usize = 20;
+        let centroids = noise(CLUSTERS, 16, 31);
+        let vectors: Vec<Vec<f32>> = noise(8_000, 16, 37)
+            .into_iter()
+            .enumerate()
+            .map(|(at, offset)| {
+                let centroid = &centroids[at % CLUSTERS];
+                centroid
+                    .iter()
+                    .zip(offset)
+                    .map(|(c, o)| c + o * 0.1)
+                    .collect()
+            })
+            .collect();
+        let frozen = FrozenSegment::build_in_memory(
+            entries_for(&vectors, 0, 0),
+            ok(&vectors),
+            16,
+            Similarity::Cosine,
+        )
+        .unwrap();
+        let queries = noise(30, 16, 41);
+        for clusters in [2, 4, 8] {
+            let admitted = |at: usize| at % CLUSTERS < clusters;
+            let mut found = 0usize;
+            for query in &queries {
+                let mut want: Vec<(f32, usize)> = (0..vectors.len())
+                    .filter(|at| admitted(*at))
+                    .map(|at| (crate::score(query, &vectors[at], Similarity::Cosine), at))
+                    .collect();
+                want.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+                want.truncate(10);
+                let (keys, _) = crate::filtered_walk::gather(
+                    &frozen.index,
+                    query,
+                    Similarity::Cosine,
+                    frozen.manifest.scalar.breadth(10, 64),
+                    &admitted,
+                );
+                assert!(keys.iter().all(|at| admitted(*at)));
+                let mut got: Vec<(f32, usize)> = keys
+                    .into_iter()
+                    .map(|at| (crate::score(query, &vectors[at], Similarity::Cosine), at))
+                    .collect();
+                got.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+                got.truncate(10);
+                found += got
+                    .iter()
+                    .filter(|hit| want.iter().any(|w| w.1 == hit.1))
+                    .count();
+            }
+            let recall = found as f64 / (queries.len() * 10) as f64;
+            assert!(recall >= 0.9, "{clusters} clusters: recall@10 {recall}");
+        }
+    }
+
     /// An owner set the graph barely reaches still returns only admitted
     /// positions, and an empty one returns none.
     #[test]
