@@ -954,3 +954,36 @@ fn snapshot_of(store: &Store, name: &str) -> LayerSnapshot {
         .find(|layer| layer.layer == name)
         .unwrap_or_default()
 }
+
+/// A following layer's build that races a write to the followed dep is
+/// kept as a base at its own snapshot, and its rent is not reset by writes
+/// to that dep.
+#[test]
+fn a_following_build_racing_a_followed_write_becomes_a_base_at_its_snapshot() {
+    let store = store();
+    let key = probe(T1, 2030);
+    write(&store, &[(key.row.clone(), b"old")]);
+    let layer = store.residents().layer::<Following>();
+    // Rent accumulates across writes to the followed dep.
+    layer.rent(&key, &store.read_view().unwrap(), 60, 100);
+    write(&store, &[(key.row.clone(), b"older")]);
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let builds = hook(&key.row, |hook| hook.gate = Some(Arc::clone(&gate)));
+    layer.rent(&key, &store.read_view().unwrap(), 60, 100);
+    while builds.load(Ordering::SeqCst) == 0 {
+        std::thread::yield_now();
+    }
+    let built_at = store.read_view().unwrap().commit_index();
+    write(&store, &[(key.row.clone(), b"new")]);
+    *gate.0.lock().unwrap() = true;
+    gate.1.notify_all();
+    store.residents().wait_idle();
+    let now = store.read_view().unwrap();
+    assert!(
+        layer.get(&key, &now).is_none(),
+        "a stale build is not served as current"
+    );
+    let (base, version) = layer.get_base(&key, &now).unwrap();
+    assert_eq!((*base).as_deref(), Some(&b"older"[..]));
+    assert_eq!(version, built_at);
+}

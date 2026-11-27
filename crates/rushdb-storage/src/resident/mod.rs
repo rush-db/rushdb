@@ -356,16 +356,21 @@ impl<R: Resident> Layer<R> {
     /// Whether only the dep the layer follows was written since `entry`
     /// was made.
     fn followable(&self, key: &R::Key, entry: &Entry<R::Value>) -> bool {
-        let Some(followed) = self.resident.follows(key) else {
-            return false;
-        };
-        let others: Vec<Dep> = entry
-            .deps
+        self.unfollowed_version(key, &entry.deps)
+            .is_some_and(|others| others <= entry.version)
+    }
+
+    /// The version of `deps` without the one the layer follows for `key`
+    /// (`None` when it follows none): rent is counted at it, and a build
+    /// only needs it unchanged.
+    fn unfollowed_version(&self, key: &R::Key, deps: &[Dep]) -> Option<u64> {
+        let followed = self.resident.follows(key)?;
+        let others: Vec<Dep> = deps
             .iter()
             .copied()
             .filter(|dep| *dep != followed)
             .collect();
-        self.shared.table.version(&others) <= entry.version
+        Some(self.shared.table.version(&others))
     }
 
     /// The entry for `key` as a base for a reader at `view`, with its
@@ -458,7 +463,12 @@ impl<R: Resident> Layer<R> {
         let Ok(deps) = self.resident.deps(key, view) else {
             return;
         };
-        let version = self.shared.table.version(&full_deps(deps));
+        let deps = full_deps(deps);
+        // A layer following a dep pays toward one build across the writes to
+        // it: its builds become bases those writes do not drop.
+        let version = self
+            .unfollowed_version(key, &deps)
+            .unwrap_or_else(|| self.shared.table.version(&deps));
         if view.commit_index() < version {
             return;
         }
@@ -551,7 +561,11 @@ impl<R: Resident> Layer<R> {
         };
         let deps = full_deps(deps);
         let version = self.shared.table.version(&deps);
-        if view.commit_index() < version || !self.enabled() {
+        let ci = view.commit_index();
+        let unfollowed = self.unfollowed_version(key, &deps);
+        // The version rent was paid at.
+        let rent_version = unfollowed.unwrap_or(version);
+        if ci < rent_version || !self.enabled() {
             // A write to a dep is publishing; the next rent starts over.
             return;
         }
@@ -563,24 +577,31 @@ impl<R: Resident> Layer<R> {
             u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
             Ordering::Relaxed,
         );
-        if self.shared.table.version(&deps) != version {
+        let entry_version = if ci >= version && self.shared.table.version(&deps) == version {
+            version
+        } else if unfollowed.is_some() && self.unfollowed_version(key, &deps) == unfollowed {
+            // Only the followed dep was written since the build's view, or
+            // while it ran: the value is the state at the view's snapshot,
+            // a base for readers from there on (`get_base`).
+            ci
+        } else {
             // A dep was written while the build ran: the value may predate
             // it. Keep nothing; rent starts over at the new version.
             return;
-        }
+        };
         match built {
             Ok(Some(value)) => {
                 bump(&self.counters.builds);
-                let kept = self.insert(key.clone(), version, deps, Arc::new(value));
-                self.settle_rent(key, version, kept);
+                let kept = self.insert(key.clone(), entry_version, deps, Arc::new(value));
+                self.settle_rent(key, rent_version, kept);
             }
             Ok(None) => {
                 bump(&self.counters.builds);
-                self.settle_rent(key, version, false);
+                self.settle_rent(key, rent_version, false);
             }
             Err(BuildError::Refused) => {
                 bump(&self.counters.refused);
-                self.settle_rent(key, version, false);
+                self.settle_rent(key, rent_version, false);
             }
             Err(BuildError::Storage(error)) => {
                 tracing::debug!(layer = R::NAME, key = key_hash(key), %error, "resident build failed");
