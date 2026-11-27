@@ -96,6 +96,9 @@ Bolt, and `pgwire.execute` for PostgreSQL wire.
 | `rushdb_budget_used_bytes` | gauge | `pool` | Bytes currently reserved in a managed pool. |
 | `rushdb_budget_peak_bytes` | gauge | `pool` | Peak reservation of a pool since start. |
 | `rushdb_budget_limit_bytes` | gauge | `pool` | Configured limit of a pool. |
+| `rushdb_budget_class_bytes` | gauge | `class`, `kind` | Managed bytes by class (`commit`, `request`, `retained`): `kind="used"` now, `kind="peak"` since start. |
+| `rushdb_budget_class_refused_total` | counter | `class` | Reservations of a class refused, after any cache eviction. |
+| `rushdb_budget_class_evicted_bytes_total` | counter | `class` | Cached bytes evicted to make room for a commit or a request. |
 | `rushdb_allocator_allocated_bytes` | gauge | — | Bytes allocated by the application (jemalloc `stats.allocated`). |
 | `rushdb_allocator_active_bytes` | gauge | — | Bytes in active pages (`stats.active`). |
 | `rushdb_allocator_metadata_bytes` | gauge | — | Allocator metadata (`stats.metadata`). |

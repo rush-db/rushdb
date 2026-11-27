@@ -19,6 +19,9 @@ pub struct Metrics {
     budget_used: prometheus::IntGaugeVec,
     budget_peak: prometheus::IntGaugeVec,
     budget_limit: prometheus::IntGaugeVec,
+    budget_class_bytes: prometheus::IntGaugeVec,
+    budget_class_refused: prometheus::IntCounterVec,
+    budget_class_evicted: prometheus::IntCounterVec,
     rows: prometheus::IntCounterVec,
     records: prometheus::IntGaugeVec,
     bytes: prometheus::IntGaugeVec,
@@ -352,6 +355,33 @@ impl Metrics {
                 "Configured byte limit of a resource pool",
             ),
             &["pool"],
+        )
+        .expect("valid Prometheus metric");
+        // Revamp 8: the managed budget by class. Retained bytes give way
+        // (evicted, least recently used first) before a commit or a
+        // request is refused.
+        let budget_class_bytes = prometheus::IntGaugeVec::new(
+            prometheus::Opts::new(
+                "rushdb_budget_class_bytes",
+                "Managed bytes by class (commit, request, retained): current (kind=used) and peak",
+            ),
+            &["class", "kind"],
+        )
+        .expect("valid Prometheus metric");
+        let budget_class_refused = prometheus::IntCounterVec::new(
+            prometheus::Opts::new(
+                "rushdb_budget_class_refused_total",
+                "Reservations of a class refused after retained bytes were evicted",
+            ),
+            &["class"],
+        )
+        .expect("valid Prometheus metric");
+        let budget_class_evicted = prometheus::IntCounterVec::new(
+            prometheus::Opts::new(
+                "rushdb_budget_class_evicted_bytes_total",
+                "Retained bytes evicted to make room for a class",
+            ),
+            &["class"],
         )
         .expect("valid Prometheus metric");
         // Pure usage metrics (3.0): rows returned per query, records stored,
@@ -720,6 +750,9 @@ impl Metrics {
             Box::new(budget_used.clone()),
             Box::new(budget_peak.clone()),
             Box::new(budget_limit.clone()),
+            Box::new(budget_class_bytes.clone()),
+            Box::new(budget_class_refused.clone()),
+            Box::new(budget_class_evicted.clone()),
             Box::new(rows.clone()),
             Box::new(records.clone()),
             Box::new(bytes.clone()),
@@ -803,6 +836,9 @@ impl Metrics {
             budget_used,
             budget_peak,
             budget_limit,
+            budget_class_bytes,
+            budget_class_refused,
+            budget_class_evicted,
             rows,
             records,
             bytes,
@@ -903,6 +939,27 @@ impl Metrics {
         self.boot_phase.with_label_values(&[phase]).observe(seconds);
     }
 
+    /// Revamp 8: managed bytes, refusals and evictions by budget class.
+    fn observe_budget_classes(&self, managed: &rushdb_storage::resources::ByteBudget) {
+        for class in rushdb_storage::resources::BudgetClass::ALL {
+            let snap = managed.class_snapshot(class);
+            let label = class.as_str();
+            for (kind, bytes) in [("used", snap.used), ("peak", snap.peak)] {
+                self.budget_class_bytes
+                    .with_label_values(&[label, kind])
+                    .set(i64::try_from(bytes).unwrap_or(i64::MAX));
+            }
+            advance(
+                &self.budget_class_refused.with_label_values(&[label]),
+                i64::try_from(snap.refused).unwrap_or(i64::MAX),
+            );
+            advance(
+                &self.budget_class_evicted.with_label_values(&[label]),
+                i64::try_from(snap.evicted_for).unwrap_or(i64::MAX),
+            );
+        }
+    }
+
     #[expect(
         clippy::cast_possible_wrap,
         reason = "every value is clamped to i64::MAX (or saturating) before conversion; metrics and byte counts cannot exceed i64 in practice"
@@ -941,6 +998,7 @@ impl Metrics {
                 .with_label_values(&[pool])
                 .set(snap.limit as i64);
         }
+        self.observe_budget_classes(&store.resource_budget());
         // Per-adapter attribution children, same gauge family. Each
         // is `None` iff its shared parent (cache/phase) is disabled.
         for (pool, budget) in [

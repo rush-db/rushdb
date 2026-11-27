@@ -63,7 +63,7 @@ use rushdb_types::keys::emb_vector_key;
 use rushdb_types::occurrence::BindingStatus;
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::search::{Candidates, FallbackReason, SearchPath};
 use crate::{ScoredSource, SourceRef, VectorEngine, VectorError};
@@ -120,6 +120,59 @@ type Assembled = (
     Option<rushdb_storage::resources::ByteReservation>,
 );
 
+/// One engine's cached ANN generations by space. Also the vector cache's
+/// [`Evictor`](rushdb_storage::resources::Evictor): when a commit or a
+/// request is short at the root, the least recently used generation no
+/// search holds is dropped (its segment files stay for the next miss to
+/// reopen).
+#[derive(Default)]
+pub(crate) struct AnnCache(Mutex<HashMap<u64, Arc<CachedAnn>>>);
+
+impl std::ops::Deref for AnnCache {
+    type Target = Mutex<HashMap<u64, Arc<CachedAnn>>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl AnnCache {
+    /// The idle generation used least recently, with its stamp.
+    fn oldest_idle(cache: &HashMap<u64, Arc<CachedAnn>>) -> Option<(u64, u64)> {
+        cache
+            .iter()
+            .filter(|(_, cached)| Arc::strong_count(cached) == 1)
+            .map(|(id, cached)| {
+                (
+                    cached.last_use.load(std::sync::atomic::Ordering::Relaxed),
+                    *id,
+                )
+            })
+            .min()
+    }
+}
+
+impl rushdb_storage::resources::Evictor for AnnCache {
+    fn oldest_use(&self) -> Option<u64> {
+        Self::oldest_idle(&*self.0.try_lock().ok()?).map(|(stamp, _)| stamp)
+    }
+
+    fn evict_oldest(&self) -> usize {
+        let Ok(mut cache) = self.0.try_lock() else {
+            return 0;
+        };
+        let Some((_, id)) = Self::oldest_idle(&cache) else {
+            return 0;
+        };
+        cache.remove(&id).map_or(0, |cached| {
+            cached
+                .reservation
+                .as_ref()
+                .map_or(0, rushdb_storage::resources::ByteReservation::bytes)
+        })
+    }
+}
+
 pub(crate) struct CachedAnn {
     /// The space version (commit that last changed its bindings) this
     /// generation reflects. Current iff it equals the version row at the
@@ -132,7 +185,31 @@ pub(crate) struct CachedAnn {
     /// Shared logical-cache reservation held for the lifetime of this cached
     /// generation. The estimate includes provider overhead headroom so a
     /// rebuild cannot allocate an unaccounted corpus-sized spike.
-    pub _reservation: Option<rushdb_storage::resources::ByteReservation>,
+    pub reservation: Option<rushdb_storage::resources::ByteReservation>,
+    /// Use-clock stamp of the last search that took this generation from
+    /// the cache: the least recently used one gives way first when a commit
+    /// or a request needs the room (revamp 8).
+    pub last_use: std::sync::atomic::AtomicU64,
+}
+
+impl CachedAnn {
+    /// A generation just admitted, stamped as used now.
+    pub(crate) fn new(
+        space_version: u64,
+        dims: usize,
+        generation: AnnGeneration,
+        backing: AnnBacking,
+        reservation: Option<rushdb_storage::resources::ByteReservation>,
+    ) -> Self {
+        Self {
+            space_version,
+            dims,
+            generation,
+            backing,
+            reservation,
+            last_use: std::sync::atomic::AtomicU64::new(rushdb_storage::resources::next_use()),
+        }
+    }
 }
 
 /// What actually answers a gather for one cached generation.
@@ -552,6 +629,12 @@ impl VectorEngine {
                 .map_err(|_| VectorError::Engine("ANN cache mutex poisoned".into()))?
                 .get(&space.space_id)
                 .filter(|cached| cached.space_version == version)
+                .inspect(|cached| {
+                    let now = rushdb_storage::resources::next_use();
+                    cached
+                        .last_use
+                        .store(now, std::sync::atomic::Ordering::Relaxed);
+                })
                 .cloned())
         };
         if let Some(cached) = cached(self)? {
@@ -768,13 +851,13 @@ impl VectorEngine {
         dims: usize,
         reservation: Option<rushdb_storage::resources::ByteReservation>,
     ) -> Result<Arc<CachedAnn>, VectorError> {
-        let cached = Arc::new(CachedAnn {
+        let cached = Arc::new(CachedAnn::new(
             space_version,
             dims,
             generation,
             backing,
-            _reservation: reservation,
-        });
+            reservation,
+        ));
         let mut cache = self
             .ann_cache
             .lock()
@@ -902,13 +985,13 @@ impl VectorEngine {
         };
         cache.insert(
             space_id,
-            Arc::new(CachedAnn {
-                space_version: commit_index,
-                dims: cached.dims,
+            Arc::new(CachedAnn::new(
+                commit_index,
+                cached.dims,
                 generation,
                 backing,
-                _reservation: reservation,
-            }),
+                reservation,
+            )),
         );
     }
 
@@ -980,13 +1063,13 @@ impl VectorEngine {
         };
         cache.insert(
             space_id,
-            Arc::new(CachedAnn {
-                space_version: commit_index,
-                dims: cached.dims,
+            Arc::new(CachedAnn::new(
+                commit_index,
+                cached.dims,
                 generation,
                 backing,
-                _reservation: reservation,
-            }),
+                reservation,
+            )),
         );
     }
 
@@ -1093,13 +1176,13 @@ impl VectorEngine {
                 frozen.supersede_absent_from(fork_set(&backing));
                 cache.insert(
                     space_id,
-                    Arc::new(CachedAnn {
-                        space_version: cached.space_version,
-                        dims: cached.dims,
-                        generation: cached.generation.clone(),
+                    Arc::new(CachedAnn::new(
+                        cached.space_version,
+                        cached.dims,
+                        cached.generation.clone(),
                         backing,
-                        _reservation: reservation,
-                    }),
+                        reservation,
+                    )),
                 );
                 changed += 1;
             } else {
@@ -1247,13 +1330,13 @@ impl VectorEngine {
         replace_cached(
             &mut cache,
             space.space_id,
-            Arc::new(CachedAnn {
-                space_version: version,
-                dims: space.dims as usize,
-                generation: generation.clone(),
+            Arc::new(CachedAnn::new(
+                version,
+                space.dims as usize,
+                generation.clone(),
                 backing,
-                _reservation: reservation,
-            }),
+                reservation,
+            )),
             !reopen,
             ann_cache_cap(&self.store),
         );
