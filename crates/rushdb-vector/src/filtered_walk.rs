@@ -36,7 +36,7 @@ use crate::kernel::PreparedQuery;
 const SEEDS: usize = 16;
 
 /// Admitted nodes sampled across the key range as further seeds.
-const SAMPLED_SEEDS: usize = 32;
+const SAMPLED_SEEDS: usize = 256;
 
 /// Filter checks per sampled seed: the sample stops short of
 /// [`SAMPLED_SEEDS`] when the owner set is sparser than this allows.

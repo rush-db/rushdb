@@ -943,10 +943,20 @@ fn rows_derived_ahead_equal_a_serial_replay_of_the_log() {
     // what they read, derives them itself. A replica replaying the same
     // log derives every commit at publication, one after another: its
     // rows, base and derived, must be byte-identical. With
-    // `RUSHDB_DERIVE_AHEAD=off` both sides derive serially.
+    // `RUSHDB_DERIVE_AHEAD=off` both sides derive serially. The switch is
+    // off by default, so the primary turns it on.
     let dir = rushdb_storage::TempPath::dir("derive-ahead");
     std::fs::create_dir_all(&dir).unwrap();
-    let primary = Arc::new(rushdb_lmpg::open_store(&dir.join("rushdb.redb")).unwrap());
+    let primary = Arc::new(
+        rushdb_lmpg::open_store_with_resources(
+            &dir.join("rushdb.redb"),
+            rushdb_storage::resources::StorageResources {
+                derive_ahead: true,
+                ..rushdb_storage::resources::StorageResources::default()
+            },
+        )
+        .unwrap(),
+    );
     let eng = Arc::new(Lmpg::new(Arc::clone(&primary), TENANT));
     let shared: Arc<Vec<RecordRef>> = Arc::new(
         (0..24)

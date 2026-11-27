@@ -701,7 +701,7 @@ impl Default for StorageResources {
             column_cache_bytes: 256 * 1024 * 1024,
             resident_caches: true,
             resident_verify_rate: 0.0,
-            derive_ahead: true,
+            derive_ahead: false,
         }
     }
 }

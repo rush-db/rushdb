@@ -181,7 +181,8 @@ values against the true state before the commit. Otherwise it derives the
 commit itself, as above. So concurrent commits that bump the same counters
 still use their derivations ahead, and a commit that rewrites a record
 another commit just changed falls back. The stored rows are the same either
-way. `--derive-ahead off` derives every commit in the publisher.
+way. This is opt-in (`--derive-ahead on`); by default the publisher derives
+every commit.
 
 ### 7. WAL append and fsync
 
