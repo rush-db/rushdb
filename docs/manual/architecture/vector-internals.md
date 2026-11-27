@@ -242,6 +242,30 @@ sequenceDiagram
   this walk while its pool is at least `2 × 16 × ef` owners, and scores it
   exactly below that. The breadth, the exact rerank and the `lowConfidence`
   fall-through are unchanged.
+
+  A filter correlated with the vectors can admit several regions that lie
+  apart, and the region nearest the unfiltered seeds can fill the walk's
+  breadth before the others are reached. So once the walk ends, 256 admitted
+  positions sampled across each segment restart it wherever they beat what it
+  kept. Every admitted region large enough to be sampled gets an entry point,
+  and the result is never worse than the walk's own.
+
+  The walk is off by default in 3.0.16. On a synthetic set of 80,000
+  64-dimension vectors at `ef` 128, recall@10 against an exact filtered scan
+  and latency relative to that scan were:
+
+  | Filter matches | Uncorrelated recall | Correlated recall | Walk / exact time |
+  | --- | --- | --- | --- |
+  | 10% | 0.976 | 0.969 | 0.12–0.26 |
+  | 20% | 0.981 | 0.922 | 0.08–0.19 |
+  | 40% | 0.977 | 0.950 | 0.02–0.12 |
+
+  ("Correlated" means the filter selects vectors from a few clusters;
+  "uncorrelated" means it selects them uniformly.) The caveat is the
+  correlated case: an admitted region too small for the sample to land in can
+  be missed, so recall there can fall below 0.95 at the default `ef`. Raising
+  `ef` to 256 brings the correlated 20% case to 0.968. Use the walk where
+  filters mostly cut across the vectors, or measure on your own data first.
 - **Per-query breadth.** The walk keeps exactly `max(ef, k)` candidates:
   segments are opened with the smallest search expansion `usearch` allows, and
   `usearch` widens the walk to the number of results requested, so a query's
