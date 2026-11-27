@@ -6,8 +6,10 @@
 //! counters, array markers — is derived from them by [`LmpgDeriver`]: one
 //! deterministic function that turns a commit's base ops plus the state before
 //! it into materialized derived rows. Storage applies those rows in the same
-//! backend batch and at the same commit index as the base, never logs them,
-//! and never puts them in a conflict set. Publication, command replay and WAL
+//! backend batch and at the same commit index as the base and never logs
+//! them. Two commits writing the same derived row never conflict; the rows'
+//! keys join the conflict window only so a transaction that read through
+//! them is validated. Publication, command replay and WAL
 //! replay (crash recovery, PITR, replicas) all call this one function, so every
 //! node derives identical rows from the same base log.
 //!
