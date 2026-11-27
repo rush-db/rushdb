@@ -1973,7 +1973,7 @@ mod tests {
             Similarity::Cosine,
         )
         .unwrap();
-        let admitted = |at: usize| at % 10 == 0 && at % 100 != 0;
+        let admitted = |at: usize| at.is_multiple_of(10) && !at.is_multiple_of(100);
         for step in 0..40 {
             let angle = step as f32 * 6.2 / 40.0 + 0.003;
             let query = vec![angle.cos(), angle.sin()];
