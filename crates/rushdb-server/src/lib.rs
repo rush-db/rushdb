@@ -15,6 +15,11 @@ pub mod capability;
 pub mod config;
 pub mod grpc;
 pub mod http;
+#[allow(
+    dead_code,
+    reason = "the background workers move onto the framework one by one (revamp item 6)"
+)]
+mod jobs;
 pub mod lifecycle;
 mod migrations;
 mod node;
