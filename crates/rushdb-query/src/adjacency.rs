@@ -669,3 +669,121 @@ impl ResidentGraph {
         &self.outgoing.nodes
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use rushdb_lmpg::plan::FieldChange;
+    use rushdb_lmpg::{Lmpg, RecordRef, RelationshipRef};
+
+    use super::*;
+
+    fn edges(adjacency: &TypeAdjacency, node: u64, forward: bool) -> Vec<(u64, u64)> {
+        let mut out = Vec::new();
+        adjacency.neighbours(node, forward, &mut out).unwrap();
+        out.sort_unstable();
+        out
+    }
+
+    /// After every commit of random links, unlinks and record deletes, the
+    /// adjacency a traversal opens (a base and its delta once the graph is
+    /// resident) is the adjacency of a graph built from storage at that
+    /// snapshot, for each type, the other type sharing its prefix, every
+    /// type, and each direction; a view older than the base keeps its own.
+    #[test]
+    fn base_and_delta_match_a_graph_built_from_storage_at_every_commit() {
+        let lmpg = Lmpg::new(
+            Arc::new(rushdb_storage::Store::new_in_memory()),
+            TenantId::from_ordinal(9),
+        );
+        let tenant = lmpg.tenant;
+        let mut seed = 0x2545_F491_4F6C_DD1D_u64;
+        let mut next = move |bound: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            usize::try_from(seed % bound as u64).unwrap()
+        };
+        let mut alive: Vec<RecordRef> = (0..24)
+            .map(|i| {
+                lmpg.create_record(
+                    "P",
+                    None,
+                    vec![("i".into(), FieldChange::Set(serde_json::json!(i)))],
+                )
+                .unwrap()
+            })
+            .collect();
+        let ordinals: Vec<u64> = alive.iter().map(|record| record.ordinal).collect();
+        let types = ["K", "KL"];
+        let mut rels: Vec<RelationshipRef> = Vec::new();
+        let link = |alive: &[RecordRef], rels: &mut Vec<RelationshipRef>, ty: &str, a, b| {
+            if let Ok(rel) = lmpg.create_relationship(ty, alive[a], alive[b], vec![]) {
+                rels.push(rel);
+            }
+        };
+        for _ in 0..48 {
+            let (a, b, ty) = (next(alive.len()), next(alive.len()), types[next(2)]);
+            link(&alive, &mut rels, ty, a, b);
+        }
+        let pinned = Arc::new(lmpg.store.read_view().unwrap());
+        lmpg.create_relationship("K", alive[0], alive[1], vec![])
+            .unwrap();
+        let shapes = [Some("K"), Some("KL"), None];
+        let snap = Arc::new(lmpg.store.read_view().unwrap());
+        for rel_type in shapes {
+            ResidentGraph::keep(&snap, tenant, rel_type, &|| Ok(())).unwrap();
+        }
+        let directions = [Direction::Outgoing, Direction::Incoming, Direction::Both];
+        let same_at = |snap: &QuerySnapshot| -> usize {
+            let mut based = 0;
+            for rel_type in shapes {
+                let built = Arc::new(
+                    ResidentGraph::build(snap, tenant, rel_type, &|| Ok(()), &|_| true).unwrap(),
+                );
+                for direction in directions {
+                    let opened = TypeAdjacency::open(snap, tenant, rel_type, direction);
+                    based += usize::from(matches!(opened, TypeAdjacency::Based { .. }));
+                    let reference = TypeAdjacency::Resident {
+                        graph: Arc::clone(&built),
+                        direction,
+                    };
+                    for &node in &ordinals {
+                        for forward in [true, false] {
+                            assert_eq!(
+                                edges(&opened, node, forward),
+                                edges(&reference, node, forward),
+                                "{rel_type:?} {direction:?} node {node} forward {forward} at {}",
+                                snap.commit_index()
+                            );
+                        }
+                    }
+                }
+            }
+            based
+        };
+        let mut based = 0;
+        for round in 0..60 {
+            match next(10) {
+                0..=2 if !rels.is_empty() => {
+                    // Gone already when a record delete took it along.
+                    let rel = rels.swap_remove(next(rels.len()));
+                    let _ = lmpg.delete_relationship(rel);
+                }
+                3 if round % 6 == 0 && alive.len() > 4 => {
+                    let record = alive.swap_remove(next(alive.len()));
+                    lmpg.delete_record(record).unwrap();
+                }
+                _ => {
+                    let (a, b, ty) = (next(alive.len()), next(alive.len()), types[next(2)]);
+                    link(&alive, &mut rels, ty, a, b);
+                }
+            }
+            based += same_at(&Arc::new(lmpg.store.read_view().unwrap()));
+        }
+        // The view from before the base reads storage, at its own snapshot.
+        assert_eq!(same_at(&pinned), 0);
+        if rushdb_storage::resident::residents_enabled() {
+            assert!(based > 0, "no traversal was answered from a base");
+        }
+    }
+}

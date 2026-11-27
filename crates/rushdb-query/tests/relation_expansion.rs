@@ -421,8 +421,18 @@ fn traversals_build_a_resident_graph_once_their_reads_pay_for_it() {
     }
 }
 
+/// Lookups of the graph layer answered from a base and a delta.
+fn based_lookups(lmpg: &Lmpg) -> u64 {
+    lmpg.store
+        .residents()
+        .snapshots()
+        .into_iter()
+        .find(|layer| layer.layer == "graph")
+        .map_or(0, |layer| layer.based)
+}
+
 #[test]
-fn a_resident_graph_answers_only_its_own_snapshot() {
+fn a_commit_after_a_resident_graph_is_answered_from_it_and_its_delta() {
     let lmpg = setup();
     let refs: Vec<RecordRef> = (0..50).map(|id| person(&lmpg, "P", id, "x")).collect();
     for i in 0..refs.len() - 1 {
@@ -436,7 +446,9 @@ fn a_resident_graph_answers_only_its_own_snapshot() {
     if resident {
         until_resident(&lmpg, &req);
     }
-    lmpg.create_relationship("K", refs[30], refs[10], vec![])
+    let based = based_lookups(&lmpg);
+    let added = lmpg
+        .create_relationship("K", refs[30], refs[10], vec![])
         .unwrap();
     let (found, reads) = adjacency_reads(&lmpg, &req);
     assert_eq!(
@@ -444,14 +456,18 @@ fn a_resident_graph_answers_only_its_own_snapshot() {
         BTreeSet::from([9, 30]),
         "the new relationship is seen"
     );
-    assert!(
-        reads > 0,
-        "a commit moved the reader past the resident graph"
-    );
     if resident {
-        until_resident(&lmpg, &req);
+        // The graph stays; the reader classifies the one row the commit
+        // wrote at its snapshot instead of reading every visited record.
+        assert!(reads <= 1, "{reads} adjacency rows read past the graph");
+        assert!(based_lookups(&lmpg) > based);
     }
-    assert_eq!(adjacency_reads(&lmpg, &req).0, BTreeSet::from([9, 30]));
+    // A delete is applied the same way.
+    lmpg.delete_relationship(added).unwrap();
+    assert_eq!(adjacency_reads(&lmpg, &req).0, BTreeSet::from([9]));
+    lmpg.create_relationship("K", refs[31], refs[10], vec![])
+        .unwrap();
+    assert_eq!(adjacency_reads(&lmpg, &req).0, BTreeSet::from([9, 31]));
     let pinned: BTreeSet<u64> = find_records_in_view(&lmpg, &req, &|| false, before)
         .unwrap()
         .records
