@@ -126,7 +126,7 @@ impl Walk<'_> {
     /// Measure an admitted key and keep it if it is among the best so far.
     fn measure(&mut self, key: u64) {
         self.set(key, Mark::Measured);
-        let Ok(found) = self.index.get(key, &mut self.buffer) else {
+        let Ok(found) = self.index.get(key, self.buffer.as_mut_slice()) else {
             return;
         };
         if found == 0 {

@@ -727,7 +727,17 @@ impl FrozenSegment {
         match (walk, admit) {
             (GraphWalk::Filtered, Some(admit)) => {
                 let breadth = self.manifest.scalar.breadth(k, ef);
-                crate::filtered_walk::gather(&self.index, query, similarity, breadth, admit).0
+                let (found, stats) =
+                    crate::filtered_walk::gather(&self.index, query, similarity, breadth, admit);
+                tracing::debug!(
+                    target: "rushdb_vector::search",
+                    measured = stats.measured,
+                    checked = stats.checked,
+                    bridged = stats.bridged,
+                    found = found.len(),
+                    "filtered walk"
+                );
+                found
             }
             _ => self.gather(query, k, ef, admit),
         }
