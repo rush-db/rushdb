@@ -422,8 +422,9 @@ impl PagePlan {
 /// then, when `order_first` is allowed, the order planner on its numbers.
 /// L8: the matches of an unindexed filter over one label, from the
 /// resident columns of the properties it reads, instead of reading each
-/// record's occurrences: each distinct combination of the predicate's cells
-/// is evaluated once (`columns::Served::candidates`). `None` when the
+/// record's occurrences: leaf by leaf over the columns, numbers compared in
+/// place, or else each distinct combination of the predicate's cells
+/// evaluated once (`columns::Served::candidates`). `None` when the
 /// columns are not resident (then the walk that follows pays toward
 /// building them), when a declared ordered index on the label may answer
 /// the filter at the cost of its matches, or when the query reads beyond

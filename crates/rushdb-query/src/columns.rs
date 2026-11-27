@@ -23,6 +23,8 @@ use rushdb_types::ids::TenantId;
 use crate::aggregate_rows::Cell;
 use crate::{normalize, QueryError};
 
+mod filter;
+
 /// Hashes the raw cell codes keying a pass's caches (`(tag, value)` pairs
 /// the engine made, not client input): one multiply per word, where the
 /// default hasher costs more than the work it keys.
@@ -428,12 +430,14 @@ impl Served {
     }
 
     /// The members of the label for which `expr` holds, from the resident
-    /// columns: each distinct combination of the predicate's cells is
-    /// evaluated once, by the evaluator every read path uses, on the row
-    /// point reads would build for it. `None` when the columns are not
-    /// resident, or when more than [`PREDICATE_COMBINATIONS`] distinct
-    /// combinations occur (a filter over many distinct values: the
-    /// planner's candidates cost less).
+    /// columns: leaf by leaf over each leaf's column when every leaf can be
+    /// ([`filter::matches`]: numbers compared in place, other cells
+    /// evaluated once each), else each distinct combination of the
+    /// predicate's cells evaluated once, by the evaluator every read path
+    /// uses, on the row point reads would build for it. `None` when the
+    /// columns are not resident, or when a predicate not served leaf by
+    /// leaf meets more than [`PREDICATE_COMBINATIONS`] distinct
+    /// combinations (the planner's candidates cost less).
     ///
     /// # Errors
     /// Predicate evaluation errors and cancellation.
@@ -452,6 +456,16 @@ impl Served {
         // Columns valid at one view hold the same members.
         if columns.iter().any(|column| column.ords != first.ords) {
             return Ok(None);
+        }
+        if let Some(verdicts) = filter::matches(&self.names, columns, expr, is_cancelled)? {
+            return Ok(Some(
+                first
+                    .ords
+                    .iter()
+                    .zip(verdicts)
+                    .filter_map(|(&ord, holds)| holds.then_some(ord))
+                    .collect(),
+            ));
         }
         let mut verdicts: CodeMap<bool> = CodeMap::default();
         let mut key = Vec::with_capacity(columns.len());
