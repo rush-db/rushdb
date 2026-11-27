@@ -265,7 +265,9 @@ fn oracle_rounds(setup: fn() -> Lmpg) {
                     (
                         next(nodes),
                         next(nodes),
-                        if next(6) == 0 { "L" } else { "K" },
+                        // `KL` shares the traversed type's prefix: a
+                        // typed read must not take its edges for `K`'s.
+                        if next(6) == 0 { "KL" } else { "K" },
                     )
                 })
                 .collect(),

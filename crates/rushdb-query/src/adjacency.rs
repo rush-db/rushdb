@@ -216,7 +216,16 @@ impl StoreAdjacency {
         let dir: &[u8] = if outgoing { b"out" } else { b"in" };
         let prefix = match self.rel_type.as_deref() {
             Some(rel_type) => {
-                rushdb_lmpg::reader::keys_ext::adj_prefix_typed(self.tenant, dir, node, rel_type)
+                // `/` ends the type name, so a longer name sharing this
+                // one's prefix is not read as this type.
+                let mut prefix = rushdb_lmpg::reader::keys_ext::adj_prefix_typed(
+                    self.tenant,
+                    dir,
+                    node,
+                    rel_type,
+                );
+                prefix.push(b'/');
+                prefix
             }
             None => rushdb_types::keys::key(self.tenant, &[b"adj", dir, &node.to_be_bytes()]),
         };
