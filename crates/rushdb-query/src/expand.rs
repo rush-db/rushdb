@@ -60,21 +60,93 @@ fn visits_exceeded() -> QueryError {
     )
 }
 
-/// Whether a record carries one of `labels` (any record when empty), read
+/// One label of one tenant.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) struct LabelKey {
+    tenant: TenantId,
+    label: String,
+}
+
+/// The records of one label, resident across requests until a record joins
+/// or leaves it (L7): a traversal's label gate answers from them instead
+/// of reading every visited record's header.
+#[derive(Default)]
+pub(crate) struct LabelMembers;
+
+impl rushdb_storage::resident::Resident for LabelMembers {
+    type Key = LabelKey;
+    type Value = OwnerSet;
+    const NAME: &'static str = "label-members";
+    const BUDGET: rushdb_storage::resident::Budget = rushdb_storage::resident::Budget::OwnerSets;
+
+    fn deps(
+        &self,
+        key: &LabelKey,
+        _view: &ReadView,
+    ) -> Result<Vec<rushdb_storage::resident::Dep>, rushdb_storage::StorageError> {
+        Ok(vec![rushdb_storage::resident::Dep::Label(
+            key.tenant,
+            rushdb_storage::resident::label_hash(&key.label),
+        )])
+    }
+
+    fn build(
+        &self,
+        key: &LabelKey,
+        view: &ReadView,
+        _cx: &rushdb_storage::resident::BuildCx,
+    ) -> Result<Option<OwnerSet>, rushdb_storage::resident::BuildError> {
+        // A suspect label's membership rows are untrusted (SELF-HEAL).
+        if rushdb_lmpg::heal::untrusted(view, key.tenant, std::slice::from_ref(&key.label)) {
+            return Ok(None);
+        }
+        Ok(Some(
+            access::label_members(view, key.tenant, &key.label)?
+                .into_iter()
+                .collect(),
+        ))
+    }
+
+    fn bytes(value: &OwnerSet) -> usize {
+        value.serialized_size()
+    }
+}
+
+/// Whether a record carries one of `labels` (any record when empty): from
+/// the labels' resident members when every one is resident, else read
 /// from its header once per query.
 pub(crate) struct LabelGate<'a> {
     snap: &'a ReadView,
     tenant: TenantId,
     labels: &'a [String],
+    resident: Option<Vec<std::sync::Arc<OwnerSet>>>,
     seen: RefCell<HashMap<u64, bool>>,
 }
 
 impl<'a> LabelGate<'a> {
     pub(crate) fn new(snap: &'a ReadView, tenant: TenantId, labels: &'a [String]) -> Self {
+        let resident = (!labels.is_empty() && !rushdb_lmpg::heal::untrusted(snap, tenant, labels))
+            .then(|| {
+                let layer = snap.residents().layer::<LabelMembers>();
+                labels
+                    .iter()
+                    .map(|label| {
+                        layer.get(
+                            &LabelKey {
+                                tenant,
+                                label: label.clone(),
+                            },
+                            snap,
+                        )
+                    })
+                    .collect::<Option<Vec<_>>>()
+            })
+            .flatten();
         Self {
             snap,
             tenant,
             labels,
+            resident,
             seen: RefCell::default(),
         }
     }
@@ -83,7 +155,7 @@ impl<'a> LabelGate<'a> {
     /// the shared thread budget, so [`Self::admits`] answers them from
     /// memory: one breadth-first level's new records at a time.
     pub(crate) fn prefetch(&self, ords: &[u64]) -> Result<(), QueryError> {
-        if self.labels.is_empty() {
+        if self.labels.is_empty() || self.resident.is_some() {
             return Ok(());
         }
         let todo: Vec<u64> = {
@@ -119,6 +191,9 @@ impl<'a> LabelGate<'a> {
         if self.labels.is_empty() {
             return Ok(true);
         }
+        if let Some(members) = &self.resident {
+            return Ok(members.iter().any(|members| members.contains(ord)));
+        }
         if let Some(&known) = self.seen.borrow().get(&ord) {
             return Ok(known);
         }
@@ -126,6 +201,36 @@ impl<'a> LabelGate<'a> {
             .is_some_and(|header| self.labels.contains(&header.label));
         self.seen.borrow_mut().insert(ord, admits);
         Ok(admits)
+    }
+}
+
+impl Drop for LabelGate<'_> {
+    /// Headers read for the labels pay toward their resident members, one
+    /// build costing a scan of each label's members.
+    fn drop(&mut self) {
+        let read = u64::try_from(self.seen.get_mut().len()).unwrap_or(u64::MAX);
+        if self.resident.is_some()
+            || read == 0
+            || rushdb_lmpg::heal::untrusted(self.snap, self.tenant, self.labels)
+        {
+            return;
+        }
+        let layer = self.snap.residents().layer::<LabelMembers>();
+        for label in self.labels {
+            let Ok(members) = rushdb_lmpg::derived::label_count(self.snap, self.tenant, label)
+            else {
+                continue;
+            };
+            layer.rent(
+                &LabelKey {
+                    tenant: self.tenant,
+                    label: label.clone(),
+                },
+                self.snap,
+                read,
+                members.max(1),
+            );
+        }
     }
 }
 
