@@ -716,11 +716,12 @@ mod tests {
         let ordinals: Vec<u64> = alive.iter().map(|record| record.ordinal).collect();
         let types = ["K", "KL"];
         let mut rels: Vec<RelationshipRef> = Vec::new();
-        let link = |alive: &[RecordRef], rels: &mut Vec<RelationshipRef>, ty: &str, a, b| {
-            if let Ok(rel) = lmpg.create_relationship(ty, alive[a], alive[b], vec![]) {
-                rels.push(rel);
-            }
-        };
+        let link =
+            |alive: &[RecordRef], rels: &mut Vec<RelationshipRef>, ty: &str, a: usize, b: usize| {
+                if let Ok(rel) = lmpg.create_relationship(ty, alive[a], alive[b], vec![]) {
+                    rels.push(rel);
+                }
+            };
         for _ in 0..48 {
             let (a, b, ty) = (next(alive.len()), next(alive.len()), types[next(2)]);
             link(&alive, &mut rels, ty, a, b);
