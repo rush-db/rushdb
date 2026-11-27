@@ -981,7 +981,7 @@ impl ProtocolExecutor<'_> {
         execution_context: &mut rushdb_engine::ExecutionContext,
         query: &rushdb_protocol::VectorQuery,
     ) -> Result<Response, ProtocolError> {
-        let result = self
+        let mut result = self
             .node
             .search_vectors_with_execution_context(execution_context, query)
             .map_err(|error| {
@@ -991,15 +991,21 @@ impl ProtocolExecutor<'_> {
                     execution_failed(error)
                 }
             })?;
-        let records = response_array(&result, "data")?;
+        // The engine's result is owned: move its parts out instead of
+        // cloning them.
+        let Some(serde_json::Value::Array(records)) =
+            result.get_mut("data").map(serde_json::Value::take)
+        else {
+            return Err(execution_failed("engine response missing array `data`"));
+        };
         let total = records.len() as u64;
         Ok(Response::Records {
             records,
             total,
             cursor_id: None,
-            vector_search: report(&result, "vectorSearch")?,
-            text_search: report(&result, "textSearch")?,
-            fusion: report(&result, "fusion")?,
+            vector_search: take_report(&mut result, "vectorSearch")?,
+            text_search: take_report(&mut result, "textSearch")?,
+            fusion: take_report(&mut result, "fusion")?,
         })
     }
 
@@ -1095,6 +1101,18 @@ pub(crate) fn lexical_options(
 }
 
 /// A search report (`vectorSearch`, `textSearch`) returned next to the rows.
+/// [`report`] of an owned result: the report is moved out, not cloned.
+fn take_report<T: serde::de::DeserializeOwned>(
+    result: &mut serde_json::Value,
+    name: &str,
+) -> Result<Option<T>, ProtocolError> {
+    result
+        .get_mut(name)
+        .map(|report| serde_json::from_value(report.take()))
+        .transpose()
+        .map_err(|error| execution_failed(format!("engine {name} report: {error}")))
+}
+
 fn report<T: serde::de::DeserializeOwned>(
     result: &serde_json::Value,
     name: &str,

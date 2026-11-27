@@ -73,7 +73,7 @@ impl RequestScope<'_> {
             .records
             .into_iter()
             .filter_map(|record| authz.mask_record(record))
-            .map(|record| Self::canonical_record_with(&record, &proptypes))
+            .map(|record| Self::canonical_record(record, &proptypes))
             .collect();
         Ok((page.total_matched, records))
     }
@@ -170,7 +170,7 @@ impl RequestScope<'_> {
             .records
             .into_iter()
             .filter_map(|record| authz.mask_record(record))
-            .map(|record| Self::canonical_record_with(&record, &proptypes))
+            .map(|record| Self::canonical_record(record, &proptypes))
             .collect();
         Ok((page.total_matched, records))
     }
@@ -217,7 +217,7 @@ impl RequestScope<'_> {
             .records
             .into_iter()
             .filter_map(|record| authz.mask_record(record))
-            .map(|r| Self::canonical_record_with(&r, &proptypes))
+            .map(|r| Self::canonical_record(r, &proptypes))
             .collect();
         Ok((page.total_matched, records))
     }
@@ -569,7 +569,18 @@ impl RequestScope<'_> {
         rec: &serde_json::Value,
         proptypes: &std::collections::BTreeMap<String, String>,
     ) -> serde_json::Value {
-        let mut properties = rec.as_object().cloned().unwrap_or_default();
+        Self::canonical_record(rec.clone(), proptypes)
+    }
+
+    /// [`Self::canonical_record_with`] of an owned record, without copying it.
+    pub(super) fn canonical_record(
+        rec: serde_json::Value,
+        proptypes: &std::collections::BTreeMap<String, String>,
+    ) -> serde_json::Value {
+        let mut properties = match rec {
+            serde_json::Value::Object(properties) => properties,
+            _ => serde_json::Map::new(),
+        };
         let id = properties
             .remove(rushdb_types::value::ID_FIELD)
             .and_then(|value| value.as_str().map(dashed_from_hex))

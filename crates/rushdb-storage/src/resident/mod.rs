@@ -34,7 +34,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 pub use deps::{label_hash, Dep};
 
 use crate::cache::LogicalCache;
-use crate::resources::{ByteBudget, ResourceError, StorageResources};
+use crate::resources::{ByteBudget, Evictor, ResourceError, StorageResources};
 use crate::{ReadView, StorageError, Store};
 
 /// Environment switch that turns every resident layer off (`off`), for
@@ -699,6 +699,22 @@ impl<R: Resident> Layer<R> {
     }
 }
 
+/// A layer's entries give way, least recently used first, when a commit
+/// or a request is short at the root (revamp 8). A layer in use is skipped.
+impl<R: Resident> Evictor for Layer<R> {
+    fn oldest_use(&self) -> Option<u64> {
+        self.cache.try_lock().ok()?.as_ref()?.oldest_use()
+    }
+
+    fn evict_oldest(&self) -> usize {
+        self.cache
+            .try_lock()
+            .ok()
+            .and_then(|mut cache| cache.as_mut().map(LogicalCache::evict_oldest))
+            .unwrap_or(0)
+    }
+}
+
 trait LayerStats: Send + Sync {
     fn snapshot(&self) -> LayerSnapshot;
 }
@@ -866,6 +882,7 @@ impl Residents {
             None
         });
         let limit = budget.as_ref().map_or(0, |budget| budget.snapshot().limit);
+        let tree = budget.clone();
         let cache = budget.and_then(|budget| LogicalCache::new(budget).ok());
         let layer = Arc::new(Layer {
             resident: R::default(),
@@ -884,6 +901,10 @@ impl Residents {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(Arc::clone(&layer) as Arc<dyn LayerStats>);
+        if let Some(tree) = tree {
+            let evictor: Arc<dyn Evictor> = Arc::clone(&layer) as Arc<dyn Evictor>;
+            tree.register_evictor(Arc::downgrade(&evictor));
+        }
         layer
     }
 

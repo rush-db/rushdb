@@ -60,6 +60,94 @@ pub enum AdmissionError {
 /// Monotonic ticket source for fair-admission waiters.
 static NEXT_TICKET: AtomicU64 = AtomicU64::new(1);
 
+/// Process-wide use clock: retained caches stamp each use with it, so the
+/// least recently used entry of any cache is the one with the lowest stamp.
+static USE_CLOCK: AtomicU64 = AtomicU64::new(1);
+
+/// The next stamp of the use clock.
+#[must_use]
+pub fn next_use() -> u64 {
+    USE_CLOCK.fetch_add(1, Ordering::Relaxed)
+}
+
+/// What a budget's bytes are for, which decides who gives way when the
+/// root is full: retained bytes are evicted (least recently used first)
+/// before a commit or a request is refused. Children inherit their parent's
+/// class unless created with another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BudgetClass {
+    /// What a commit needs to land: the gap, the conflict window,
+    /// transaction staging, the backends' page caches.
+    Commit,
+    /// Request phase tokens and their reserved floor.
+    Request,
+    /// Caches that only make reads faster (logical, vector, graph, columns).
+    Retained,
+}
+
+impl BudgetClass {
+    /// Every class, in metric order.
+    pub const ALL: [Self; 3] = [Self::Commit, Self::Request, Self::Retained];
+
+    /// Metric label.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Commit => "commit",
+            Self::Request => "request",
+            Self::Retained => "retained",
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            Self::Commit => 0,
+            Self::Request => 1,
+            Self::Retained => 2,
+        }
+    }
+}
+
+/// Usage of one class across a budget tree.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ClassSnapshot {
+    /// Bytes currently charged.
+    pub used: usize,
+    /// Highest usage observed.
+    pub peak: usize,
+    /// Reservations refused after any room was made.
+    pub refused: u64,
+    /// Bytes retained caches released to make room for this class.
+    pub evicted_for: u64,
+}
+
+/// A retained cache that can give bytes back to its budget tree.
+pub trait Evictor: Send + Sync {
+    /// The use-clock stamp ([`next_use`]) of the least recently used entry,
+    /// or `None` when there is nothing to evict.
+    fn oldest_use(&self) -> Option<u64>;
+    /// Drop the least recently used entry, releasing its reservation, and
+    /// return the bytes released. Must not wait for a lock: a cache in use
+    /// returns 0 and is skipped.
+    fn evict_oldest(&self) -> usize;
+}
+
+#[derive(Default)]
+struct ClassCounters {
+    used: AtomicUsize,
+    peak: AtomicUsize,
+    refused: AtomicU64,
+    evicted_for: AtomicU64,
+}
+
+/// State shared by every node of one budget tree.
+#[derive(Default)]
+struct Tree {
+    ledger: Mutex<()>,
+    classes: [ClassCounters; 3],
+    evictors: Mutex<Vec<std::sync::Weak<dyn Evictor>>>,
+}
+
 struct Node {
     name: &'static str,
     limit: usize,
@@ -67,11 +155,12 @@ struct Node {
     /// cache never takes the last of the managed budget, which commits and
     /// request tokens need. Inherited by children; 0 for work budgets.
     headroom: usize,
+    class: BudgetClass,
     used: AtomicUsize,
     peak: AtomicUsize,
     depth: usize,
     parent: Option<Arc<Node>>,
-    ledger: Arc<Mutex<()>>,
+    tree: Arc<Tree>,
 }
 
 /// Child usage is included in every ancestor; creating children does not
@@ -94,11 +183,12 @@ impl ByteBudget {
             name,
             limit,
             headroom: 0,
+            class: BudgetClass::Commit,
             used: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
             depth: 0,
             parent: None,
-            ledger: Arc::new(Mutex::new(())),
+            tree: Arc::new(Tree::default()),
         })))
     }
 
@@ -108,12 +198,12 @@ impl ByteBudget {
     /// Returns [`ResourceError::Invalid`] if `limit` is zero or exceeds the
     /// parent limit, or if nesting would exceed 32 levels.
     pub fn child(&self, name: &'static str, limit: usize) -> Result<Self, ResourceError> {
-        self.child_leaving(name, limit, self.0.headroom)
+        self.child_leaving(name, limit, self.0.headroom, self.0.class)
     }
 
-    /// A child budget whose growth also leaves `headroom` bytes free in the
-    /// root, for retained caches: they may fill the managed budget only up
-    /// to that headroom, which work (commits, request tokens) can still use.
+    /// A child budget of `class` whose growth also leaves `headroom` bytes
+    /// free in the root: retained caches and request tokens may fill the
+    /// managed budget only up to that headroom, which commits can still use.
     ///
     /// # Errors
     /// As [`Self::child`].
@@ -122,6 +212,7 @@ impl ByteBudget {
         name: &'static str,
         limit: usize,
         headroom: usize,
+        class: BudgetClass,
     ) -> Result<Self, ResourceError> {
         if limit == 0 || limit > self.0.limit {
             return Err(ResourceError::Invalid(
@@ -135,12 +226,44 @@ impl ByteBudget {
             name,
             limit,
             headroom,
+            class,
             used: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
             depth: self.0.depth + 1,
             parent: Some(self.0.clone()),
-            ledger: self.0.ledger.clone(),
+            tree: self.0.tree.clone(),
         })))
+    }
+
+    /// This budget's class.
+    #[must_use]
+    pub fn class(&self) -> BudgetClass {
+        self.0.class
+    }
+
+    /// Usage of `class` across this budget's tree.
+    #[must_use]
+    pub fn class_snapshot(&self, class: BudgetClass) -> ClassSnapshot {
+        let counters = &self.0.tree.classes[class.index()];
+        ClassSnapshot {
+            used: counters.used.load(Ordering::Acquire),
+            peak: counters.peak.load(Ordering::Relaxed),
+            refused: counters.refused.load(Ordering::Relaxed),
+            evicted_for: counters.evicted_for.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Let this tree evict from `evictor` to make room for commits and
+    /// requests. Held weakly: a dropped cache leaves the list by itself.
+    pub fn register_evictor(&self, evictor: std::sync::Weak<dyn Evictor>) {
+        let mut evictors = self
+            .0
+            .tree
+            .evictors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        evictors.retain(|known| known.strong_count() > 0);
+        evictors.push(evictor);
     }
 
     /// Serialize *growth* (validate + add) across the whole budget tree.
@@ -149,9 +272,82 @@ impl ByteBudget {
     /// so a panicked admission cannot wedge future reservations.
     fn lock(&self) -> MutexGuard<'_, ()> {
         self.0
+            .tree
             .ledger
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether `bytes` fit every budget on the way to the root but the root
+    /// itself (with this budget's headroom), the one place evicting retained
+    /// bytes can help.
+    fn short_at_root_only(&self, bytes: usize) -> bool {
+        let mut nodes = self.ancestors().peekable();
+        while let Some(node) = nodes.next() {
+            let free = node.limit - node.used.load(Ordering::Acquire);
+            if nodes.peek().is_some() && bytes > free {
+                return false;
+            }
+        }
+        self.available() < bytes
+    }
+
+    /// Evict retained entries, least recently used first across every
+    /// registered cache, until `bytes` fit or nothing more can be evicted.
+    /// Only for commit and request budgets, and never under the ledger lock
+    /// (an evictor releases its reservation, which takes no lock, but its
+    /// cache's own lock is taken with `try_lock`). Returns whether the bytes
+    /// fit now.
+    fn make_room(&self, bytes: usize) -> bool {
+        if self.0.class == BudgetClass::Retained || !self.short_at_root_only(bytes) {
+            return false;
+        }
+        // Not even every retained byte would do: keep the caches.
+        let retained = self.class_snapshot(BudgetClass::Retained).used;
+        if self.available().saturating_add(retained) < bytes {
+            return false;
+        }
+        let mut evictors: Vec<Arc<dyn Evictor>> = self
+            .0
+            .tree
+            .evictors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .collect();
+        let mut released = 0u64;
+        while self.available() < bytes {
+            let oldest = evictors
+                .iter()
+                .enumerate()
+                .filter_map(|(at, evictor)| evictor.oldest_use().map(|stamp| (stamp, at)))
+                .min();
+            let Some((_, at)) = oldest else {
+                break;
+            };
+            match evictors[at].evict_oldest() {
+                // Busy or emptied meanwhile: not asked again in this call.
+                0 => {
+                    evictors.swap_remove(at);
+                }
+                freed => {
+                    released = released.saturating_add(u64::try_from(freed).unwrap_or(u64::MAX));
+                }
+            }
+        }
+        if released > 0 {
+            self.0.tree.classes[self.0.class.index()]
+                .evicted_for
+                .fetch_add(released, Ordering::Relaxed);
+        }
+        self.available() >= bytes
+    }
+
+    fn refused(&self) {
+        self.0.tree.classes[self.0.class.index()]
+            .refused
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     fn ancestors(&self) -> impl Iterator<Item = &Node> {
@@ -191,6 +387,9 @@ impl ByteBudget {
             let used = node.used.fetch_add(bytes, Ordering::AcqRel) + bytes;
             node.peak.fetch_max(used, Ordering::Relaxed);
         }
+        let class = &self.0.tree.classes[self.0.class.index()];
+        let used = class.used.fetch_add(bytes, Ordering::AcqRel) + bytes;
+        class.peak.fetch_max(used, Ordering::Relaxed);
     }
 
     /// Release a charge. Atomic and lock-free: a release can only lower usage,
@@ -200,6 +399,9 @@ impl ByteBudget {
         for node in self.ancestors() {
             node.used.fetch_sub(bytes, Ordering::Release);
         }
+        self.0.tree.classes[self.0.class.index()]
+            .used
+            .fetch_sub(bytes, Ordering::Release);
     }
 
     /// Snapshot this budget's limit, current usage, and peak usage.
@@ -232,18 +434,49 @@ impl ByteBudget {
 
     /// Immediate admission, before allocation. Queueing, deadlines and fair
     /// scheduling are deliberately separate work; this never blocks for bytes.
+    /// A commit or request budget short only at the root first evicts
+    /// retained entries ([`Evictor`]) to make room.
     ///
     /// # Errors
     /// Returns [`ResourceError::Exhausted`] if this budget or any ancestor
     /// cannot admit `bytes`.
     pub fn try_reserve(&self, bytes: usize) -> Result<ByteReservation, ResourceError> {
-        let _guard = self.lock();
-        self.validate_add(bytes)?;
-        self.add(bytes);
+        self.grow(bytes)?;
         Ok(ByteReservation {
             budget: self.clone(),
             bytes,
         })
+    }
+
+    /// Charge `bytes` if they fit now, without making room or counting a
+    /// refusal.
+    fn charge(&self, bytes: usize) -> Result<(), ResourceError> {
+        let _guard = self.lock();
+        self.validate_add(bytes)?;
+        self.add(bytes);
+        Ok(())
+    }
+
+    /// [`Self::try_reserve`] for a caller that queues on failure: no room
+    /// is made and no refusal counted.
+    fn reserve_if_free(&self, bytes: usize) -> Result<ByteReservation, ResourceError> {
+        self.charge(bytes)?;
+        Ok(ByteReservation {
+            budget: self.clone(),
+            bytes,
+        })
+    }
+
+    /// Charge `bytes` more, making room once when the root is short.
+    fn grow(&self, bytes: usize) -> Result<(), ResourceError> {
+        let charged = match self.charge(bytes) {
+            Err(ResourceError::Exhausted { .. }) if self.make_room(bytes) => self.charge(bytes),
+            other => other,
+        };
+        if charged.is_err() {
+            self.refused();
+        }
+        charged
     }
 }
 
@@ -269,9 +502,7 @@ impl ByteReservation {
     pub fn resize(&mut self, bytes: usize) -> Result<(), ResourceError> {
         if bytes > self.bytes {
             // Growing must be atomic against other admissions.
-            let _guard = self.budget.lock();
-            self.budget.validate_add(bytes - self.bytes)?;
-            self.budget.add(bytes - self.bytes);
+            self.budget.grow(bytes - self.bytes)?;
         } else {
             // Shrinking only releases; lock-free.
             self.budget.subtract(self.bytes - bytes);
@@ -303,7 +534,7 @@ impl ByteReservation {
     /// Returns [`ResourceError::DifferentTree`] if `destination` is in another
     /// tree, or [`ResourceError::Exhausted`] if it cannot admit the bytes.
     pub fn transfer(&mut self, destination: &ByteBudget) -> Result<(), ResourceError> {
-        if !Arc::ptr_eq(&self.budget.0.ledger, &destination.0.ledger) {
+        if !Arc::ptr_eq(&self.budget.0.tree, &destination.0.tree) {
             return Err(ResourceError::DifferentTree);
         }
         {
@@ -429,16 +660,18 @@ impl FairAdmission {
         deadline_ms: u64,
         cancelled: &std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<ByteReservation, AdmissionError> {
-        // Fast path: enough capacity now and nobody waiting ahead (a newcomer
-        // that took freed bytes past the queue could starve its head).
-        if self.budget.available() >= bytes
-            && self
-                .queue
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .is_empty()
+        // Fast path: nobody waiting ahead (a newcomer that took freed bytes
+        // past the queue could starve its head) and capacity now, after
+        // evicting retained entries if the root is short.
+        let fits = || self.budget.available() >= bytes || self.budget.make_room(bytes);
+        if self
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+            && fits()
         {
-            if let Ok(reservation) = self.budget.try_reserve(bytes) {
+            if let Ok(reservation) = self.budget.reserve_if_free(bytes) {
                 return Ok(reservation);
             }
         }
@@ -446,6 +679,7 @@ impl FairAdmission {
             return Err(AdmissionError::Cancelled);
         }
         if now_ms() >= deadline_ms {
+            self.budget.refused();
             return Err(AdmissionError::TimedOut);
         }
         let _queued = QueuedWait {
@@ -492,14 +726,15 @@ impl FairAdmission {
 
             // Am I the head, and does the budget have capacity?
             let is_head = guard.front().is_some_and(|w| w.ticket == my_ticket);
-            if is_head && self.budget.available() >= bytes {
-                if let Ok(res) = self.budget.try_reserve(bytes) {
+            if is_head && fits() {
+                if let Ok(res) = self.budget.reserve_if_free(bytes) {
                     guard.pop_front();
                     self.changed.notify_all();
                     return Ok(res);
                 }
                 guard.pop_front();
                 self.changed.notify_all();
+                self.budget.refused();
                 return Err(AdmissionError::Exhausted);
             }
 
@@ -512,6 +747,7 @@ impl FairAdmission {
             if now_ms() >= deadline_ms {
                 guard.retain(|w| w.ticket != my_ticket);
                 self.changed.notify_all();
+                self.budget.refused();
                 return Err(AdmissionError::TimedOut);
             }
 
@@ -727,6 +963,19 @@ impl StorageResources {
                 "cache must be at least 64 KiB; positive cache/transaction pools must fit with headroom in the managed envelope",
             ));
         }
+        // The floors no class gives up: what commits hold (page cache,
+        // transaction staging) and the reserved request tokens.
+        let floor_tokens = crate::phase::PHASE_FLOOR_TOKENS
+            .min(self.phase_budget_bytes / crate::phase::PHASE_TOKEN_BYTES);
+        let floors = self
+            .page_cache_bytes
+            .saturating_add(self.transaction_pool_bytes)
+            .saturating_add(floor_tokens * crate::phase::PHASE_TOKEN_BYTES);
+        if floors >= self.managed_limit_bytes {
+            return Err(ResourceError::Invalid(
+                "the page cache, the transaction pool and the reserved request tokens must fit with headroom in the managed envelope",
+            ));
+        }
         if matches!(self.durability, Durability::Memory) {
             return Err(ResourceError::Invalid(
                 "Memory durability is for in-memory stores; use new_in_memory() instead of a configured redb cache",
@@ -785,6 +1034,10 @@ pub fn physical_shard_for(
         None => 0,
     }
 }
+
+#[cfg(test)]
+#[path = "budget_class_tests.rs"]
+mod class_tests;
 
 #[cfg(test)]
 mod tests {

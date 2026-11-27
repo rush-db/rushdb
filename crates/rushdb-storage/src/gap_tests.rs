@@ -742,6 +742,66 @@ fn commits_land_while_caches_fill_the_managed_budget() {
     drop(held);
 }
 
+/// Revamp 8: the same with no headroom at all. A retained cache that may
+/// take the managed budget to its last byte gives its entries back when a
+/// commit needs them, least recently used first, so commits still land.
+#[test]
+fn commits_evict_retained_entries_when_a_cache_leaves_no_headroom() {
+    struct Entries(std::sync::Mutex<Vec<(u64, resources::ByteReservation)>>);
+    impl resources::Evictor for Entries {
+        fn oldest_use(&self) -> Option<u64> {
+            self.0.try_lock().ok()?.first().map(|(stamp, _)| *stamp)
+        }
+        fn evict_oldest(&self) -> usize {
+            let Ok(mut entries) = self.0.try_lock() else {
+                return 0;
+            };
+            if entries.is_empty() {
+                return 0;
+            }
+            entries.remove(0).1.bytes()
+        }
+    }
+    let path = crate::TempPath::store("gap-no-headroom");
+    let store = Store::open_with_resources(
+        &path,
+        resources::StorageResources {
+            managed_limit_bytes: 64 << 20,
+            page_cache_bytes: 1 << 20,
+            transaction_pool_bytes: 1 << 20,
+            phase_budget_bytes: 0,
+            ..resources::StorageResources::default()
+        },
+    )
+    .unwrap();
+    configure(&store);
+    let root = store.resource_budget();
+    let cache = root
+        .child_leaving("no-headroom", 64 << 20, 0, resources::BudgetClass::Retained)
+        .unwrap();
+    let entries = std::sync::Arc::new(Entries(std::sync::Mutex::default()));
+    let evictor: std::sync::Arc<dyn resources::Evictor> = entries.clone();
+    cache.register_evictor(std::sync::Arc::downgrade(&evictor));
+    for chunk in [1 << 20, 64 << 10, 4 << 10, 256] {
+        while let Ok(reservation) = cache.try_reserve(chunk) {
+            entries
+                .0
+                .lock()
+                .unwrap()
+                .push((resources::next_use(), reservation));
+        }
+    }
+    assert_eq!(root.available(), 0, "the cache took the last byte");
+    let value = vec![7u8; 256 << 10];
+    for n in 0..8 {
+        commit(&store, 1, &[('P', key(1, n), value.clone())]);
+    }
+    assert_eq!(store.committed_version(), 8);
+    let commit_class = root.class_snapshot(resources::BudgetClass::Commit);
+    assert!(commit_class.evicted_for > 0, "{commit_class:?}");
+    assert_eq!(commit_class.refused, 0);
+}
+
 /// #427: a store killed while it compacts online, before the copy replaces
 /// the file or right after, reopens with every acknowledged commit and
 /// every snapshot as a store that never compacted.

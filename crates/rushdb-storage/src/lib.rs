@@ -100,6 +100,7 @@ pub fn remove_store(path: &std::path::Path) -> std::io::Result<()> {
 }
 
 use publish::PendingCommit;
+use resources::BudgetClass;
 use rushdb_types::command::CommitBatch;
 use rushdb_types::ids::TenantId;
 use serde::de::DeserializeOwned;
@@ -747,22 +748,24 @@ impl Store {
         // Request tokens and retained caches leave the last of the managed
         // budget to commits, which fail where a token waits (it falls back
         // to the floor below) and a cache only misses.
+        // Both give way to the commit and request classes: a reservation of
+        // those short at the root first evicts retained entries (revamp 8).
         let headroom = config.managed_limit_bytes / 16;
+        let (request, retained) = (BudgetClass::Request, BudgetClass::Retained);
         let phase_resources = (config.phase_budget_bytes > 0)
             .then(|| {
-                resources.child_leaving(
-                    PHASE_POOL_NAME,
-                    config.phase_budget_bytes.min(config.managed_limit_bytes),
-                    headroom,
-                )
+                let bytes = config.phase_budget_bytes.min(config.managed_limit_bytes);
+                resources.child_leaving(PHASE_POOL_NAME, bytes, headroom, request)
             })
             .transpose()
             .map_err(|e| StorageError::InvalidConfiguration(e.to_string()))?;
         // At most the tokens the phase pool itself holds.
         let floor_tokens = PHASE_FLOOR_TOKENS.min(config.phase_budget_bytes / PHASE_TOKEN_BYTES);
+        let floor_bytes = floor_tokens * PHASE_TOKEN_BYTES;
         let phase_floor = match &phase_resources {
             Some(_) if floor_tokens > 0 => resources
-                .try_reserve(floor_tokens * PHASE_TOKEN_BYTES)
+                .child_leaving("query-phase-floor", floor_bytes, 0, request)
+                .and_then(|floor| floor.try_reserve(floor_bytes))
                 .ok()
                 .map(|floor| {
                     let pool = resources::ByteBudget::new("query-phase-floor", floor.bytes())
@@ -775,7 +778,8 @@ impl Store {
         let retained_child = |name: &'static str, bytes: usize| {
             (bytes > 0)
                 .then(|| {
-                    resources.child_leaving(name, bytes.min(config.managed_limit_bytes), headroom)
+                    let bytes = bytes.min(config.managed_limit_bytes);
+                    resources.child_leaving(name, bytes, headroom, retained)
                 })
                 .transpose()
                 .map_err(|e| StorageError::InvalidConfiguration(e.to_string()))

@@ -106,7 +106,7 @@ pub struct VectorEngine {
     pub lmpg: Arc<rushdb_lmpg::Lmpg>,
     /// Storage handle shared with `lmpg`, retained for direct view access.
     pub store: Arc<rushdb_storage::Store>,
-    pub(crate) ann_cache: Mutex<HashMap<u64, Arc<ann::CachedAnn>>>,
+    pub(crate) ann_cache: Arc<ann::AnnCache>,
     /// Per-space gate: one ANN assembly per space at a time.
     pub(crate) ann_builds: Mutex<HashMap<u64, Arc<Mutex<()>>>>,
     /// Background ANN builds started for `auto` searches (see
@@ -329,10 +329,15 @@ impl VectorEngine {
     /// registration occurs here (single deterministic path).
     pub fn new(lmpg: Arc<rushdb_lmpg::Lmpg>) -> Self {
         let store = Arc::clone(&lmpg.store);
+        let ann_cache = Arc::new(ann::AnnCache::default());
+        if let Some(budget) = store.vector_cache_budget() {
+            let evictor: Arc<dyn rushdb_storage::resources::Evictor> = ann_cache.clone();
+            budget.register_evictor(Arc::downgrade(&evictor));
+        }
         VectorEngine {
             lmpg,
             store,
-            ann_cache: Mutex::new(HashMap::new()),
+            ann_cache,
             ann_builds: Mutex::new(HashMap::new()),
             ann_warmups: Mutex::new(HashMap::new()),
             segments_dir: None,

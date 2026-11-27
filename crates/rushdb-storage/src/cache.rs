@@ -41,10 +41,10 @@ pub struct LogicalCache<K, V> {
     budget: ByteBudget,
     reserved: ByteReservation,
     entries: HashMap<K, Entry<V>>,
-    /// LRU order: monotonically increasing sequence -> key. The smallest
-    /// sequence is the least-recently-used entry.
+    /// LRU order: use-clock stamp ([`crate::resources::next_use`]) -> key.
+    /// The smallest stamp is the least-recently-used entry, here and across
+    /// every cache of the process.
     order: BTreeMap<u64, K>,
-    seq: u64,
     hits: u64,
     misses: u64,
     evictions: u64,
@@ -67,16 +67,24 @@ where
             reserved,
             entries: HashMap::new(),
             order: BTreeMap::new(),
-            seq: 0,
             hits: 0,
             misses: 0,
             evictions: 0,
         })
     }
 
-    fn next_seq(&mut self) -> u64 {
-        self.seq = self.seq.wrapping_add(1);
-        self.seq
+    /// The use-clock stamp of the least recently used entry.
+    #[must_use]
+    pub fn oldest_use(&self) -> Option<u64> {
+        self.order.keys().next().copied()
+    }
+
+    /// Evict the least recently used entry (counted as an eviction) and
+    /// return the bytes it released; 0 when empty.
+    pub fn evict_oldest(&mut self) -> usize {
+        let before = self.reserved.bytes();
+        self.evict_one();
+        before - self.reserved.bytes()
     }
 
     /// Configured byte limit for this cache.
@@ -87,7 +95,7 @@ where
 
     /// Look up `key`, marking it most-recently-used on a hit.
     pub fn get(&mut self, key: &K) -> Option<&V> {
-        let seq = self.next_seq();
+        let seq = crate::resources::next_use();
         let Some(entry) = self.entries.get_mut(key) else {
             self.misses = self.misses.saturating_add(1);
             return None;
@@ -125,7 +133,7 @@ where
         {
             return false;
         }
-        let seq = self.next_seq();
+        let seq = crate::resources::next_use();
         self.order.insert(seq, key.clone());
         self.entries.insert(key, Entry { value, bytes, seq });
         true

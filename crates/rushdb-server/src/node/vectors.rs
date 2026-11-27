@@ -790,9 +790,9 @@ impl RequestScope<'_> {
         if query.vector.is_empty() {
             return Err("vector query requires a non-empty vector".to_string());
         }
-        if let Some(active) = rushdb_authz::load_active_policy_in_view(snap, self.tenant())
-            .map_err(|error| error.to_string())?
-        {
+        let active_policy = rushdb_authz::load_active_policy_in_view(snap, self.tenant())
+            .map_err(|error| error.to_string())?;
+        if let Some(active) = &active_policy {
             if active.mode == rushdb_authz::AuthorizationMode::PolicyEnforced
                 && !(if labels.is_empty() {
                     active.policy.allows_every_label()
@@ -889,6 +889,7 @@ impl RequestScope<'_> {
             labels,
             owner_kind,
             owners,
+            active_policy,
         })
     }
 
@@ -908,6 +909,7 @@ impl RequestScope<'_> {
             labels,
             owner_kind,
             owners,
+            active_policy,
             ..
         } = self.resolve_vector_target(query, snap)?;
         let member = MemberCheck::new(snap, self.tenant(), owner_kind, &labels);
@@ -941,9 +943,9 @@ impl RequestScope<'_> {
         let mut data = Vec::new();
         let mut encoded_bytes = 0usize;
         let proptypes = self.proptypes_cached(snap)?;
-        let active = rushdb_authz::load_active_policy_in_view(snap.as_ref(), self.tenant())
-            .map_err(|error| error.to_string())?;
-        let authz = rushdb_lmpg::AuthorizedView::new(snap.as_ref(), self.tenant(), active.as_ref());
+        // The policy the target was checked against, at the same snapshot.
+        let authz =
+            rushdb_lmpg::AuthorizedView::new(snap.as_ref(), self.tenant(), active_policy.as_ref());
         for h in hits.into_iter().skip(skip).take(limit) {
             if h.source.kind != owner_kind {
                 continue;
@@ -971,7 +973,7 @@ impl RequestScope<'_> {
             else {
                 continue;
             };
-            let mut rec = Self::canonical_record_with(&rec, &proptypes);
+            let mut rec = Self::canonical_record(rec, &proptypes);
             if let Some(obj) = rec.as_object_mut() {
                 obj.insert("score".to_string(), serde_json::json!(h.score));
             }
@@ -1061,6 +1063,9 @@ pub(crate) struct VectorTarget {
     /// unfiltered record search: every member of `labels` is a candidate,
     /// checked per hit.
     pub owners: Option<roaring::RoaringTreemap>,
+    /// The tenant's authorization policy at the query's snapshot, which the
+    /// target's labels were checked against.
+    pub active_policy: Option<rushdb_authz::ActivePolicy>,
 }
 
 /// The point check an unfiltered vector search applies to the hits it

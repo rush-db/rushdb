@@ -10,8 +10,9 @@
 //! - **lifecycle**: [`Jobs::stop`] lets a running step finish and then ends
 //!   every loop ([`Jobs::drain`] waits for them); a step is never aborted;
 //! - **state**: per-job last success, step time, steps, failures and
-//!   consecutive failures ([`Jobs::snapshot`]), and the jobs failing for
-//!   longer than their limit ([`Jobs::failing`]), for metrics and `/ready`;
+//!   consecutive failures and how long the current run of failures has
+//!   lasted ([`Jobs::snapshot`]), and the jobs failing for longer than their
+//!   limit ([`Jobs::failing`]), for metrics and `/ready`;
 //! - **stepping**: tests run a job's step by hand ([`Jobs::step`]) instead of
 //!   waiting on its tick.
 //!
@@ -126,6 +127,15 @@ struct State {
 }
 
 impl State {
+    /// How long the current run of failures has lasted (`None`: the last
+    /// step succeeded).
+    fn failing_for(&self) -> Option<Duration> {
+        self.failing_since
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .map(|since| since.elapsed())
+    }
+
     fn record(&self, outcome: &Result<Progress, String>, took: Duration) {
         self.steps.fetch_add(1, Ordering::Relaxed);
         self.last_step_us.store(
@@ -170,6 +180,9 @@ pub(crate) struct JobSnapshot {
     /// Unix milliseconds of the last successful step (0: none yet).
     pub(crate) last_success_ms: u64,
     pub(crate) last_step_us: u64,
+    /// How long the current run of failures has lasted (`None`: the last
+    /// step succeeded).
+    pub(crate) failing_for: Option<Duration>,
     pub(crate) last_error: Option<String>,
 }
 
@@ -287,6 +300,7 @@ impl<C: Send + Sync + 'static> Jobs<C> {
                     consecutive_failures: state.consecutive_failures.load(Ordering::Relaxed),
                     last_success_ms: state.last_success_ms.load(Ordering::Relaxed),
                     last_step_us: state.last_step_us.load(Ordering::Relaxed),
+                    failing_for: state.failing_for(),
                     last_error: state
                         .last_error
                         .lock()
@@ -305,11 +319,9 @@ impl<C: Send + Sync + 'static> Jobs<C> {
             .filter(|(_, registered)| {
                 registered
                     .state
-                    .failing_since
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .failing_for()
                     .zip(registered.policy.failing_limit)
-                    .is_some_and(|(since, limit)| since.elapsed() >= limit)
+                    .is_some_and(|(failing, limit)| failing >= limit)
             })
             .map(|(&name, _)| name)
             .collect()
@@ -377,9 +389,11 @@ async fn run_loop<C: Send + Sync + 'static>(
                 Ok(Progress::Idle) => break,
                 Err(error) => {
                     let failures = state.consecutive_failures.load(Ordering::Relaxed);
-                    // Logged on the first failure of a run, then every tenth.
+                    // Logged on the first failure of a run, then every tenth,
+                    // with how long the run has lasted for alerts to key on.
                     if failures == 1 || failures.is_multiple_of(10) {
-                        tracing::error!(job = name, failures, %error, "background job step failed; retrying");
+                        let failing_s = state.failing_for().unwrap_or_default().as_secs();
+                        tracing::error!(job = name, failures, failing_s, %error, "background job step failed; retrying");
                     }
                     tokio::select! {
                         () = tokio::time::sleep(policy.retry_after(failures)) => {}
@@ -473,6 +487,7 @@ mod tests {
         );
         let [state] = jobs.snapshot().try_into().unwrap();
         assert_eq!((state.failures, state.consecutive_failures), (2, 2));
+        assert!(state.failing_for.is_some());
         // Failing for its limit (zero here): `/ready` reports it.
         assert_eq!(jobs.failing(), vec!["probe"]);
         probe.panics.store(false, Ordering::SeqCst);
@@ -480,6 +495,7 @@ mod tests {
         assert_eq!(jobs.step("probe", &probe), Some(Ok(Progress::Idle)));
         let [state] = jobs.snapshot().try_into().unwrap();
         assert_eq!((state.failures, state.consecutive_failures), (2, 0));
+        assert_eq!(state.failing_for, None);
         assert!(jobs.failing().is_empty());
     }
 
@@ -502,7 +518,10 @@ mod tests {
         let probe = Probe::default();
         probe.broken.store(true, Ordering::SeqCst);
         assert!(jobs.step("probe", &probe).unwrap().is_err());
-        assert_eq!(jobs.snapshot()[0].consecutive_failures, 1);
+        let [state] = jobs.snapshot().try_into().unwrap();
+        assert_eq!(state.consecutive_failures, 1);
+        // Not in `/ready`, but in its state for metrics and alerts.
+        assert!(state.failing_for.is_some());
         assert!(jobs.failing().is_empty());
     }
 
@@ -542,10 +561,11 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(10), jobs.drain())
             .await
             .expect("every loop ends once stopped");
-        // A stopped job steps no more.
+        // A stopped job steps no more: its loop has ended, so new work and
+        // a wake reach nothing.
+        assert!(jobs.finished());
         probe.pending.store(1, Ordering::SeqCst);
         notify.notify_one();
-        tokio::time::sleep(Duration::from_millis(20)).await;
         assert_eq!(probe.done.load(Ordering::SeqCst), 55);
     }
 
