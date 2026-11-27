@@ -270,4 +270,19 @@ impl Store {
     pub fn conflict_window_bytes(&self) -> usize {
         self.health.cleanup(self.conflicts.lock()).bytes()
     }
+
+    /// The keys every commit in `(after, through]` wrote, oldest first, from
+    /// the in-memory conflict window; `None` when any of them is not held
+    /// (evicted, or applied by replay or replication rather than published
+    /// by this process).
+    #[must_use]
+    pub fn committed_keys_between(
+        &self,
+        after: u64,
+        through: u64,
+    ) -> Option<Vec<std::sync::Arc<[Vec<u8>]>>> {
+        self.health
+            .cleanup(self.conflicts.lock())
+            .keys_between(after, through)
+    }
 }

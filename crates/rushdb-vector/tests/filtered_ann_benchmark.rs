@@ -109,6 +109,9 @@ impl Fixture {
             };
             vecs.bind("bench", src, &vector).unwrap();
         }
+        // Past the inline build cap a search answers exactly while the graph
+        // warms in the background; build it here so ANN modes walk it.
+        vecs.build_ann("bench").unwrap();
         Fixture {
             vecs,
             n_categories: N_CATEGORIES,
@@ -274,6 +277,132 @@ fn filtered_ann_recall_latency_and_fallback() {
                     exact_ms * 1000.0,
                     fb * 100.0,
                     note,
+                );
+            }
+        }
+    }
+}
+
+/// Mean latency (seconds) and the owners of each query's hits for one
+/// search mode, and how many of the queries fell through to exact search.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "mean latency is reported per query and only needs f64 precision for printing"
+)]
+fn run_mode(
+    vecs: &VectorEngine,
+    queries: &[Vec<f32>],
+    k: usize,
+    mode: rushdb_vector::search::SearchMode,
+    allowed: &roaring::RoaringTreemap,
+) -> (Vec<Vec<u64>>, f64, usize) {
+    let snap = vecs.snapshot().unwrap();
+    let space = vecs.lookup_space_in_view(&snap, "bench").unwrap().unwrap();
+    let candidates = Candidates::Owners {
+        kind: OwnerKind::Record,
+        ords: allowed,
+    };
+    let mut all = Vec::with_capacity(queries.len());
+    let mut fell_back = 0;
+    let t = Instant::now();
+    for q in queries {
+        let outcome = vecs
+            .search_in_view(&snap, &space, q, k, mode, candidates, None)
+            .unwrap();
+        if matches!(
+            outcome.path,
+            rushdb_vector::search::SearchPath::ExactFallback(_)
+        ) {
+            fell_back += 1;
+        }
+        all.push(
+            outcome
+                .hits
+                .into_iter()
+                .map(|h| h.source.owner_ord)
+                .collect(),
+        );
+    }
+    (
+        all,
+        t.elapsed().as_secs_f64() / queries.len() as f64,
+        fell_back,
+    )
+}
+
+/// L2 grid: recall@10 against exact and mean latency of the filtered walk
+/// (`SearchMode::FilteredAnn`) beside usearch's filtered search
+/// (`SearchMode::Ann`) and exact, per selectivity and `ef`, for filters
+/// uncorrelated and correlated with the space. `RUSHDB_FILTERED_ANN_N` sets
+/// the index size (default 80,000).
+///
+/// `RUSHDB_FILTERED_ANN_BENCH=1 cargo test -p rushdb-vector --test
+/// filtered_ann_benchmark --release -- --ignored filtered_walk_grid --nocapture`
+#[test]
+#[ignore = "long-running measurement; run explicitly with RUSHDB_FILTERED_ANN_BENCH=1"]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "recall ratios over query counts only need f64 precision for printed metrics"
+)]
+fn filtered_walk_grid() {
+    use rushdb_vector::search::SearchMode;
+    const QUERIES: usize = 100;
+    const K: usize = 10;
+
+    if std::env::var("RUSHDB_FILTERED_ANN_BENCH").ok().as_deref() != Some("1") {
+        eprintln!("skipping; set RUSHDB_FILTERED_ANN_BENCH=1 to run");
+        return;
+    }
+    let n: usize = std::env::var("RUSHDB_FILTERED_ANN_N")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(80_000);
+    let mean_recall = |got: &[Vec<u64>], want: &[Vec<u64>]| {
+        got.iter().zip(want).map(|(a, e)| recall(a, e)).sum::<f64>() / got.len() as f64
+    };
+    for correlated in [false, true] {
+        let fixture = Fixture::build(n, correlated, 0x00C0_FFEE);
+        let vecs = &fixture.vecs;
+        let queries = Fixture::queries(QUERIES, 7);
+        // Build the graph before timing anything.
+        let all: roaring::RoaringTreemap = fixture.ords.iter().copied().collect();
+        let _ = run_mode(vecs, &queries[..1], K, SearchMode::Ann { ef: K }, &all);
+        println!(
+            "\n{} n={n}\n{:<6} {:<5} {:>9} {:>8} {:>8} {:>8} {:>8} {:>8} {:>6}",
+            if correlated {
+                "CORRELATED"
+            } else {
+                "UNCORRELATED"
+            },
+            "sel%",
+            "ef",
+            "exact_ms",
+            "ann_r",
+            "ann_ms",
+            "walk_r",
+            "walk_ms",
+            "walk/ex",
+            "fb"
+        );
+        for selectivity in [0.05f64, 0.10, 0.20, 0.40, 0.60] {
+            let allowed = fixture.allowed_for_selectivity(selectivity);
+            let (exact, exact_ms, _) = run_mode(vecs, &queries, K, SearchMode::Exact, &allowed);
+            for ef in [64, 128, 256] {
+                let (ann, ann_ms, _) =
+                    run_mode(vecs, &queries, K, SearchMode::Ann { ef }, &allowed);
+                let (walk, walk_ms, fell_back) =
+                    run_mode(vecs, &queries, K, SearchMode::FilteredAnn { ef }, &allowed);
+                println!(
+                    "{:<6.0} {:<5} {:>9.3} {:>8.3} {:>8.3} {:>8.3} {:>8.3} {:>8.2} {:>6}",
+                    selectivity * 100.0,
+                    ef,
+                    exact_ms * 1000.0,
+                    mean_recall(&ann, &exact),
+                    ann_ms * 1000.0,
+                    mean_recall(&walk, &exact),
+                    walk_ms * 1000.0,
+                    walk_ms / exact_ms,
+                    fell_back,
                 );
             }
         }

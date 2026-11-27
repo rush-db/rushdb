@@ -166,6 +166,23 @@ per-record derivation at record boundaries across the server's shared
 worker-thread budget (`RUSHDB_THREADS`) and sums the parts in order; the
 counters and rows are exactly those of a single-threaded pass.
 
+**Deriving ahead.** Derivation runs inside the publisher, one commit after
+another, so under concurrent writers it is part of the serial section. A
+commit that finds another thread publishing, and would only wait, does most
+of its own derivation on its own thread while it waits. It derives against
+a snapshot of its tenant pinned at the latest published commit and records
+every key and range the deriver read. That covers the record's own rows and
+index entries, plus the counter and dictionary changes as deltas. When the
+publisher reaches the commit, it checks the recorded reads against every
+key written since the snapshot: the published commits in between (base and
+derived rows) and the earlier commits of its group. If none of those keys
+was read, the publisher only turns the deltas into counter and dictionary
+values against the true state before the commit. Otherwise it derives the
+commit itself, as above. So concurrent commits that bump the same counters
+still use their derivations ahead, and a commit that rewrites a record
+another commit just changed falls back. The stored rows are the same either
+way. `--derive-ahead off` derives every commit in the publisher.
+
 ### 7. WAL append and fsync
 
 The group's records — base operations plus the originating command batch,

@@ -169,8 +169,9 @@ under `resources.graph-cache-bytes` as a [resident](resident-state.md)
 layer. Building one reads every adjacency row of the tenant, so traversals
 *rent* until the rows they have read since the tenant's adjacency last
 changed equal one build; the graph is then built in the background and
-used by later traversals until a commit writes the tenant's relationships.
-Commits that write no relationship (or another tenant's) keep it. See
+used by later traversals. Commits that write no relationship (or another
+tenant's) keep it. After one that does, readers apply the relationships
+created or deleted since to it, until the graph is rebuilt. See
 [relationships and traversal](../query/relationships-and-traversal.md).
 
 ### Ordering, pagination, and reconstruction

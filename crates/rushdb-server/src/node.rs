@@ -247,6 +247,8 @@ pub struct Node {
     vector_exact_max_pool: crate::resource_config::ExactPool,
     /// See `resources.vector-default-ef`.
     vector_default_ef: usize,
+    /// See `resources.vector-filtered-walk`.
+    vector_filtered_walk: crate::resource_config::SwitchArg,
     /// See `resources.introspection-value-max-chars`.
     introspection_value_max_chars: usize,
     /// Acknowledged floors for active transaction/replica/backup/index
@@ -664,6 +666,7 @@ impl Node {
             require_vector_index_name: cfg.resources.require_vector_index_name,
             vector_exact_max_pool: cfg.resources.vector_exact_max_pool,
             vector_default_ef: cfg.resources.vector_default_ef,
+            vector_filtered_walk: cfg.resources.vector_filtered_walk,
             introspection_value_max_chars: cfg.resources.introspection_value_max_chars,
             heal_deferred: std::sync::Mutex::new(std::collections::BTreeSet::new()),
             heal_quiet: std::time::Duration::from_secs(cfg.resources.compact_quiesce_seconds),

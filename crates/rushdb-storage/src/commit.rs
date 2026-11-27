@@ -517,6 +517,8 @@ impl Store {
             ));
         }
         let (ack_tx, ack_rx) = mpsc::channel();
+        let ahead = Arc::<crate::derive::ahead::Ahead>::default();
+        let ahead_ops = Arc::clone(&ops);
         {
             let mut pending = self.health.guard(self.pending.lock())?;
             self.check_publisher()?;
@@ -536,6 +538,7 @@ impl Store {
                     ops,
                     command_payload,
                     ack: ack_tx,
+                    ahead: Arc::clone(&ahead),
                 },
             );
         }
@@ -548,6 +551,11 @@ impl Store {
         drop(admission);
         drop(shard_guard);
         self.pending_cv.notify_all();
+        // While another thread publishes, this commit would only wait: derive
+        // its rows ahead on this thread instead, for the publisher to check
+        // and complete (W3).
+        self.derive_ahead(ci, &ahead_ops, &ahead);
+        drop(ahead_ops);
 
         loop {
             // Try to become the publisher — only until this commit is

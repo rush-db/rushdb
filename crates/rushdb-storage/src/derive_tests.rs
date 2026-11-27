@@ -286,3 +286,67 @@ fn replay_without_a_deriver_fences_the_store_once_one_is_installed() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&replay_dir);
 }
+
+#[test]
+fn a_derivation_ahead_is_stale_once_a_later_commit_writes_what_it_read() {
+    // W3's check, against the conflict window: what a commit derived ahead
+    // at a snapshot stays exact only while nothing published since (base
+    // or derived rows) and no earlier member of its group wrote a key or
+    // range it read.
+    use crate::derive::ahead::Derived;
+    let store = Store::new_in_memory();
+    store.set_expander(put_expander());
+    store.set_deriver(Arc::new(CountingDeriver));
+    commit(&store, &[base_key("a", 1)], &[]);
+    let snapshot = store.committed_version();
+    let read = |points: &[Vec<u8>], prefixes: &[&[u8]]| {
+        let mut reads = DependencySet::default();
+        for key in points {
+            reads.record(key.clone(), key.clone());
+        }
+        for prefix in prefixes {
+            reads.record_prefix(prefix);
+        }
+        Derived::of_reads(snapshot, reads)
+    };
+    let none = std::iter::empty;
+    assert!(store.unchanged(&read(&[base_key("a", 2)], &[]), none()));
+    commit(&store, &[base_key("a", 2)], &[]);
+    assert!(!store.unchanged(&read(&[base_key("a", 2)], &[]), none()));
+    assert!(
+        !store.unchanged(&read(&[], &[b"base/a/"]), none()),
+        "a range read meets a key written inside it"
+    );
+    assert!(
+        !store.unchanged(&read(&[b"count/a".to_vec()], &[]), none()),
+        "derived rows written since count too"
+    );
+    assert!(store.unchanged(&read(&[base_key("b", 1)], &[b"base/c/"]), none()));
+    let earlier = base_key("b", 1);
+    assert!(
+        !store.unchanged(
+            &read(&[base_key("b", 1)], &[]),
+            std::iter::once(earlier.as_slice())
+        ),
+        "an earlier member of the group wrote it"
+    );
+    let ahead_of_publication =
+        Derived::of_reads(store.committed_version() + 1, DependencySet::default());
+    assert!(!store.unchanged(&ahead_of_publication, none()));
+}
+
+#[test]
+fn a_derivation_ahead_whose_range_the_window_evicted_is_stale() {
+    let store = Store::new_in_memory();
+    store.set_expander(put_expander());
+    store.set_deriver(Arc::new(CountingDeriver));
+    commit(&store, &[base_key("a", 1)], &[]);
+    let snapshot = store.committed_version();
+    commit(&store, &[base_key("a", 2)], &[]);
+    store.conflicts.lock().unwrap().forget(snapshot + 1);
+    let derived = crate::derive::ahead::Derived::of_reads(snapshot, DependencySet::default());
+    assert!(
+        !store.unchanged(&derived, std::iter::empty()),
+        "nothing to check against means the publisher derives"
+    );
+}

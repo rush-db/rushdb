@@ -225,6 +225,12 @@ pub struct ResourceConfig {
     /// compared; a difference is counted and drops the entry. 0 = never.
     #[arg(long, env = "RUSHDB_RESIDENT_VERIFY_RATE", default_value_t = 0.0)]
     pub resident_verify_rate: f64,
+    /// `on` lets a commit that waits behind the publisher derive its
+    /// derived rows ahead, against its own snapshot; the publisher re-derives
+    /// it when a commit in between wrote what it read. `off` derives every
+    /// commit at publication. Results are the same either way.
+    #[arg(long, env = "RUSHDB_DERIVE_AHEAD", default_value = "on")]
+    pub derive_ahead: SwitchArg,
     /// Seconds an unused tenant's in-memory handles (vector engine,
     /// transaction coordinator) stay resident. Default 300.
     #[arg(long, env = "RUSHDB_TENANT_IDLE_SECONDS", default_value_t = 300)]
@@ -445,6 +451,13 @@ pub struct ResourceConfig {
     /// not set `ef`.
     #[arg(long, env = "RUSHDB_VECTOR_DEFAULT_EF", default_value_t = 128)]
     pub vector_default_ef: usize,
+    /// Whether `auto` searches with a predicate matching a middling share
+    /// of the index walk the ANN graph measuring only the matching vectors
+    /// (rejected ones are crossed to their neighbours) instead of being
+    /// scored exactly or walked measuring every vector reached. Results are
+    /// reranked exactly either way.
+    #[arg(long, env = "RUSHDB_VECTOR_FILTERED_WALK", default_value = "off")]
+    pub vector_filtered_walk: SwitchArg,
     /// Longest text, in characters, that catalog introspection shows for a
     /// sample, listed value or bound (`describe` schema and properties,
     /// `describe.schemaSummary`): a longer one is cut there and ends with
@@ -513,6 +526,7 @@ impl Default for ResourceConfig {
             column_cache_bytes: ByteSize(storage.column_cache_bytes),
             resident_caches: SwitchArg::On,
             resident_verify_rate: storage.resident_verify_rate,
+            derive_ahead: SwitchArg::On,
             tenant_idle_seconds: 300,
             tenant_resident_bytes: ByteSize(512 * 1024 * 1024),
             metrics_tenant_limit: 0,
@@ -554,6 +568,7 @@ impl Default for ResourceConfig {
             require_vector_index_name: true,
             vector_exact_max_pool: ExactPool::Auto,
             vector_default_ef: 128,
+            vector_filtered_walk: SwitchArg::Off,
             introspection_value_max_chars: 64,
         }
     }
@@ -616,6 +631,7 @@ impl ResourceConfig {
             column_cache_bytes: self.column_cache_bytes.0,
             resident_caches: self.resident_caches == SwitchArg::On,
             resident_verify_rate: self.resident_verify_rate,
+            derive_ahead: self.derive_ahead == SwitchArg::On,
         };
         if !(0.0..=1.0).contains(&self.resident_verify_rate) {
             return Err("resident-verify-rate must be between 0 and 1".into());

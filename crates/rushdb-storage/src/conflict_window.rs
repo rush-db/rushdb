@@ -123,6 +123,15 @@ impl ConflictWindow {
         (*found == ci).then(|| Arc::clone(keys))
     }
 
+    /// The write sets of every commit in `(after, through]`, oldest first,
+    /// or `None` when any of them was evicted or not published by this
+    /// process.
+    pub(crate) fn keys_between(&self, after: u64, through: u64) -> Option<Vec<Arc<[Vec<u8>]>>> {
+        (after.saturating_add(1)..=through)
+            .map(|ci| self.keys(ci))
+            .collect()
+    }
+
     /// Bytes currently charged to the window.
     pub(crate) fn bytes(&self) -> usize {
         self.bytes
@@ -169,6 +178,22 @@ mod tests {
         assert_eq!(&keys[..], &[b"T/a".to_vec(), b"T/b".to_vec()]);
         assert!(window.keys(2).is_none());
         assert!(window.keys(0).is_none());
+    }
+
+    #[test]
+    fn keys_between_holds_every_commit_of_the_range_or_none() {
+        let mut window = ConflictWindow::new(1024);
+        for ci in 3..=5 {
+            window.record(ci, &[put(format!("T/{ci}").as_bytes())]);
+        }
+        let held = window.keys_between(2, 5).unwrap();
+        assert_eq!(held.len(), 3);
+        assert_eq!(&held[0][..], &[b"T/3".to_vec()]);
+        assert_eq!(window.keys_between(5, 5).unwrap().len(), 0);
+        assert_eq!(window.keys_between(6, 5).unwrap().len(), 0);
+        // Commit 2 is not held, nor is 6.
+        assert!(window.keys_between(1, 5).is_none());
+        assert!(window.keys_between(4, 6).is_none());
     }
 
     #[test]

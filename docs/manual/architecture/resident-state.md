@@ -39,9 +39,26 @@ with the number of tenants or properties.
 ## Entries are immutable
 
 An entry is made from one pinned snapshot and shared read-only. Nothing
-patches it in place: no deltas, no partial refresh. When its deps change it
-is dropped (on the next lookup, or by the layer's LRU) and a new one is built
-from a later snapshot.
+patches it in place. When its deps change it is dropped (on the next lookup,
+or by the layer's LRU) and a new one is built from a later snapshot.
+
+**One exception, relationship graphs.** The `graph` layer *follows* the
+tenant's adjacency instead of being dropped by it.
+- After a write to the adjacency alone, a graph stays as a **base**. A reader
+  at a later snapshot applies to it the adjacency rows the commits since then
+  wrote, taken from the in-memory conflict window, and classifies each row as
+  present or gone by reading it at its own snapshot.
+- The newest such delta is kept for the next reader to extend.
+- A write to any other dep of the graph still drops it.
+- When a commit in the range is not in the window (evicted, or applied by WAL
+  replay or replication), or the delta grows past an eighth of the graph, the
+  reader reads storage and the graph is rebuilt.
+- A reader older than the base reads storage.
+- A rebuild that raced a write to the adjacency is kept as a base at its own
+  snapshot, and rent paid toward it is not reset by those writes. So a tenant
+  whose commits keep writing relationships still gets a resident graph.
+- The test suite checks the base and delta against a graph built from
+  storage after every commit of a randomized workload, in both modes.
 
 ## Building
 
@@ -57,7 +74,8 @@ A layer is filled in one of two ways:
   would not fit its budget stops early and is not retried until a dep
   changes.
 
-A build that raced a write to one of its deps is never kept.
+A build that raced a write to one of its deps is never kept as current
+(see the exception for relationship graphs above).
 
 ## Budgets
 
