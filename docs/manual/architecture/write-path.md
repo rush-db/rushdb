@@ -151,9 +151,12 @@ For each commit in the group, the deriver computes derived rows —
 counters, presence rows, value-dictionary refcounts, array markers,
 declared-index entries — from the commit's base operations and the state
 just before it: the shard's committed state plus the earlier commits of the
-same group. Derived rows are **not** logged and never enter a conflict set;
-every node and every replay recomputes them identically from the same base
-log. See [derived state](derived-state.md).
+same group. Derived rows are **not** logged, and two commits writing the
+same derived row never conflict: every node and every replay recomputes them
+identically from the same base log. Their keys still join the conflict
+window, so a transaction that read through a derived row (a value or label
+index, a presence row) fails validation when a later commit changes it. See
+[derived state](derived-state.md).
 
 Derivation reads the group's earlier commits through borrowed references
 to their operations, and the backend applies each commit's base and derived
