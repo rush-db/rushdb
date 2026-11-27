@@ -876,3 +876,81 @@ fn counters_move_for_every_event() {
     assert_eq!((stats.verify, stats.verify_mismatch), (1, 0));
     assert!(stats.build_seconds >= 0.0);
 }
+
+/// [`Probe`] following its key's first dep by a delta over its entry.
+#[derive(Default)]
+struct Following(Probe);
+
+impl Resident for Following {
+    type Key = Key;
+    type Value = Option<Vec<u8>>;
+    const NAME: &'static str = "following";
+    const BUDGET: Budget = Budget::Columns;
+
+    fn deps(&self, key: &Key, view: &ReadView) -> Result<Vec<Dep>, StorageError> {
+        self.0.deps(key, view)
+    }
+
+    fn build(
+        &self,
+        key: &Key,
+        view: &ReadView,
+        cx: &BuildCx,
+    ) -> Result<Option<Self::Value>, BuildError> {
+        self.0.build(key, view, cx)
+    }
+
+    fn bytes(value: &Self::Value) -> usize {
+        Probe::bytes(value)
+    }
+
+    fn follows(&self, key: &Key) -> Option<Dep> {
+        key.deps.first().copied()
+    }
+}
+
+#[test]
+fn a_followed_write_keeps_the_entry_as_a_base_and_any_other_drops_it() {
+    let store = store();
+    let key = probe(T1, 2020);
+    let before = store.read_view().unwrap();
+    write(&store, &[(key.row.clone(), b"a")]);
+    let view = store.read_view().unwrap();
+    let layer = store.residents().layer::<Following>();
+    layer.offer(key.clone(), &view, Arc::new(view.get(&key.row).unwrap()));
+    let (_, version) = layer.get_base(&key, &view).unwrap();
+    assert!(layer.get(&key, &view).is_some());
+
+    // A write to the followed dep: a miss, but still a base whose delta
+    // the conflict window holds.
+    let ci = write(&store, &[(key.row.clone(), b"b")]);
+    let now = store.read_view().unwrap();
+    assert!(layer.get(&key, &now).is_none());
+    let (base, at) = layer.get_base(&key, &now).unwrap();
+    assert_eq!((*base).as_deref(), Some(&b"a"[..]));
+    assert_eq!(at, version);
+    let written = store
+        .residents()
+        .committed_keys_between(version, now.commit_index())
+        .unwrap();
+    assert!(written.iter().any(|keys| keys.contains(&key.row)));
+    assert_eq!(now.commit_index(), ci);
+    // A reader older than the base gets none.
+    assert!(layer.get_base(&key, &before).is_none());
+    assert_eq!(snapshot_of(&store, "following").based, 2);
+
+    // A write no family claims raises the tenant's own dep: no base.
+    write(&store, &[(keys::key(T1, &[b"unclassified"]), b"x")]);
+    let later = store.read_view().unwrap();
+    assert!(layer.get_base(&key, &later).is_none());
+    assert_eq!(snapshot_of(&store, "following").invalidations, 1);
+}
+
+fn snapshot_of(store: &Store, name: &str) -> LayerSnapshot {
+    store
+        .residents()
+        .snapshots()
+        .into_iter()
+        .find(|layer| layer.layer == name)
+        .unwrap_or_default()
+}

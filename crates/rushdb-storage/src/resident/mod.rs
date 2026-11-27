@@ -135,6 +135,16 @@ pub trait Resident: Default + Send + Sync + 'static {
 
     /// Resident bytes of `value`.
     fn bytes(value: &Self::Value) -> usize;
+
+    /// The one dep of `key` whose writes the layer follows itself, by a
+    /// delta over an older entry (§B7 amendment, 2026-11-27: one layer,
+    /// `graph`, under a from-scratch differential and two-mode tests). An
+    /// entry whose other deps are unchanged stays a *base* after a write
+    /// to this one: [`Layer::get`] misses on it and [`Layer::get_base`]
+    /// returns it. `None` (every other layer): any write makes it a miss.
+    fn follows(&self, _key: &Self::Key) -> Option<Dep> {
+        None
+    }
 }
 
 /// Counters and occupancy of one layer.
@@ -150,6 +160,9 @@ pub struct LayerSnapshot {
     pub hits: u64,
     /// Lookups that read storage.
     pub misses: u64,
+    /// Lookups answered from a base the reader applied its delta to
+    /// ([`Layer::get_base`]); each is also a miss of [`Layer::get`].
+    pub based: u64,
     /// Builds that finished.
     pub builds: u64,
     /// Values refused by the budget.
@@ -170,6 +183,7 @@ pub struct LayerSnapshot {
 struct Counters {
     hits: AtomicU64,
     misses: AtomicU64,
+    based: AtomicU64,
     builds: AtomicU64,
     refused: AtomicU64,
     build_nanos: AtomicU64,
@@ -329,11 +343,64 @@ impl<R: Resident> Layer<R> {
         let cache = guard.as_mut()?;
         let entry = cache.get(key)?;
         if self.shared.table.version(&entry.deps) != entry.version {
+            // A base of a followed dep stays for `get_base`.
+            if !self.followable(key, entry) {
+                cache.remove(key);
+                bump(&self.counters.invalidations);
+            }
+            return None;
+        }
+        (ci >= entry.version).then(|| (Arc::clone(&entry.value), entry.version))
+    }
+
+    /// Whether only the dep the layer follows was written since `entry`
+    /// was made.
+    fn followable(&self, key: &R::Key, entry: &Entry<R::Value>) -> bool {
+        let Some(followed) = self.resident.follows(key) else {
+            return false;
+        };
+        let others: Vec<Dep> = entry
+            .deps
+            .iter()
+            .copied()
+            .filter(|dep| *dep != followed)
+            .collect();
+        self.shared.table.version(&others) <= entry.version
+    }
+
+    /// The entry for `key` as a base for a reader at `view`, with its
+    /// version: current, or one whose only written dep since is the one
+    /// the layer follows ([`Resident::follows`]). The reader applies the
+    /// changes in `(version, view]` itself. Misses like [`Self::get`] on a
+    /// view that records its reads, and when the view predates the entry.
+    #[must_use]
+    pub fn get_base(&self, key: &R::Key, view: &ReadView) -> Option<(Arc<R::Value>, u64)> {
+        if !self.enabled() || view.records_reads() {
+            return None;
+        }
+        let mut guard = self.cache();
+        let cache = guard.as_mut()?;
+        let entry = cache.get(key)?;
+        let current = self.shared.table.version(&entry.deps) == entry.version;
+        if !current && !self.followable(key, entry) {
             cache.remove(key);
             bump(&self.counters.invalidations);
             return None;
         }
-        (ci >= entry.version).then(|| (Arc::clone(&entry.value), entry.version))
+        if view.commit_index() < entry.version {
+            return None;
+        }
+        bump(&self.counters.based);
+        Some((Arc::clone(&entry.value), entry.version))
+    }
+
+    /// Rebuild `key` in the background at a fresh view, as a paid rent
+    /// would: for a layer whose readers find the delta over its base has
+    /// grown too large to keep applying.
+    pub fn refresh(self: &Arc<Self>, key: &R::Key) {
+        if self.enabled() && self.shared.store.get().is_some() {
+            self.spawn_build(key.clone());
+        }
     }
 
     /// Keep `value`, computed by a reader at `view`, without a rebuild. Not
@@ -630,6 +697,7 @@ impl<R: Resident> LayerStats for Layer<R> {
             entries: occupancy.entries,
             hits: load(&self.counters.hits),
             misses: load(&self.counters.misses),
+            based: load(&self.counters.based),
             builds: load(&self.counters.builds),
             build_refused: load(&self.counters.refused),
             build_seconds,
@@ -820,6 +888,15 @@ impl Residents {
         for dep in written {
             self.shared.table.bump(dep, ci);
         }
+    }
+
+    /// The keys every commit in `(after, through]` wrote, oldest first, or
+    /// `None` when the store does not hold them all
+    /// ([`Store::committed_keys_between`]): what a layer following a dep
+    /// reads its delta from.
+    #[must_use]
+    pub fn committed_keys_between(&self, after: u64, through: u64) -> Option<Vec<Arc<[Vec<u8>]>>> {
+        self.shared.store()?.committed_keys_between(after, through)
     }
 
     /// The version of `deps` now (0 when unwritten since open).
