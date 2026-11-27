@@ -1953,6 +1953,53 @@ mod tests {
         }
     }
 
+    /// At the smallest breadth, on points around a circle where admitted
+    /// positions lie ten apart, the walk still gathers each query's two
+    /// nearest admitted points: seeding it must not cut the bridges the
+    /// walk crosses rejected points by.
+    #[test]
+    #[expect(clippy::cast_precision_loss, reason = "angles of small test counts")]
+    fn a_narrow_filtered_walk_still_bridges_to_the_nearest_admitted_points() {
+        let vectors: Vec<Vec<f32>> = (0..1_000)
+            .map(|i| {
+                let angle = i as f32 * 6.2 / 1_000.0;
+                vec![angle.cos(), angle.sin()]
+            })
+            .collect();
+        let frozen = FrozenSegment::build_in_memory(
+            entries_for(&vectors, 0, 0),
+            ok(&vectors),
+            2,
+            Similarity::Cosine,
+        )
+        .unwrap();
+        let admitted = |at: usize| at % 10 == 0 && at % 100 != 0;
+        for step in 0..40 {
+            let angle = step as f32 * 6.2 / 40.0 + 0.003;
+            let query = vec![angle.cos(), angle.sin()];
+            let mut want: Vec<(f32, usize)> = (0..vectors.len())
+                .filter(|at| admitted(*at))
+                .map(|at| (crate::score(&query, &vectors[at], Similarity::Cosine), at))
+                .collect();
+            want.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+            want.truncate(2);
+            let (keys, _) = crate::filtered_walk::gather(
+                &frozen.index,
+                &query,
+                Similarity::Cosine,
+                frozen.manifest.scalar.breadth(2, 2),
+                &admitted,
+            );
+            let mut got: Vec<(f32, usize)> = keys
+                .into_iter()
+                .map(|at| (crate::score(&query, &vectors[at], Similarity::Cosine), at))
+                .collect();
+            got.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+            got.truncate(2);
+            assert_eq!(got, want, "query at {angle}");
+        }
+    }
+
     /// An owner set the graph barely reaches still returns only admitted
     /// positions, and an empty one returns none.
     #[test]

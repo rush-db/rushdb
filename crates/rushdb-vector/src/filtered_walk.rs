@@ -15,9 +15,10 @@
 //! An owner set can admit several regions of the space that lie apart
 //! (a filter correlated with the vectors), and the region nearest the
 //! unfiltered seeds can fill the walk's breadth before any other is
-//! reached. So admitted nodes sampled across the key range seed the walk
-//! too: every admitted region large enough to be sampled has an entry
-//! point, and the best-first order decides which ones are walked.
+//! reached. So once the walk ends, admitted nodes sampled across the key
+//! range that beat what it kept restart it: every admitted region large
+//! enough to be sampled has an entry point, and the result is never worse
+//! than the walk's own.
 //!
 //! Distances during the walk come from the graph's own copy of each vector
 //! (dequantized by `usearch`), so which candidates are gathered can differ
@@ -193,12 +194,14 @@ impl Walk<'_> {
         read
     }
 
-    /// Seed the walk with admitted keys spread over `0..size`: in each of
+    /// Measure admitted keys spread over `0..size`: in each of
     /// [`SAMPLED_SEEDS`] equal stretches, the first admitted key within
     /// [`SAMPLE_PROBES`] checks from a hashed point of the stretch (its
     /// start would favour whatever owner set lines up with the stretch
-    /// size, as interleaved inserts do). A rejected key checked here still
-    /// bridges when an expansion meets it.
+    /// size, as interleaved inserts do). Only a key that beats the walk's
+    /// bound joins the frontier. A rejected key checked here is left
+    /// unseen: marked, it would no longer bridge (a bridge only crosses to
+    /// unseen keys), and a narrow walk would lose the paths it takes.
     fn sample(&mut self, size: usize) {
         let stretches = SAMPLED_SEEDS.min(size);
         for stretch in 0..stretches {
@@ -211,9 +214,41 @@ impl Walk<'_> {
             let from = usize::try_from(hashed).unwrap_or_default() % len;
             for at in (0..len.min(SAMPLE_PROBES)).map(|step| start + (from + step) % len) {
                 let key = u64::try_from(at).unwrap_or(u64::MAX);
-                if self.mark(key) == Mark::Unseen && !self.visit(key) {
+                if self.mark(key) != Mark::Unseen {
+                    continue;
+                }
+                self.stats.checked += 1;
+                if (self.admit)(at) {
+                    self.measure(key);
                     break;
                 }
+            }
+        }
+    }
+
+    /// Walk best-first from the frontier until it holds nothing better
+    /// than the worst key kept.
+    fn run(&mut self) {
+        loop {
+            while let Some(next) = self.frontier.pop() {
+                if self.bound().is_some_and(|bound| next.score < bound) {
+                    break;
+                }
+                self.expand(next.key);
+            }
+            if self.best.len() >= self.breadth {
+                break;
+            }
+            // The admitted nodes reached are exhausted short of `breadth`:
+            // the gaps between them are wider than two hops (a sparse or
+            // anti-correlated owner set). Cross further through the
+            // rejected nodes, nearest to the walk first, until admitted
+            // ones turn up again or nothing is left to reach.
+            let Some(key) = self.unbridged.pop_front() else {
+                break;
+            };
+            if self.mark(key) == Mark::Rejected {
+                self.bridge(key, usize::MAX);
             }
         }
     }
@@ -294,9 +329,6 @@ pub(crate) fn gather(
     let seeds = index
         .search(query, SEEDS.min(size))
         .map_or_default(|matches| matches.keys);
-    // Sampled first, so a full breadth from the seeds' region cannot
-    // turn them away.
-    walk.sample(size);
     let mut bridges = Vec::new();
     for seed in seeds {
         if walk.mark(seed) == Mark::Unseen && walk.visit(seed) {
@@ -306,28 +338,12 @@ pub(crate) fn gather(
     for seed in bridges {
         walk.bridge(seed, SEEDS.saturating_mul(TWO_HOP_FANOUT));
     }
-    loop {
-        while let Some(next) = walk.frontier.pop() {
-            if walk.bound().is_some_and(|bound| next.score < bound) {
-                break;
-            }
-            walk.expand(next.key);
-        }
-        if walk.best.len() >= breadth {
-            break;
-        }
-        // The admitted nodes reached are exhausted short of `breadth`: the
-        // gaps between them are wider than two hops (a sparse or
-        // anti-correlated owner set). Cross further through the rejected
-        // nodes, nearest to the walk first, until admitted ones turn up
-        // again or nothing is left to reach.
-        let Some(key) = walk.unbridged.pop_front() else {
-            break;
-        };
-        if walk.mark(key) == Mark::Rejected {
-            walk.bridge(key, usize::MAX);
-        }
-    }
+    walk.run();
+    // Then from the sampled keys that beat what the walk kept: it only
+    // gains (its `best` is the best of more measured keys), and an
+    // admitted region the seeds never reached gets walked.
+    walk.sample(size);
+    walk.run();
     let stats = walk.stats;
     let mut best: Vec<Scored> = walk.best.into_iter().map(|kept| kept.0).collect();
     best.sort_unstable_by(|a, b| b.cmp(a));
