@@ -1219,6 +1219,9 @@ impl VectorEngine {
             .ann_cache
             .lock()
             .map_err(|_| "ANN cache mutex poisoned".to_string())?;
+        // A full build replaces the old generation's segment files; a
+        // refresh reopened them, so retiring them would delete what the new
+        // generation maps.
         replace_cached(
             &mut cache,
             space.space_id,
@@ -1229,7 +1232,7 @@ impl VectorEngine {
                 backing,
                 _reservation: reservation,
             }),
-            true,
+            !reopen,
             ann_cache_cap(&self.store),
         );
         Ok(generation)
