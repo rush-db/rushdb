@@ -1,7 +1,7 @@
-//! Measurement, not a gate: 2- and 3-hop neighbourhood traversals (the
-//! benchmark suite's `traversals` shapes) on adjacency read from storage,
-//! on a resident graph, and on a resident graph while a writer commits a
-//! relationship every few milliseconds (GRAPH-2). Run with
+//! Measurement, not a gate: 2- and 3-hop neighbourhood traversals from one
+//! anchor record, on adjacency read from storage, on a resident graph, and on a resident graph while a writer commits a
+//! relationship every few milliseconds (GRAPH-2), and the match alone
+//! (traversal, no page assembly) on both. Run with
 //! `cargo test -p rushdb-query --release --test traversal_measurement -- --ignored --nocapture`
 //! and `TRAVERSAL_MEASUREMENT_RECORDS` (default 20,000; five relationships
 //! per record) and `TRAVERSAL_MEASUREMENT_WRITE_MS` (default 10).
@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use rushdb_lmpg::plan::FieldChange;
 use rushdb_lmpg::{Lmpg, RecordRef};
 use rushdb_query::document::parse_document;
-use rushdb_query::{find_records, SearchRequest};
+use rushdb_query::{find_records, matching_ordinals, SearchRequest};
 use rushdb_storage::resources::StorageResources;
 use rushdb_storage::Store;
 use rushdb_types::ids::TenantId;
@@ -65,26 +65,46 @@ fn neighbourhood(anchor: usize, hops: u64) -> SearchRequest {
 }
 
 /// p50 and p95 in milliseconds of `queries` traversals of `hops` from
-/// random anchors.
+/// random anchors, and the mean records each returned: the whole page, or
+/// only the matching ordinals (traversal and match, no page assembly).
 #[expect(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
     reason = "a percentile's index and latencies in milliseconds for printing"
 )]
-fn latency(lmpg: &Lmpg, records: usize, hops: u64, queries: usize) -> (f64, f64) {
+fn latency_of(
+    lmpg: &Lmpg,
+    records: usize,
+    hops: u64,
+    queries: usize,
+    page: bool,
+) -> (f64, f64, f64) {
     let mut seed = 0x2545_F491_4F6C_DD1D_u64 ^ hops;
+    let mut returned = 0;
     let mut took: Vec<Duration> = (0..queries)
         .map(|_| {
             let req = neighbourhood(next(&mut seed, records), hops);
             let started = Instant::now();
-            find_records(lmpg, &req).unwrap();
+            returned += if page {
+                find_records(lmpg, &req).unwrap().records.len()
+            } else {
+                let snap = Arc::new(lmpg.store.read_view().unwrap());
+                matching_ordinals(lmpg, &req, &|| false, snap)
+                    .unwrap()
+                    .len()
+            };
             started.elapsed()
         })
         .collect();
     took.sort_unstable();
     let at = |q: f64| took[((took.len() - 1) as f64 * q) as usize].as_secs_f64() * 1e3;
-    (at(0.5), at(0.95))
+    (at(0.5), at(0.95), returned as f64 / queries as f64)
+}
+
+fn latency(lmpg: &Lmpg, records: usize, hops: u64, queries: usize) -> (f64, f64) {
+    let (p50, p95, _) = latency_of(lmpg, records, hops, queries, true);
+    (p50, p95)
 }
 
 /// Traverse until the graph of `K` is resident (builds are rented).
@@ -116,6 +136,12 @@ fn traversal_latency_under_steady_writes() {
         println!("{hops}-hop storage          p50 {p50:.3} ms  p95 {p95:.3} ms");
         let (p50, p95) = latency(&resident, records, hops, 400);
         println!("{hops}-hop resident         p50 {p50:.3} ms  p95 {p95:.3} ms");
+        for (name, lmpg) in [("storage", &storage), ("resident", &resident)] {
+            let (p50, p95, rows) = latency_of(lmpg, records, hops, 400, false);
+            println!(
+                "{hops}-hop {name:<8} match  p50 {p50:.3} ms  p95 {p95:.3} ms  ({rows:.1} records)"
+            );
+        }
     }
     // One relationship commit every `write_every`, on the same tenant.
     let stop = AtomicBool::new(false);
