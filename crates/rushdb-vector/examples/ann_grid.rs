@@ -10,8 +10,12 @@
 //!
 //! ```text
 //! cargo run --release -p rushdb-vector --example ann_grid -- \
-//!     BASE.npy QUERIES.npy [--threads 8] [--queries 1000] [--out grid.jsonl]
+//!     BASE.npy QUERIES.npy [--threads 8] [--queries 1000] [--out grid.jsonl] \
+//!     [--i8-widen none|eighth|quarter]
 //! ```
+//! `--i8-widen` is how much wider than `ef` an I8 graph is walked: not at all
+//! (the default), an eighth (3.0.14), or at least 16 and a quarter
+//! (`GraphScalar::breadth` since 3.0.16).
 //! `BASE.npy` and `QUERIES.npy` are little-endian `<f4` arrays of shape
 //! (n, dims). The brute-force answer is cached beside `QUERIES.npy`.
 
@@ -66,6 +70,18 @@ fn main() {
     );
     // `--only F16,I8` keeps the grid points of those scalars at the defaults.
     let only = flag("--only");
+    let widen = flag("--i8-widen").unwrap_or_else(|| "none".into());
+    let breadth = move |quantization: usearch::ScalarKind, ef: usize| -> usize {
+        if quantization != usearch::ScalarKind::I8 {
+            return K.max(ef);
+        }
+        K.max(match widen.as_str() {
+            "none" => ef,
+            "eighth" => ef + ef / 8,
+            "quarter" => (ef + 16).max(ef + ef.div_ceil(4)),
+            other => panic!("--i8-widen {other}"),
+        })
+    };
     let grid = [
         (usearch::ScalarKind::F16, 0, 0),
         (usearch::ScalarKind::F32, 0, 0),
@@ -91,6 +107,7 @@ fn main() {
             (dims, &efs),
             threads,
             (quantization, connectivity, expansion_add),
+            &breadth,
         );
         println!("{line}");
         if let Some(file) = out.as_mut() {
@@ -106,6 +123,7 @@ fn measure(
     (dims, efs): (usize, &[usize]),
     threads: usize,
     (quantization, connectivity, expansion_add): (usearch::ScalarKind, usize, usize),
+    breadth: &dyn Fn(usearch::ScalarKind, usize) -> usize,
 ) -> String {
     let options = usearch::IndexOptions {
         dimensions: dims,
@@ -144,7 +162,7 @@ fn measure(
         let mut hits = 0usize;
         for (q, want) in queries.chunks(dims).zip(truth) {
             let started = Instant::now();
-            let found = index.search(q, K.max(ef)).expect("search");
+            let found = index.search(q, breadth(quantization, ef)).expect("search");
             latencies.push(started.elapsed().as_secs_f64() * 1e3);
             // The exact rerank a search does on the gathered candidates.
             let mut reranked: Vec<(f32, u64)> = found

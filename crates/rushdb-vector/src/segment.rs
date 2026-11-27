@@ -86,17 +86,16 @@ pub(crate) enum GraphScalar {
     /// Two bytes per dimension: every segment built so far.
     #[default]
     F16,
-    /// One byte per dimension (not built by default yet).
+    /// One byte per dimension: segments built since 3.0.16.
     I8,
 }
 
-/// The scalar new segments are built with. An I8 graph gathering
-/// `ef + ef / 8` was about a third faster with half the graph memory on
-/// 100,000 text embeddings of 1,536 dimensions, but its recall@10 stayed
-/// below F16's at small breadths (0.822 against 0.853 at ef 16, 0.957
-/// against 0.969 at ef 64), so F16 stays the default; I8 waits for a
-/// widening that keeps recall at every breadth.
-pub(crate) const NEW_GRAPH_SCALAR: GraphScalar = GraphScalar::F16;
+/// The scalar new segments are built with. On 100,000 text embeddings of
+/// 1,536 dimensions an I8 graph walked [`GraphScalar::breadth`] wide kept
+/// at least F16's recall@10 at every ef from 16 to 256 (0.98 against 0.98
+/// at ef 128) with half the graph memory and a 28% faster walk at ef 128.
+/// Segments built as F16 keep opening as F16.
+pub(crate) const NEW_GRAPH_SCALAR: GraphScalar = GraphScalar::I8;
 
 impl GraphScalar {
     /// Bytes per dimension of the graph's copy of a vector.
@@ -2063,6 +2062,92 @@ mod tests {
             FrozenSegment::build_in_memory(entries, ok(&vectors), dims, Similarity::Cosine)
                 .unwrap();
         assert_eq!(rebuilt.manifest().scalar, NEW_GRAPH_SCALAR);
+    }
+
+    /// An index whose older segment is an F16 graph and whose newer one is
+    /// I8 (a store built before 3.0.16 that keeps growing) answers from both:
+    /// each segment is walked at its own scalar's breadth and the exact
+    /// rerank merges them.
+    #[test]
+    fn an_index_of_f16_and_i8_segments_answers_from_both() {
+        let dims = 16u32;
+        let older = noise(2_000, dims as usize, 41);
+        let newer = noise(2_000, dims as usize, 42);
+        let older_entries = entries_for(&older, 0, 0);
+        let newer_entries = entries_for(&newer, 2_000, 2_000);
+        let mut store = CanonicalStore::new();
+        store.insert_all(&older_entries, &older);
+        store.insert_all(&newer_entries, &newer);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("seg-0.usearch");
+        let f16 = usearch::Index::new(&usearch_options(dims, Similarity::Cosine, GraphScalar::F16))
+            .unwrap();
+        f16.reserve(older.len()).unwrap();
+        for (key, vector) in older.iter().enumerate() {
+            f16.add(key as u64, vector).unwrap();
+        }
+        f16.save(&path.to_string_lossy()).unwrap();
+        drop(f16);
+        let manifest = SegmentManifest {
+            format_version: SEGMENT_FORMAT_VERSION,
+            input_fingerprint: segment_fingerprint(&older_entries),
+            entries: older_entries.len(),
+            dims,
+            scalar: GraphScalar::F16,
+        };
+        std::fs::write(
+            manifest_path_for(&path),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(entries_path_for(&path), encode_entries(&older_entries)).unwrap();
+        let old_segment = FrozenSegment::open(&path, dims, Similarity::Cosine)
+            .unwrap()
+            .expect("the F16 segment opens");
+        assert_eq!(old_segment.manifest().scalar, GraphScalar::F16);
+        let new_segment =
+            FrozenSegment::build_in_memory(newer_entries, ok(&newer), dims, Similarity::Cosine)
+                .unwrap();
+        assert_eq!(new_segment.manifest().scalar, GraphScalar::I8);
+        let set = SegmentSet::new();
+        set.push(Arc::new(Segment::Frozen(old_segment)));
+        set.push(Arc::new(Segment::Frozen(new_segment)));
+
+        let all: Vec<Vec<f32>> = older.iter().chain(&newer).cloned().collect();
+        let (mut hits, mut from_older, mut from_newer) = (0usize, 0usize, 0usize);
+        let queries = noise(40, dims as usize, 43);
+        for query in &queries {
+            let exact = exact_top_k(&all, query, 10);
+            let (_, found) = set
+                .search(
+                    query,
+                    10,
+                    128,
+                    Similarity::Cosine,
+                    Candidates::All,
+                    |entry| store.rerank(query, Similarity::Cosine, entry),
+                )
+                .unwrap();
+            assert_eq!(found.len(), 10);
+            for scored in &found {
+                if scored.source.owner_ord < 2_000 {
+                    from_older += 1;
+                } else {
+                    from_newer += 1;
+                }
+            }
+            hits += exact
+                .iter()
+                .filter(|&&i| found.iter().any(|f| f.source.owner_ord == i as u64))
+                .count();
+        }
+        let wanted = 10 * queries.len();
+        assert!(hits * 100 >= wanted * 95, "recall@10 {hits}/{wanted}");
+        assert!(
+            from_older > 0 && from_newer > 0,
+            "older {from_older}, newer {from_newer}"
+        );
     }
 
     #[test]

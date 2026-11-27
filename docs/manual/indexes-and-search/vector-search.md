@@ -365,8 +365,9 @@ reports why in `vectorSearch.fallback`:
 The ANN graph is a rebuildable cache over the stored vectors: it is checked
 against the query's snapshot, reopened from its persisted segments after a
 restart or an idle eviction (decoding only what changed since), and kept
-current as vectors are bound. Internally it may hold vectors at reduced (16-bit)
-precision; results are always reranked with the stored 32-bit vectors. See
+current as vectors are bound. Internally it holds vectors at reduced precision
+(8-bit for segments built since 3.0.16, 16-bit before) and walks the graph wider
+to make up for it; results are always reranked with the stored 32-bit vectors. See
 [Vector internals](../architecture/vector-internals.md).
 
 ### Filters
