@@ -1760,6 +1760,10 @@ pub struct VectorSearchReport {
     /// The gather breadth, when the search ran on the ANN graph.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ef: Option<usize>,
+    /// `filtered` when the ANN walk measured only the vectors the predicate
+    /// matches (`resources.vector-filtered-walk`); absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub walk: Option<String>,
     /// Why a search that would use the ANN graph was answered exactly:
     /// `smallCandidateSet` (a forced `ann` whose filtered pool is small
     /// enough to score exactly, `resources.vector-exact-max-pool`: cheaper

@@ -1281,7 +1281,16 @@ impl VectorEngine {
         candidates: Candidates<'_>,
     ) -> Result<Vec<ScoredSource>, VectorError> {
         Ok(self
-            .ann_in_view(snap, space, query, k, ef, candidates, None)?
+            .ann_in_view(
+                snap,
+                space,
+                query,
+                k,
+                ef,
+                candidates,
+                None,
+                crate::segment::GraphWalk::Usearch,
+            )?
             .0)
     }
 
@@ -1298,6 +1307,7 @@ impl VectorEngine {
         ef: usize,
         candidates: Candidates<'_>,
         min_score: Option<f32>,
+        walk: crate::segment::GraphWalk,
     ) -> Result<(Vec<ScoredSource>, SearchPath), VectorError> {
         let exact =
             |reason: FallbackReason| -> Result<(Vec<ScoredSource>, SearchPath), VectorError> {
@@ -1369,11 +1379,15 @@ impl VectorEngine {
             };
 
         let (candidate_count, mut out) = match &cached.backing {
-            AnnBacking::Segments(set) => {
-                set.search(query, k, requested, space.similarity, candidates, |entry| {
-                    rerank(entry.source, entry.slot, entry.value_hash)
-                })?
-            }
+            AnnBacking::Segments(set) => set.search_walking(
+                query,
+                k,
+                requested,
+                space.similarity,
+                candidates,
+                walk,
+                |entry| rerank(entry.source, entry.slot, entry.value_hash),
+            )?,
             #[cfg(feature = "turbovec")]
             AnnBacking::Provider(provider) => {
                 // turbovec has no filtered search, so its gather is

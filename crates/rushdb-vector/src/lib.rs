@@ -9,6 +9,7 @@
 pub mod ann;
 mod arena;
 mod exact;
+mod filtered_walk;
 pub mod kernel;
 pub mod search;
 pub mod structural;

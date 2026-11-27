@@ -127,6 +127,16 @@ impl GraphScalar {
     }
 }
 
+/// How a search walks a frozen segment's graph under an owner set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GraphWalk {
+    /// `usearch`'s filtered search: a distance to every node reached.
+    Usearch,
+    /// The base-layer walk that measures only admitted nodes
+    /// ([`crate::filtered_walk`]).
+    Filtered,
+}
+
 /// Fingerprints a segment's entries the same way as
 /// `ann::generation_fingerprint`, so a frozen segment's reconciliation
 /// check is defined identically to the single-generation path's.
@@ -702,6 +712,27 @@ impl FrozenSegment {
         found.map_or_default(|matches| matches.keys.into_iter().map(|key| key as usize).collect())
     }
 
+    /// [`Self::gather`] with `walk`: [`GraphWalk::Filtered`] walks the base
+    /// layer itself and measures only admitted positions
+    /// ([`crate::filtered_walk`]).
+    fn gather_walking(
+        &self,
+        query: &[f32],
+        k: usize,
+        ef: usize,
+        similarity: Similarity,
+        admit: Option<&dyn Fn(usize) -> bool>,
+        walk: GraphWalk,
+    ) -> Vec<usize> {
+        match (walk, admit) {
+            (GraphWalk::Filtered, Some(admit)) => {
+                let breadth = self.manifest.scalar.breadth(k, ef);
+                crate::filtered_walk::gather(&self.index, query, similarity, breadth, admit).0
+            }
+            _ => self.gather(query, k, ef, admit),
+        }
+    }
+
     /// This segment's persisted manifest. Not yet surfaced by
     /// `ann_lifecycle_in_view` (which reports the space-level `AnnManifest`
     /// from the KV store, not per-segment provenance) — exercised today by
@@ -820,10 +851,11 @@ impl Segment {
         ef: usize,
         similarity: Similarity,
         admit: Option<&dyn Fn(usize) -> bool>,
+        walk: GraphWalk,
     ) -> Vec<usize> {
         match self {
             Segment::Hot(hot) => hot.gather(query, k, similarity, admit),
-            Segment::Frozen(frozen) => frozen.gather(query, k, ef, admit),
+            Segment::Frozen(frozen) => frozen.gather_walking(query, k, ef, similarity, admit, walk),
         }
     }
 }
@@ -1310,6 +1342,32 @@ impl SegmentSet {
         candidates: Candidates<'_>,
         rerank: impl Fn(&SegmentEntry) -> Result<ScoredSource, VectorError>,
     ) -> Result<(usize, Vec<ScoredSource>), VectorError> {
+        self.search_walking(
+            query,
+            k,
+            ef,
+            similarity,
+            candidates,
+            GraphWalk::Usearch,
+            rerank,
+        )
+    }
+
+    /// [`Self::search`] walking each frozen graph with `walk`.
+    ///
+    /// # Errors
+    /// As [`Self::search`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn search_walking(
+        &self,
+        query: &[f32],
+        k: usize,
+        ef: usize,
+        similarity: Similarity,
+        candidates: Candidates<'_>,
+        walk: GraphWalk,
+        rerank: impl Fn(&SegmentEntry) -> Result<ScoredSource, VectorError>,
+    ) -> Result<(usize, Vec<ScoredSource>), VectorError> {
         let state = self.state.load_full();
         if state.segments.is_empty() || k == 0 {
             return Ok((0, Vec::new()));
@@ -1330,11 +1388,13 @@ impl SegmentSet {
                 segment
                     .entries()
                     .get(index)
-                    .is_some_and(|entry| live(index, entry) && candidates.admits(entry.source))
+                    // The owner set rejects most positions of a selective
+                    // filter and costs less than the live map's lookup.
+                    .is_some_and(|entry| candidates.admits(entry.source) && live(index, entry))
             };
             let admit: Option<&dyn Fn(usize) -> bool> =
                 matches!(candidates, Candidates::Owners { .. }).then_some(&in_walk);
-            let gathered = segment.gather(query, gather_k, gather_k, similarity, admit);
+            let gathered = segment.gather(query, gather_k, gather_k, similarity, admit, walk);
             if let Some(started) = started {
                 let kind = usize::from(matches!(**segment, Segment::Frozen(_)));
                 profile_gather[kind].0 += 1;
@@ -1728,6 +1788,119 @@ mod tests {
                     .collect()
             })
             .collect()
+    }
+
+    /// Recall@10 of the filtered walk against the exact top 10 of the
+    /// admitted vectors, at a breadth of `ef`, for owner sets admitting
+    /// `percent` of the positions (a fixed hash, so uncorrelated with the
+    /// query).
+    #[expect(clippy::cast_precision_loss, reason = "a ratio of small test counts")]
+    fn filtered_walk_recall(
+        frozen: &FrozenSegment,
+        vectors: &[Vec<f32>],
+        queries: &[Vec<f32>],
+        percent: u64,
+        ef: usize,
+    ) -> (f64, crate::filtered_walk::WalkStats) {
+        let admitted =
+            |at: usize| ((at as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) % 100 < percent;
+        let mut found = 0usize;
+        let mut stats = crate::filtered_walk::WalkStats::default();
+        for query in queries {
+            let mut want: Vec<(f32, usize)> = (0..vectors.len())
+                .filter(|at| admitted(*at))
+                .map(|at| (crate::score(query, &vectors[at], Similarity::Cosine), at))
+                .collect();
+            want.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+            want.truncate(10);
+            let (keys, walked) = crate::filtered_walk::gather(
+                &frozen.index,
+                query,
+                Similarity::Cosine,
+                frozen.manifest.scalar.breadth(10, ef),
+                &admitted,
+            );
+            assert!(
+                keys.iter().all(|at| admitted(*at)),
+                "{percent}%: a rejected key"
+            );
+            stats.measured += walked.measured;
+            stats.checked += walked.checked;
+            stats.bridged += walked.bridged;
+            let mut got: Vec<(f32, usize)> = keys
+                .into_iter()
+                .map(|at| (crate::score(query, &vectors[at], Similarity::Cosine), at))
+                .collect();
+            got.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+            got.truncate(10);
+            found += got
+                .iter()
+                .filter(|hit| want.iter().any(|w| w.1 == hit.1))
+                .count();
+        }
+        (found as f64 / (queries.len() * 10) as f64, stats)
+    }
+
+    /// The filtered walk finds the admitted neighbours of a query across
+    /// middling selectivities, measures only admitted vectors, and checks
+    /// each position against the filter at most once.
+    #[test]
+    fn a_filtered_walk_keeps_recall_measuring_only_admitted_vectors() {
+        let vectors = noise(6_000, 16, 11);
+        let frozen = FrozenSegment::build_in_memory(
+            entries_for(&vectors, 0, 0),
+            ok(&vectors),
+            16,
+            Similarity::Cosine,
+        )
+        .unwrap();
+        let queries = noise(30, 16, 123);
+        for percent in [5, 10, 20, 40] {
+            let (recall, stats) = filtered_walk_recall(&frozen, &vectors, &queries, percent, 64);
+            assert!(recall >= 0.9, "{percent}%: recall@10 {recall}");
+            assert!(
+                stats.checked <= queries.len() * vectors.len(),
+                "{percent}%: {} checks",
+                stats.checked
+            );
+            // Fewer distances than an exact scan of the admitted positions.
+            assert!(
+                stats.measured
+                    < queries.len() * vectors.len() * usize::try_from(percent).unwrap() / 100,
+                "{percent}%: {} measured",
+                stats.measured
+            );
+        }
+    }
+
+    /// An owner set the graph barely reaches still returns only admitted
+    /// positions, and an empty one returns none.
+    #[test]
+    fn a_filtered_walk_over_a_tiny_owner_set_returns_only_its_owners() {
+        let vectors = noise(2_000, 8, 5);
+        let frozen = FrozenSegment::build_in_memory(
+            entries_for(&vectors, 0, 0),
+            ok(&vectors),
+            8,
+            Similarity::Cosine,
+        )
+        .unwrap();
+        let query = noise(1, 8, 77).remove(0);
+        let few = |at: usize| matches!(at, 3 | 1_234 | 1_999);
+        let (keys, _) =
+            crate::filtered_walk::gather(&frozen.index, &query, Similarity::Cosine, 10, &few);
+        assert!(keys.len() <= 3);
+        assert!(keys.iter().all(|at| few(*at)));
+        let (none, stats) =
+            crate::filtered_walk::gather(&frozen.index, &query, Similarity::Cosine, 10, &|_| false);
+        assert!(none.is_empty());
+        assert_eq!(stats.measured, 0);
+        // Through `gather_walking`, a walk without an owner set is the
+        // graph's own search.
+        assert_eq!(
+            frozen.gather_walking(&query, 4, 16, Similarity::Cosine, None, GraphWalk::Filtered),
+            frozen.gather(&query, 4, 16, None)
+        );
     }
 
     /// The per-query `ef` decides the graph walk: a smaller `ef` visits

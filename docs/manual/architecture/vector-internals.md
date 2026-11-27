@@ -228,6 +228,20 @@ sequenceDiagram
   `min(ef, k)` candidates, the search falls through to exact. The optional
   turbovec provider has no filtered search; it post-filters a gather widened
   by the exact selectivity (candidates over entries).
+- **Measuring only admitted nodes (`vector-filtered-walk`).** usearch's
+  filtered search computes a distance to every node it reaches, admitted or
+  not, so at selectivity `s` it measures about `ef / s` vectors. With
+  `vector-filtered-walk` on, a filter matching at least 3% of the index walks
+  each frozen graph's base layer in `rushdb-vector`'s own loop
+  (`filtered_walk.rs`), in the ACORN style. An unfiltered search of 16
+  candidates descends the upper layers and seeds the walk. An admitted
+  neighbour is measured from the graph's copy of its vector. A rejected one
+  is not measured; it is a bridge, whose own unseen neighbours (at most twice
+  its neighbour count) are checked in its place. Each position is checked
+  against the filter at most once per segment. Routing sends such a filter to
+  this walk while its pool is at least `2 × 16 × ef` owners, and scores it
+  exactly below that. The breadth, the exact rerank and the `lowConfidence`
+  fall-through are unchanged.
 - **Per-query breadth.** The walk keeps exactly `max(ef, k)` candidates:
   segments are opened with the smallest search expansion `usearch` allows, and
   `usearch` widens the walk to the number of results requested, so a query's

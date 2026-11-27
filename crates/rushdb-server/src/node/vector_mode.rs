@@ -116,9 +116,23 @@ impl Node {
         let pool = candidates.map_or(ready, |owners| owners.min(ready));
         let ef = search.ef.filter(|ef| *ef > 0);
         let walk_ef = ef.unwrap_or(self.vector_default_ef).max(search.k);
-        let ann = SearchMode::Ann { ef: walk_ef };
+        // The filtered walk measures about `ef` admitted vectors whatever
+        // the selectivity, so with it a filtered pool is exact only while
+        // scoring it costs no more than twice the walk; under a fixed
+        // pool, or below the selectivity it is trusted at, routing is as
+        // before.
+        let filtered_walk = self.vector_filtered_walk
+            && candidates.is_some()
+            && matches!(self.vector_exact_max_pool, ExactPool::Auto)
+            && walk_admits_enough(pool, ready);
+        let ann = if filtered_walk {
+            SearchMode::FilteredAnn { ef: walk_ef }
+        } else {
+            SearchMode::Ann { ef: walk_ef }
+        };
         let small = match self.vector_exact_max_pool {
             ExactPool::Fixed(max) => pool <= max,
+            ExactPool::Auto if filtered_walk => !walk_costs_half(pool, walk_ef),
             ExactPool::Auto => exact_costs_less(
                 pool,
                 ready,
@@ -180,6 +194,35 @@ const UNFILTERED_WORK_PER_EF: u128 = 144_000;
 /// 13,000 (`ef` 128) and 27,000 (`ef` 512), 1,000,000 × 768-d at about
 /// 75,000 and 150,000. This constant puts the bound within 13% of each.
 const FILTERED_WORK_PER_EF: u128 = 26_000;
+
+/// Exactly scored owners that cost what one unit of `ef` of the filtered
+/// walk costs: the walk measures about `ef` admitted vectors from the graph's
+/// copy, plus a filter check per node it reaches and the exact rerank,
+/// while exact reads and scores every owner's vector.
+const FILTERED_WALK_OWNERS_PER_EF: u128 = 16;
+
+/// The least share of the index, in thousandths, a filtered walk is routed
+/// for. Below it the admitted nodes are too sparse in the graph for the
+/// two-hop bridges to connect them reliably, and exact scoring is cheap.
+const FILTERED_WALK_MIN_PERMILLE: u128 = 30;
+
+/// Whether `pool` of `ready` vectors is a large enough share of the index
+/// for the filtered walk.
+fn walk_admits_enough(pool: u64, ready: u64) -> bool {
+    ready > 0
+        && u128::from(pool).saturating_mul(1_000)
+            >= FILTERED_WALK_MIN_PERMILLE.saturating_mul(u128::from(ready))
+}
+
+/// Whether the filtered walk at breadth `ef` is expected to cost at most
+/// half of scoring `pool` owners exactly.
+fn walk_costs_half(pool: u64, ef: usize) -> bool {
+    let ef = u128::try_from(ef).unwrap_or(u128::MAX);
+    u128::from(pool)
+        >= FILTERED_WALK_OWNERS_PER_EF
+            .saturating_mul(ef)
+            .saturating_mul(2)
+}
 
 /// Whether scoring `pool` vectors of `dims` exactly is expected to cost less
 /// than an ANN walk of breadth `ef` over an index of `ready` vectors that
@@ -243,7 +286,7 @@ impl RequestScope<'_> {
         )?;
         let planned = match route.mode {
             SearchMode::Exact => SearchPath::Exact,
-            SearchMode::Ann { .. } => SearchPath::Ann,
+            SearchMode::Ann { .. } | SearchMode::FilteredAnn { .. } => SearchPath::Ann,
         };
         let search = serde_json::from_value(vector_search_report(&route, planned))
             .map_err(|error| error.to_string())?;
@@ -268,8 +311,13 @@ impl RequestScope<'_> {
 /// The `vectorSearch` report returned next to a search's rows (and by
 /// `explain`, for the route alone).
 pub(super) fn vector_search_report(route: &VectorRoute, path: SearchPath) -> serde_json::Value {
+    let mut walk = None;
     let (taken, ef, fallback) = match (path, route.mode) {
         (SearchPath::Ann, SearchMode::Ann { ef }) => ("ann", Some(ef), None),
+        (SearchPath::Ann, SearchMode::FilteredAnn { ef }) => {
+            walk = Some("filtered");
+            ("ann", Some(ef), None)
+        }
         (SearchPath::ExactFallback(reason), _) => (
             "exact",
             None,
@@ -286,6 +334,9 @@ pub(super) fn vector_search_report(route: &VectorRoute, path: SearchPath) -> ser
     if let Some(ef) = ef {
         report["ef"] = ef.into();
     }
+    if let Some(walk) = walk {
+        report["walk"] = walk.into();
+    }
     if let Some(fallback) = fallback {
         report["fallback"] = fallback.into();
     }
@@ -294,7 +345,29 @@ pub(super) fn vector_search_report(route: &VectorRoute, path: SearchPath) -> ser
 
 #[cfg(test)]
 mod tests {
-    use super::{exact_costs_less, FILTERED_WORK_PER_EF, UNFILTERED_WORK_PER_EF};
+    use super::{
+        exact_costs_less, walk_admits_enough, walk_costs_half, FILTERED_WALK_OWNERS_PER_EF,
+        FILTERED_WORK_PER_EF, UNFILTERED_WORK_PER_EF,
+    };
+
+    #[test]
+    fn the_filtered_walk_takes_filters_from_three_percent_of_the_index() {
+        assert!(!walk_admits_enough(2_999, 100_000));
+        assert!(walk_admits_enough(3_000, 100_000));
+        assert!(walk_admits_enough(100_000, 100_000));
+        assert!(!walk_admits_enough(0, 0));
+        assert!(walk_admits_enough(u64::MAX, u64::MAX));
+    }
+
+    #[test]
+    fn the_filtered_walk_is_taken_where_it_costs_half_of_exact() {
+        let least = u64::try_from(FILTERED_WALK_OWNERS_PER_EF * 2 * 128).unwrap();
+        assert!(!walk_costs_half(least - 1, 128));
+        assert!(walk_costs_half(least, 128));
+        // A wider walk needs a larger pool to pay.
+        assert!(!walk_costs_half(least, 256));
+        assert!(!walk_costs_half(u64::MAX, usize::MAX));
+    }
 
     /// The largest pool a filtered search over `ready` vectors of `dims`
     /// answers exactly at `ef`.
