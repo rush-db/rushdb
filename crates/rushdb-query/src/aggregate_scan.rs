@@ -22,7 +22,9 @@ use std::sync::Arc;
 
 use rushdb_lmpg::reconstruct::ReconstructSession;
 
-use crate::aggregate_rows::{row_bytes, Cell, CodedPlan, Partial, RowCtx, RowPlan};
+use crate::aggregate_rows::{
+    row_bound, row_bytes, BatchScratch, Cell, CodedPlan, Partial, RowCtx, RowPlan,
+};
 use crate::columns::{self, Column};
 use crate::matches::{related_bind, row_matches};
 use crate::planner::index_candidates_with_budget;
@@ -389,11 +391,14 @@ impl Shared<'_> {
 }
 
 /// One part's state for folding rows by code: the position in the
-/// columns and the cache from key codes to groups.
+/// columns, the cache from key codes to groups, and the matched members
+/// held back to fold as one run ([`flush`]).
 #[derive(Default)]
 struct Coded {
     from: usize,
     groups: crate::aggregate_rows::GroupCache,
+    pending: Vec<usize>,
+    scratch: BatchScratch,
 }
 
 /// The context record `ord`'s row folds in: what its alias reads may hold
@@ -409,50 +414,125 @@ fn row_context<'a>(scan: &Scan<'a>, ord: u64, held: usize) -> RowCtx<'a> {
     }
 }
 
-/// Fold candidate `ord` from the row's resident columns by code; `None`
-/// when the pass does not fold by code or `ord` is not a column member
-/// (the caller builds the row). The transient row is charged as the built
-/// row would be, beside `held` (what the pass and this part retain).
-fn fold_coded(
-    shared: &Shared<'_>,
-    (scan, ord): (&Scan<'_>, u64),
-    coded: &mut Coded,
-    (held, groups): (usize, &mut Partial),
-) -> Result<Option<usize>, QueryError> {
-    let (Some(plan_coded), Some(row)) = (&shared.coded, &shared.rows.columns) else {
-        return Ok(None);
-    };
-    let Some(at) = row
+/// Candidate `ord`'s position in the row's resident columns, when the pass
+/// folds by code and `ord` is a column member (else the caller builds the
+/// row).
+fn coded_position(shared: &Shared<'_>, ord: u64, coded: &mut Coded) -> Option<usize> {
+    shared.coded.as_ref()?;
+    let at = shared
+        .rows
         .columns
-        .first()
-        .and_then(|first| first.seek(ord, coded.from))
-    else {
-        return Ok(None);
-    };
+        .as_ref()?
+        .columns
+        .first()?
+        .seek(ord, coded.from)?;
     coded.from = at;
+    Some(at)
+}
+
+/// Fold the members held back in `coded` (in order): as one run when
+/// nothing can fail on it, else one by one, each charged as
+/// [`fold_coded_at`] charges it. Run before anything after them can fail,
+/// so an error is the one the first failing row raises.
+fn flush(
+    (scan, shared): (&Scan<'_>, &Shared<'_>),
+    coded: &mut Coded,
+    groups: &mut Partial,
+    own: &mut usize,
+) -> Result<(), QueryError> {
+    if coded.pending.is_empty() {
+        return Ok(());
+    }
+    let pending = std::mem::take(&mut coded.pending);
+    let folded = fold_pending((scan, shared), coded, &pending, groups, own);
+    // Keep the buffer for the next run.
+    coded.pending = pending;
+    coded.pending.clear();
+    folded
+}
+
+fn fold_pending(
+    (scan, shared): (&Scan<'_>, &Shared<'_>),
+    coded: &mut Coded,
+    pending: &[usize],
+    groups: &mut Partial,
+    own: &mut usize,
+) -> Result<(), QueryError> {
+    let (Some(plan_coded), Some(row)) = (&shared.coded, &shared.rows.columns) else {
+        return Ok(());
+    };
+    // What this part retains, and every part's partials: the run must fit
+    // beside both.
+    let room = scan.budget.map(|limit| {
+        limit.saturating_sub(
+            shared
+                .base
+                .saturating_add(*own)
+                .saturating_add(shared.retained.load(Ordering::SeqCst)),
+        )
+    });
+    if let Some(added) = groups.accumulate_batch(
+        (scan.plan, plan_coded),
+        (row.columns, pending),
+        (&mut coded.groups, &mut coded.scratch),
+        room,
+    )? {
+        return charge(shared, scan.budget, own, added);
+    }
+    for &at in pending {
+        let added = fold_coded_at(
+            (scan, plan_coded, row.columns),
+            at,
+            &mut coded.groups,
+            (shared.base.saturating_add(*own), groups),
+        )?;
+        charge(shared, scan.budget, own, added)?;
+    }
+    Ok(())
+}
+
+/// Fold member `at` of the row's resident columns by code. The transient
+/// row is charged as the built row would be, beside `held` (what the pass
+/// and this part retain).
+fn fold_coded_at(
+    (scan, plan_coded, columns): (&Scan<'_>, &CodedPlan, &[Arc<Column>]),
+    at: usize,
+    cache: &mut crate::aggregate_rows::GroupCache,
+    (held, groups): (usize, &mut Partial),
+) -> Result<usize, QueryError> {
     // A row's bytes never exceed the columns' bound: when the bound fits,
     // so does every row, and the check cannot fail.
-    let bound = row.columns.iter().fold(0usize, |sum, column| {
-        sum.saturating_add(std::mem::size_of::<Option<Cell>>())
-            .saturating_add(column.max_heap_bytes())
-    });
+    let bound = row_bound(columns);
     if scan
         .budget
         .is_some_and(|limit| held.saturating_add(bound) > limit)
     {
-        let row_bytes = row.columns.iter().fold(0usize, |sum, column| {
+        let row_bytes = columns.iter().fold(0usize, |sum, column| {
             sum.saturating_add(std::mem::size_of::<Option<Cell>>())
                 .saturating_add(column.heap_bytes(at))
         });
         Budget::WorkingSet.check(scan.budget, held.saturating_add(row_bytes))?;
     }
-    groups
-        .accumulate_coded(
-            (scan.plan, plan_coded),
-            (row.columns, at),
-            &mut coded.groups,
-        )
-        .map(Some)
+    groups.accumulate_coded((scan.plan, plan_coded), (columns, at), cache)
+}
+
+/// Charge `added` bytes a part's partial newly holds: to the part and to
+/// every part's total, which must stay within the budget.
+fn charge(
+    shared: &Shared<'_>,
+    budget: Option<usize>,
+    own: &mut usize,
+    added: usize,
+) -> Result<(), QueryError> {
+    if added > 0 {
+        *own = own.saturating_add(added);
+        let total = shared
+            .retained
+            .fetch_add(added, Ordering::SeqCst)
+            .saturating_add(added);
+        Budget::WorkingSet.check(budget, shared.base.saturating_add(total))?;
+    }
+    Ok(())
 }
 
 /// How the predicate was answered, for the rent it pays.
@@ -652,32 +732,47 @@ fn run_part(
     let mut own = own_candidates;
     Budget::WorkingSet.check(budget, shared.base.saturating_add(own))?;
     for (i, &ord) in ords.iter().enumerate() {
-        if i % 256 == 0 && stopped() {
-            return Err(if shared.stop.load(Ordering::Relaxed) {
-                PartError::Stopped
-            } else {
-                PartError::Failed(QueryError::Cancelled)
-            });
+        if i % 256 == 0 {
+            // Matches held back are folded before anything later can fail
+            // or stop the part.
+            flush((scan, shared), &mut coded, &mut out.groups, &mut own)?;
+            if stopped() {
+                return Err(if shared.stop.load(Ordering::Relaxed) {
+                    PartError::Stopped
+                } else {
+                    PartError::Failed(QueryError::Cancelled)
+                });
+            }
         }
         if shared.check {
             out.checked += 1;
-            let from_columns = match (&shared.predicate_columns, shared.predicate) {
-                (Some(columns), Some(expr)) => columns
-                    .row(ord, &mut predicate_cursor, &mut predicate_cells)
-                    .map(|obj| row_matches(&ctx, expr, &obj, &mut working, ord)),
-                _ => None,
+            let mut check = || -> Result<bool, QueryError> {
+                let from_columns = match (&shared.predicate_columns, shared.predicate) {
+                    (Some(columns), Some(expr)) => columns
+                        .row(ord, &mut predicate_cursor, &mut predicate_cells)
+                        .map(|obj| row_matches(&ctx, expr, &obj, &mut working, ord)),
+                    _ => None,
+                };
+                Ok(match from_columns {
+                    Some(matched) => matched? && related_bind(&ctx, scan.search, ord)?,
+                    None => is_match(
+                        &ctx,
+                        scan.search,
+                        shared.predicate,
+                        shared.predicate_fields,
+                        &mut session,
+                        &mut working,
+                        ord,
+                    )?,
+                })
             };
-            let matched = match from_columns {
-                Some(matched) => matched? && related_bind(&ctx, scan.search, ord)?,
-                None => is_match(
-                    &ctx,
-                    scan.search,
-                    shared.predicate,
-                    shared.predicate_fields,
-                    &mut session,
-                    &mut working,
-                    ord,
-                )?,
+            let matched = match check() {
+                Ok(matched) => matched,
+                Err(error) => {
+                    // An earlier match's fold error comes first.
+                    flush((scan, shared), &mut coded, &mut out.groups, &mut own)?;
+                    return Err(error.into());
+                }
             };
             if !matched {
                 continue;
@@ -691,42 +786,33 @@ fn run_part(
                 std::mem::size_of::<u64>()
             }
             Mode::Groups => {
-                if let Some(added) = fold_coded(
-                    shared,
-                    (scan, ord),
-                    &mut coded,
-                    (shared.base.saturating_add(own), &mut out.groups),
-                )? {
-                    added
-                } else {
-                    if !shared.rows.read(
-                        plan,
-                        snap,
-                        lmpg.tenant,
-                        &mut session,
-                        ord,
-                        (&mut row_cursor, &mut row),
-                    )? {
-                        continue;
-                    }
-                    // The row is transient: it must fit beside what this part
-                    // retains, but it is not retained itself.
-                    let row_bytes = row_bytes(&row);
-                    let held = shared.base.saturating_add(own).saturating_add(row_bytes);
-                    Budget::WorkingSet.check(budget, held)?;
-                    out.groups
-                        .accumulate(plan, &row, &row_context(scan, ord, held))?
+                if let Some(at) = coded_position(shared, ord, &mut coded) {
+                    // Folded with the run it joins ([`flush`]).
+                    coded.pending.push(at);
+                    continue;
                 }
+                flush((scan, shared), &mut coded, &mut out.groups, &mut own)?;
+                if !shared.rows.read(
+                    plan,
+                    snap,
+                    lmpg.tenant,
+                    &mut session,
+                    ord,
+                    (&mut row_cursor, &mut row),
+                )? {
+                    continue;
+                }
+                // The row is transient: it must fit beside what this part
+                // retains, but it is not retained itself.
+                let row_bytes = row_bytes(&row);
+                let held = shared.base.saturating_add(own).saturating_add(row_bytes);
+                Budget::WorkingSet.check(budget, held)?;
+                out.groups
+                    .accumulate(plan, &row, &row_context(scan, ord, held))?
             }
         };
-        if added > 0 {
-            own = own.saturating_add(added);
-            let total = shared
-                .retained
-                .fetch_add(added, Ordering::SeqCst)
-                .saturating_add(added);
-            Budget::WorkingSet.check(budget, shared.base.saturating_add(total))?;
-        }
+        charge(shared, budget, &mut own, added)?;
     }
+    flush((scan, shared), &mut coded, &mut out.groups, &mut own)?;
     Ok(out)
 }

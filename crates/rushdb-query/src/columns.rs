@@ -265,6 +265,25 @@ impl Column {
     }
 }
 
+#[cfg(test)]
+impl Column {
+    /// A column holding `cells[i]` for member `ords[i]` (ascending).
+    pub(crate) fn of_cells(ords: Vec<u64>, cells: Vec<Option<Cell>>) -> Self {
+        let mut column = Self {
+            ords,
+            tags: Vec::new(),
+            vals: Vec::new(),
+            dict: Vec::new(),
+            longest: 0,
+        };
+        let mut strings = std::collections::HashMap::new();
+        for cell in cells {
+            column.push(cell, &mut strings);
+        }
+        column
+    }
+}
+
 /// The typed columns of every label's properties.
 #[derive(Default)]
 pub(crate) struct Columns;
