@@ -120,9 +120,12 @@ fn warm(lmpg: &Lmpg, records: usize) {
 fn traversal_latency_under_steady_writes() {
     let records = usize::try_from(env("TRAVERSAL_MEASUREMENT_RECORDS", 20_000)).unwrap();
     let write_every = Duration::from_millis(env("TRAVERSAL_MEASUREMENT_WRITE_MS", 10));
+    // Adjacency, label members and index leaves all read from storage (no
+    // graph and no owner-set layer); the planner's other layers as usual.
     let (storage, _) = graph(
         Store::new_with_resources(StorageResources {
             graph_cache_bytes: 0,
+            owner_set_cache_bytes: 0,
             ..StorageResources::default()
         })
         .unwrap(),
