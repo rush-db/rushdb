@@ -1297,7 +1297,7 @@ impl VectorEngine {
     /// [`Self::search_ann_in_view`] keeping only hits scoring at least
     /// `min_score`, and reporting which path answered: ANN, or exact search
     /// after one of the fallbacks below.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub(crate) fn ann_in_view(
         &self,
         snap: &ReadView,

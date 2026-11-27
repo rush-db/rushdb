@@ -1343,6 +1343,10 @@ impl SegmentSet {
     ///
     /// # Errors
     /// Propagates whatever `rerank` returns for a resolved candidate.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "searches pass their walk to `search_walking`")
+    )]
     pub(crate) fn search(
         &self,
         query: &[f32],

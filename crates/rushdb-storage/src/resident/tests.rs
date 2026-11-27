@@ -941,8 +941,8 @@ fn a_followed_write_keeps_the_entry_as_a_base_and_any_other_drops_it() {
 
     // A write no family claims raises the tenant's own dep: no base.
     write(&store, &[(keys::key(T1, &[b"unclassified"]), b"x")]);
-    let later = store.read_view().unwrap();
-    assert!(layer.get_base(&key, &later).is_none());
+    let unclassified = store.read_view().unwrap();
+    assert!(layer.get_base(&key, &unclassified).is_none());
     assert_eq!(snapshot_of(&store, "following").invalidations, 1);
 }
 

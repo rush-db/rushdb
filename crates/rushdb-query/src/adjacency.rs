@@ -221,8 +221,12 @@ pub(crate) struct GraphDelta {
     changes: std::collections::HashMap<(u64, u64, u64), bool>,
     /// Per record and direction (`true`: outgoing), the changed
     /// `(neighbour, relationship, present)` triples.
-    nodes: std::collections::HashMap<(u64, bool), Vec<(u64, u64, bool)>>,
+    nodes: NodeChanges,
 }
+
+/// Per record and direction, the changed `(neighbour, relationship,
+/// present)` triples.
+type NodeChanges = std::collections::HashMap<(u64, bool), Vec<(u64, u64, bool)>>;
 
 impl GraphDelta {
     fn empty(from: u64) -> Self {
