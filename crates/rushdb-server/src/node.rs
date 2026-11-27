@@ -451,7 +451,7 @@ impl Node {
         &self.maintenance_work
     }
 
-    /// The index builder's wake-up signal (see `http::spawn_index_builder`).
+    /// The index builder's wake-up signal (the `index-builder` job).
     pub(crate) fn index_build_wake(&self) -> std::sync::Arc<tokio::sync::Notify> {
         std::sync::Arc::clone(&self.index_build_wake)
     }
@@ -467,7 +467,7 @@ impl Node {
         self.jobs.get()
     }
 
-    /// The index appliers' wake-up signal (see `http::spawn_index_applier`).
+    /// The index appliers' wake-up signal (the `index-applier` job).
     pub(crate) fn index_apply_wake(&self) -> std::sync::Arc<tokio::sync::Notify> {
         std::sync::Arc::clone(&self.index_apply_wake)
     }

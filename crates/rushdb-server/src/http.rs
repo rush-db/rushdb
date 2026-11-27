@@ -202,8 +202,17 @@ impl HttpRouter {
             .build()
             .expect("HTTP runtime");
         let outcome = runtime.block_on(async move {
-            let reaper =
-                spawn_transaction_reaper(weak_node.clone(), std::time::Duration::from_secs(1));
+            // The reaper, the index applier (≤ 250 ms linger; idle tenants
+            // cost one catalog read and never commit) and the declared-index
+            // builder (runs while any build is pending), as background jobs.
+            let jobs = spawn_background_jobs(
+                weak_node.clone(),
+                &JobPeriods {
+                    transaction_reaper: Some(std::time::Duration::from_secs(1)),
+                    index_applier: Some(std::time::Duration::from_millis(250)),
+                    index_builder: Some(checkpoint_interval),
+                },
+            );
             // Continuous incremental GC: bounded, resumable history sweeps and
             // policy-driven per-commit metadata retention.
             let gc = spawn_gc_worker(
@@ -230,13 +239,6 @@ impl HttpRouter {
             // is O(keyspace) CPU/IO, so on a large store it runs infrequently.
             let storage_stats =
                 spawn_storage_stats_worker(weak_node.clone(), std::time::Duration::from_mins(15));
-            // Index applier: applies pending text and structural
-            // index changes with a ≤ 250 ms linger; idle tenants cost one
-            // catalog read and never commit.
-            let index_applier =
-                spawn_index_applier(weak_node.clone(), std::time::Duration::from_millis(250));
-            // Declared-index builds run continuously while any is pending.
-            let index_builder = spawn_index_builder(weak_node.clone(), checkpoint_interval);
             // Continuous logical-WAL archiving: append-only segment files
             // plus a durable watermark, for off-box durability and PITR.
             let wal_archiver = maintenance.wal_archive_dir.clone().map(|dir| {
@@ -325,11 +327,9 @@ impl HttpRouter {
                         .await.unwrap_or_else(|_| Err("HTTP transport drain deadline elapsed".into()))
                 }
             };
-            reaper.stop();
+            jobs.stop();
             gc.abort();
             storage_stats.abort();
-            index_applier.abort();
-            index_builder.abort();
             if let Some(archiver) = wal_archiver.as_ref() {
                 archiver.abort();
             }
@@ -364,11 +364,9 @@ impl HttpRouter {
                     failed => { outcome = Err(format!("final durability checkpoint failed: {failed:?}")); }
                 }
             }
-            reaper.drain().await;
+            jobs.drain().await;
             let _ = gc.await;
             let _ = storage_stats.await;
-            let _ = index_applier.await;
-            let _ = index_builder.await;
             if let Some(archiver) = wal_archiver {
                 let _ = archiver.await;
             }
@@ -410,34 +408,58 @@ impl crate::jobs::Job<Node> for TransactionReaper {
     }
 }
 
-/// The background jobs moved onto the job framework so far, started: the
-/// transaction reaper, every `period`. Steps run one at a time on the
-/// node's maintenance pool, and no loop holds the node between steps.
-pub(crate) fn spawn_transaction_reaper(
+/// The periods of the jobs [`spawn_background_jobs`] starts; `None`
+/// leaves a job out.
+#[derive(Default)]
+pub(crate) struct JobPeriods {
+    /// Expire idle transactions this often.
+    pub(crate) transaction_reaper: Option<std::time::Duration>,
+    /// Apply pending text and structural index changes at least this often
+    /// (a write also wakes it), lingering at most this long per step.
+    pub(crate) index_applier: Option<std::time::Duration>,
+    /// Look for pending index builds at least this often (declaring or
+    /// dropping an index also wakes it).
+    pub(crate) index_builder: Option<std::time::Duration>,
+}
+
+/// The background jobs moved onto the job framework so far, started and
+/// attached to the node (so `/metrics` and `/ready` report them). Steps run
+/// on the node's maintenance pool, one at a time per job, and no loop holds
+/// the node between steps.
+pub(crate) fn spawn_background_jobs(
     node: std::sync::Weak<Node>,
-    period: std::time::Duration,
+    periods: &JobPeriods,
 ) -> std::sync::Arc<crate::jobs::Jobs<Node>> {
+    use crate::jobs::{Policy, Wake};
     let mut jobs = crate::jobs::Jobs::default();
-    jobs.register(
-        "transaction-reaper",
-        TransactionReaper,
-        crate::jobs::Wake {
+    let strong = node.upgrade();
+    if let Some(period) = periods.transaction_reaper {
+        let wake = Wake {
             period,
             notify: None,
-        },
-        crate::jobs::Policy::default(),
-    );
-    let jobs = std::sync::Arc::new(jobs);
-    let offload = node.upgrade().map(|node| {
-        let pool: std::sync::Arc<dyn crate::jobs::Offload> =
-            std::sync::Arc::new(node.maintenance_work().clone());
-        pool
-    });
-    if let Some(offload) = offload {
-        jobs.start(&node, &offload);
+        };
+        jobs.register("transaction-reaper", TransactionReaper, wake, Policy::default());
     }
-    if let Some(node) = node.upgrade() {
-        node.attach_jobs(&jobs);
+    if let Some(period) = periods.index_applier {
+        let wake = Wake {
+            period,
+            notify: strong.as_ref().map(|node| node.index_apply_wake()),
+        };
+        jobs.register("index-applier", IndexApplier { period }, wake, Policy::default());
+    }
+    if let Some(period) = periods.index_builder {
+        let wake = Wake {
+            period,
+            notify: strong.as_ref().map(|node| node.index_build_wake()),
+        };
+        jobs.register("index-builder", IndexBuilder, wake, Policy::default());
+    }
+    let jobs = std::sync::Arc::new(jobs);
+    if let Some(strong) = strong {
+        let pool: std::sync::Arc<dyn crate::jobs::Offload> =
+            std::sync::Arc::new(strong.maintenance_work().clone());
+        jobs.start(&node, &pool);
+        strong.attach_jobs(&jobs);
     }
     jobs
 }
@@ -883,87 +905,40 @@ pub(crate) fn spawn_storage_stats_worker(
     })
 }
 
-/// Text applier: every `period`, applies pending changes of every
-/// tenant's text indexes. Idempotent; a tenant without pending changes never
-/// commits, so it converges freshness without a
-/// per-mutation cost.
 /// Declared-index builder. Woken when an index is declared or dropped (and
-/// every `fallback` period, which also resumes builds pending at startup),
-/// it advances builds in bounded steps back to back until none is pending:
-/// a build runs at the speed of the work, not of a maintenance tick. Each
-/// step commits at most one batch, so writers interleave between steps.
-pub(crate) fn spawn_index_builder(
-    node: std::sync::Weak<Node>,
-    fallback: std::time::Duration,
-) -> tokio::task::JoinHandle<()> {
-    let wake = node.upgrade().map(|node| node.index_build_wake());
-    tokio::spawn(async move {
-        let Some(wake) = wake else { return };
-        let mut interval = tokio::time::interval(fallback);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            tokio::select! {
-                () = wake.notified() => {}
-                _ = interval.tick() => {}
-            }
-            loop {
-                let Some(node) = node.upgrade() else { return };
-                let result = node
-                    .maintenance_work()
-                    .clone()
-                    .spawn(move || node.step_index_builds(INDEX_BUILD_STEP))
-                    .await;
-                match result {
-                    Ok(0) => break,
-                    Ok(_) => tokio::task::yield_now().await,
-                    Err(_) => {
-                        tracing::error!("index builder stopped");
-                        return;
-                    }
-                }
-            }
-        }
-    })
+/// every fallback period, which also resumes builds pending at startup), it
+/// advances builds in bounded steps back to back until none is pending: a
+/// build runs at the speed of the work, not of a maintenance tick. Each step
+/// commits at most one batch, so writers interleave between steps.
+struct IndexBuilder;
+
+impl crate::jobs::Job<Node> for IndexBuilder {
+    fn step(&self, node: &Node) -> Result<crate::jobs::Progress, String> {
+        Ok(match node.step_index_builds(INDEX_BUILD_STEP) {
+            0 => crate::jobs::Progress::Idle,
+            _ => crate::jobs::Progress::More,
+        })
+    }
 }
 
 /// Longest uninterrupted stretch of index building before the builder
 /// yields (it resumes immediately while work remains).
 const INDEX_BUILD_STEP: std::time::Duration = std::time::Duration::from_millis(250);
 
-pub(crate) fn spawn_index_applier(
-    node: std::sync::Weak<Node>,
+/// Index applier: woken by a write (and every `period`), applies pending
+/// changes of every tenant's text and structural indexes, lingering at most
+/// `period`. Idempotent; a tenant without pending changes never commits, so
+/// it converges freshness without a per-mutation cost.
+struct IndexApplier {
     period: std::time::Duration,
-) -> tokio::task::JoinHandle<()> {
-    let wake = node.upgrade().map(|node| node.index_apply_wake());
-    tokio::spawn(async move {
-        let Some(wake) = wake else { return };
-        let mut interval = tokio::time::interval(period);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            // A write wakes it; the tick catches anything else.
-            tokio::select! {
-                () = wake.notified() => {}
-                _ = interval.tick() => {}
-            }
-            let Some(node) = node.upgrade() else {
-                break;
-            };
-            // Projection commits are blocking store writes; keep them off the
-            // async runtime's worker threads.
-            let result = node
-                .maintenance_work()
-                .clone()
-                .spawn(move || {
-                    node.apply_text_indexes(period);
-                    node.apply_structural_indexes(period);
-                })
-                .await;
-            if result.is_err() {
-                tracing::error!("text applier stopped");
-                break;
-            }
-        }
-    })
+}
+
+impl crate::jobs::Job<Node> for IndexApplier {
+    fn step(&self, node: &Node) -> Result<crate::jobs::Progress, String> {
+        node.apply_text_indexes(self.period);
+        node.apply_structural_indexes(self.period);
+        Ok(crate::jobs::Progress::Idle)
+    }
 }
 
 async fn health(State(state): State<AppState>) -> Response {
@@ -2270,8 +2245,13 @@ mod p11_tests {
         }
         // The fallback tick is far away: once the startup pass (nothing
         // pending) is done, only the wake-up can start the build.
-        let builder =
-            spawn_index_builder(Arc::downgrade(&node), std::time::Duration::from_secs(3_600));
+        let builder = spawn_background_jobs(
+            Arc::downgrade(&node),
+            &JobPeriods {
+                index_builder: Some(std::time::Duration::from_secs(3_600)),
+                ..JobPeriods::default()
+            },
+        );
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         node.scope()
             .create_index(&rushdb_protocol::IndexDefinition {
@@ -2293,7 +2273,7 @@ mod p11_tests {
             assert!(std::time::Instant::now() < deadline, "index still {state}");
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
-        builder.abort();
+        builder.drain().await;
     }
 
     #[test]

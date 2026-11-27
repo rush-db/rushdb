@@ -328,9 +328,12 @@ async fn idle_transaction_payloads_and_unreferenced_coordinators_are_reclaimed()
         )
         .unwrap();
     let staged = pool.snapshot().used;
-    let reaper = crate::http::spawn_transaction_reaper(
+    let reaper = crate::http::spawn_background_jobs(
         Arc::downgrade(&node),
-        std::time::Duration::from_millis(10),
+        &crate::http::JobPeriods {
+            transaction_reaper: Some(std::time::Duration::from_millis(10)),
+            ..crate::http::JobPeriods::default()
+        },
     );
     // `active_count` drops to zero as soon as the reaper detaches the
     // transaction, which is slightly before the detached `ActiveTx` is dropped
