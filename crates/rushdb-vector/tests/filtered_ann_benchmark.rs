@@ -109,6 +109,9 @@ impl Fixture {
             };
             vecs.bind("bench", src, &vector).unwrap();
         }
+        // Past the inline build cap a search answers exactly while the graph
+        // warms in the background; build it here so ANN modes walk it.
+        vecs.build_ann("bench").unwrap();
         Fixture {
             vecs,
             n_categories: N_CATEGORIES,
