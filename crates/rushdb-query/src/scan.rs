@@ -687,11 +687,19 @@ fn label_scans<'v>(
 
 /// Exclusive upper bound of the tenant's record ordinals at `snap` (the
 /// record allocator's committed watermark); `None` when it was never set.
+/// It only sizes a walk's parts: every walk's last part runs to the end of
+/// its rows, so a recording view reads it as a statistic (any record
+/// created later moves it, and must not conflict for that alone).
 pub(crate) fn ordinal_end<R: rushdb_lmpg::reader::TryRead + ?Sized>(
     snap: &R,
     tenant: rushdb_types::ids::TenantId,
 ) -> Result<Option<u64>, QueryError> {
-    let Some(raw) = snap.get(&rushdb_lmpg::expand::meta_counter_key(tenant, "record"))? else {
+    let key = rushdb_lmpg::expand::meta_counter_key(tenant, "record");
+    let raw = match snap.committed() {
+        Some(view) if view.records_reads() => view.get_statistic(&key)?,
+        _ => snap.get(&key)?,
+    };
+    let Some(raw) = raw else {
         return Ok(None);
     };
     Ok(Some(u64::from_be_bytes(

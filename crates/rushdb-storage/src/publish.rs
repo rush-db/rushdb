@@ -137,6 +137,7 @@ impl Store {
                 .collect();
             self.note_resident_writes(&pairs);
             drop(pairs);
+            let derived_keys = derived_write_keys(&derived);
             let publication = self.persist_many_sharded(&batch, derived);
             #[cfg(test)]
             if publication.is_ok() {
@@ -150,8 +151,9 @@ impl Store {
                         // validator that observes the new index always finds
                         // the summary (C4: in-memory, see `conflict_window`).
                         let mut window = self.health.cleanup(self.conflicts.lock());
-                        for pc in &mut batch {
-                            window.record_keys(pc.ci, std::mem::take(&mut pc.prepared.writes));
+                        for (pc, derived) in batch.iter_mut().zip(derived_keys) {
+                            let base = std::mem::take(&mut pc.prepared.writes);
+                            window.record_keys(pc.ci, base.into_iter().chain(derived));
                         }
                     }
                     self.published
@@ -242,4 +244,15 @@ impl Store {
         }
         self.pending_cv.notify_all();
     }
+}
+
+/// Each commit's derived-row keys, for its conflict-window write set.
+/// Derived rows are writes too: a read through an index row (a value,
+/// presence or label index) must meet a later commit's index rows, or a
+/// narrowed read set misses the row it implies.
+fn derived_write_keys(derived: &[Vec<Op>]) -> Vec<Vec<Vec<u8>>> {
+    derived
+        .iter()
+        .map(|ops| ops.iter().map(|op| op.key().to_vec()).collect())
+        .collect()
 }

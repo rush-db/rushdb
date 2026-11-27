@@ -679,7 +679,14 @@ impl Source {
                 let start = u64::try_from(part)
                     .unwrap_or(u64::MAX)
                     .saturating_mul(*width);
-                let stop = start.saturating_add(*width).min(*end);
+                // The last part runs to the end of the members, whatever the
+                // watermark said: a record created after it is still read
+                // (and a recording view's range covers it).
+                let stop = if part.saturating_add(1) >= self.parts() {
+                    u64::MAX
+                } else {
+                    start.saturating_add(*width).min(*end)
+                };
                 if let Some(members) = members {
                     let from = members.partition_point(|&ord| ord < start);
                     let to = members.partition_point(|&ord| ord < stop);
