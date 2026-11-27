@@ -1972,6 +1972,68 @@ fn a_search_never_builds_more_than_a_tail_of_the_index() {
 }
 
 #[test]
+fn a_cold_search_defers_to_the_background_build_and_its_refusal() {
+    // While the background build runs, or after the budget refused the
+    // space at this version, a search answers exactly without assembling
+    // (reading every binding only to decline); a later version tries again.
+    let engine = Arc::new(VectorEngine::new(Arc::new(Lmpg::new(
+        Arc::new(Store::new_in_memory()),
+        TenantId::from_ordinal(89),
+    ))));
+    bind_many(&engine, "refused", 2, 10_050);
+    let space = engine.lookup_space_by_alias("refused").unwrap().unwrap();
+    let search = || {
+        let snap = engine.snapshot().unwrap();
+        engine
+            .search_in_view(
+                &snap,
+                &space,
+                &[1.0, 2.0],
+                5,
+                crate::search::SearchMode::Ann { ef: 64 },
+                Candidates::All,
+                None,
+            )
+            .unwrap()
+    };
+    let fallback = |reason| crate::search::SearchPath::ExactFallback(reason);
+    let set = |warmup| {
+        engine
+            .ann_warmups
+            .lock()
+            .unwrap()
+            .insert(space.space_id, warmup);
+    };
+    let snap = engine.snapshot().unwrap();
+    let (_, version) = crate::ann::space_version(&snap, engine.tenant(), space.space_id).unwrap();
+
+    set(crate::search::Warmup::Building);
+    let building = search();
+    assert_eq!(
+        building.path,
+        fallback(crate::search::FallbackReason::Warming)
+    );
+    assert_eq!(building.hits.len(), 5);
+
+    set(crate::search::Warmup::NotAdmitted { version });
+    let refused = search();
+    assert_eq!(
+        refused.path,
+        fallback(crate::search::FallbackReason::Budget)
+    );
+    assert_eq!(refused.hits.len(), 5);
+
+    set(crate::search::Warmup::NotAdmitted {
+        version: version.wrapping_sub(1),
+    });
+    assert_eq!(
+        search().path,
+        fallback(crate::search::FallbackReason::Warming),
+        "a refusal of another version does not stand"
+    );
+}
+
+#[test]
 fn an_owner_set_answers_exact_search_like_a_filter_by_seek_or_by_scan() {
     // Below the space size the owner set is answered one owner prefix at a
     // time; above it (owners without a binding) by one scan of the space.

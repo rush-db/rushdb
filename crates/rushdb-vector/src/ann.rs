@@ -557,6 +557,28 @@ impl VectorEngine {
         if let Some(cached) = cached(self)? {
             return Ok(Some(cached));
         }
+        // A bounded search does not redo the background build's work: while
+        // that build runs, or after the budget refused this version, it
+        // would read every binding only to decline again.
+        if inline.is_some() {
+            let warmup = self
+                .ann_warmups
+                .lock()
+                .map_err(|_| VectorError::Engine("ANN warm-up state poisoned".into()))?
+                .get(&space.space_id)
+                .copied();
+            match warmup {
+                Some(crate::search::Warmup::Building) => return Ok(None),
+                Some(crate::search::Warmup::NotAdmitted { version: refused })
+                    if refused == version =>
+                {
+                    return Err(VectorError::AnnBudget(
+                        "the space's ANN graph does not fit the vector cache budget".into(),
+                    ));
+                }
+                _ => {}
+            }
+        }
         // One assembly per space at a time: concurrent misses wait
         // for it instead of each decoding the corpus.
         let gate = Arc::clone(
