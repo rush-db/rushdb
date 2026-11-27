@@ -34,11 +34,6 @@ pub(crate) const SCAN_CHUNK: usize = 32 * PART_VECTORS;
 /// Candidate owners one part of an owner-set search reads: small, so even a
 /// filter of a few hundred owners spreads its binding seeks over the budget.
 pub(crate) const PART_OWNERS: usize = 128;
-/// Owner sets smaller than this are scored on the calling thread in one
-/// part: handing parts to the shared pool costs more than the seeks it
-/// spreads (3.0.14 measured +0.05 to 0.15 ms on filters of ~1,000 owners).
-/// Results do not depend on it: parts merge into the same top k.
-pub(crate) const MIN_POOLED_OWNERS: usize = 1024;
 
 /// One ready binding to score.
 #[derive(Clone, Copy)]
@@ -349,16 +344,11 @@ impl VectorEngine {
             {
                 // At most the space's ready vectors, 8 bytes each.
                 let owners: Vec<u64> = ords.iter().collect();
-                let part_owners = if owners.len() < MIN_POOLED_OWNERS {
-                    owners.len().max(1)
-                } else {
-                    PART_OWNERS
-                };
-                let parts = owners.len().div_ceil(part_owners);
+                let parts = owners.len().div_ceil(PART_OWNERS);
                 let tops = rushdb_storage::parallel::run_parts(parts, |part| {
                     let mut local = TopK::new(k);
-                    let end = ((part + 1) * part_owners).min(owners.len());
-                    for owner_ord in &owners[part * part_owners..end] {
+                    let end = ((part + 1) * PART_OWNERS).min(owners.len());
+                    for owner_ord in &owners[part * PART_OWNERS..end] {
                         let prefix = emb_owner_bindings_prefix(t, space.space_id, kind, *owner_ord);
                         scorer.scan(&prefix, &mut |candidate| {
                             scorer.score(candidate, None, &mut local)
