@@ -436,6 +436,9 @@ pub(crate) fn spawn_transaction_reaper(
     if let Some(offload) = offload {
         jobs.start(&node, &offload);
     }
+    if let Some(node) = node.upgrade() {
+        node.attach_jobs(&jobs);
+    }
     jobs
 }
 
@@ -1048,6 +1051,23 @@ async fn ready(State(state): State<AppState>) -> Response {
             &serde_json::json!({
                 "status": "not_ready",
                 "reason": "data directory is not writable",
+            }),
+        );
+    }
+    // A background job failing for longer than its limit (it keeps
+    // retrying): the node's maintenance is not keeping up.
+    if let Some(failing) = state
+        .node
+        .jobs()
+        .map(|jobs| jobs.failing())
+        .filter(|failing| !failing.is_empty())
+    {
+        return json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &serde_json::json!({
+                "status": "not_ready",
+                "reason": "a background job keeps failing",
+                "jobs": failing,
             }),
         );
     }

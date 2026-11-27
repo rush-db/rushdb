@@ -461,3 +461,51 @@ fn per_tenant_metric_series_are_off_by_default() {
     );
     assert!(!rendered.contains(&format!("tenant=\"{}\"", a.tenant().0)));
 }
+
+/// A job that fails every step.
+struct Broken;
+
+impl crate::jobs::Job<Node> for Broken {
+    fn step(&self, _: &Node) -> Result<crate::jobs::Progress, String> {
+        Err("injected".into())
+    }
+}
+
+#[test]
+fn a_failing_background_job_is_reported_in_metrics_and_readiness() {
+    let mut cfg = crate::ServerConfig::default();
+    let node = Node::bootstrap(&mut cfg).unwrap();
+    let mut jobs = crate::jobs::Jobs::default();
+    jobs.register(
+        "broken",
+        Broken,
+        crate::jobs::Wake {
+            period: std::time::Duration::from_hours(1),
+            notify: None,
+        },
+        crate::jobs::Policy {
+            failing_limit: std::time::Duration::ZERO,
+            ..crate::jobs::Policy::default()
+        },
+    );
+    let jobs = Arc::new(jobs);
+    node.attach_jobs(&jobs);
+    assert!(node.jobs().unwrap().failing().is_empty());
+    for _ in 0..3 {
+        assert!(jobs.step("broken", &node).unwrap().is_err());
+    }
+    // `/ready` answers 503 with these names.
+    assert_eq!(node.jobs().unwrap().failing(), vec!["broken"]);
+    let rendered = node.metrics_render();
+    for line in [
+        "rushdb_job_steps_total{job=\"broken\"} 3",
+        "rushdb_job_failures_total{job=\"broken\"} 3",
+        "rushdb_job_consecutive_failures{job=\"broken\"} 3",
+        "rushdb_job_last_success_timestamp_seconds{job=\"broken\"} 0",
+    ] {
+        assert!(
+            rendered.contains(line),
+            "missing {line} in metrics:\n{rendered}"
+        );
+    }
+}
