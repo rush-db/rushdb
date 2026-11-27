@@ -287,7 +287,7 @@ fn filtered_ann_recall_latency_and_fallback() {
 /// search mode, and how many of the queries fell through to exact search.
 #[expect(
     clippy::cast_precision_loss,
-    reason = "benchmark latency is reported per query and only needs f64 precision for printing"
+    reason = "mean latency is reported per query and only needs f64 precision for printing"
 )]
 fn run_mode(
     vecs: &VectorEngine,
@@ -339,10 +339,10 @@ fn run_mode(
 /// `RUSHDB_FILTERED_ANN_BENCH=1 cargo test -p rushdb-vector --test
 /// filtered_ann_benchmark --release -- --ignored filtered_walk_grid --nocapture`
 #[test]
-#[ignore = "long-running ANN benchmark; run explicitly with RUSHDB_FILTERED_ANN_BENCH=1"]
+#[ignore = "long-running measurement; run explicitly with RUSHDB_FILTERED_ANN_BENCH=1"]
 #[expect(
     clippy::cast_precision_loss,
-    reason = "benchmark ratios over query counts only need f64 precision for printed metrics"
+    reason = "recall ratios over query counts only need f64 precision for printed metrics"
 )]
 fn filtered_walk_grid() {
     use rushdb_vector::search::SearchMode;
