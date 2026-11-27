@@ -869,3 +869,143 @@ fn large_commits_derive_in_owner_parts_exactly() {
     eng.run_batch(batch).unwrap();
     assert_oracle(&eng, "after a large update and delete");
 }
+
+/// One writer's commits for the derive-ahead differential: batches of
+/// creates, updates of records every writer shares (so concurrent commits
+/// read and write the same owners and counters), relationships among them,
+/// and deletes of the writer's own records.
+fn ahead_writer(eng: &Lmpg, shared: &[RecordRef], seed: u64) {
+    let labels = ["A", "B", "C"];
+    let fields = ["n", "s", "tags"];
+    let mut rng = Rng(seed);
+    let mut own: Vec<RecordRef> = Vec::new();
+    let fields_of = |rng: &mut Rng| -> Vec<(String, FieldChange)> {
+        fields
+            .iter()
+            .filter(|_| rng.below(3) > 0)
+            .map(|field| (field.to_string(), random_value(rng)))
+            .collect()
+    };
+    for _ in 0..40 {
+        let mut batch = eng.begin_batch();
+        if !own.is_empty() && rng.below(6) == 0 {
+            let record = own.swap_remove(rng.below(own.len()));
+            batch
+                .ops
+                .push(rushdb_lmpg::BatchOp::DeleteRecord { record });
+        } else {
+            for _ in 0..2 + rng.below(5) {
+                let pick = |rng: &mut Rng| {
+                    if own.is_empty() || rng.below(2) == 0 {
+                        shared[rng.below(shared.len())]
+                    } else {
+                        own[rng.below(own.len())]
+                    }
+                };
+                match rng.below(4) {
+                    0 => batch.ops.push(rushdb_lmpg::BatchOp::CreateRecord {
+                        label: labels[rng.below(labels.len())].to_string(),
+                        explicit_id: None,
+                        fields: fields_of(&mut rng),
+                    }),
+                    1 | 2 => {
+                        let record = pick(&mut rng);
+                        batch.ops.push(rushdb_lmpg::BatchOp::UpdateFields {
+                            owner: OwnerKind::Record,
+                            owner_ord: record.ordinal,
+                            owner_public_id: record.record_id,
+                            fields: fields_of(&mut rng),
+                        });
+                    }
+                    _ => {
+                        let (source, target) = (pick(&mut rng), pick(&mut rng));
+                        batch.ops.push(rushdb_lmpg::BatchOp::CreateRelationship {
+                            rel_type: ["KNOWS", "LIKES"][rng.below(2)].to_string(),
+                            source,
+                            target,
+                            fields: vec![("w".into(), random_value(&mut rng))],
+                        });
+                    }
+                }
+            }
+        }
+        own.extend(eng.run_batch(batch).unwrap().created_records);
+    }
+}
+
+#[test]
+fn rows_derived_ahead_equal_a_serial_replay_of_the_log() {
+    // Eight writers commit to one tenant while the publisher is busy, so
+    // commits derive their rows ahead against their own snapshots and the
+    // publisher either completes them or, when a commit in between wrote
+    // what they read, derives them itself. A replica replaying the same
+    // log derives every commit at publication, one after another: its
+    // rows, base and derived, must be byte-identical. With
+    // `RUSHDB_DERIVE_AHEAD=off` both sides derive serially.
+    let dir = rushdb_storage::TempPath::dir("derive-ahead");
+    std::fs::create_dir_all(&dir).unwrap();
+    let primary = Arc::new(rushdb_lmpg::open_store(&dir.join("rushdb.redb")).unwrap());
+    let eng = Arc::new(Lmpg::new(Arc::clone(&primary), TENANT));
+    let shared: Arc<Vec<RecordRef>> = Arc::new(
+        (0..24)
+            .map(|i| {
+                eng.create_record(
+                    ["A", "B"][i % 2],
+                    None,
+                    vec![("n".into(), FieldChange::Set(json!(i % 5)))],
+                )
+                .unwrap()
+            })
+            .collect(),
+    );
+    let writers: Vec<_> = (1..=8u64)
+        .map(|writer| {
+            let eng = Arc::clone(&eng);
+            let shared = Arc::clone(&shared);
+            std::thread::spawn(move || {
+                ahead_writer(&eng, &shared, writer.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            })
+        })
+        .collect();
+    for writer in writers {
+        writer.join().unwrap();
+    }
+    assert_oracle(&eng, "after concurrent writers");
+    let counts = primary.derive_ahead_counts();
+    let ahead_on = std::env::var("RUSHDB_DERIVE_AHEAD")
+        .map_or(true, |value| !value.eq_ignore_ascii_case("off"));
+    if ahead_on {
+        assert!(counts.used > 0, "nothing was derived ahead: {counts:?}");
+    } else {
+        assert_eq!(counts, rushdb_storage::AheadCounts::default());
+    }
+
+    let replica = Store::new_in_memory();
+    replica.set_deriver(Arc::new(derived::LmpgDeriver));
+    let mut segment = Vec::new();
+    primary
+        .export_wal_segments(&mut segment, 1, primary.committed_version())
+        .unwrap();
+    replica
+        .replay_wal_segments(&mut segment.as_slice())
+        .unwrap();
+    let rows = |store: &Store| {
+        store
+            .read_view()
+            .unwrap()
+            .range_prefix(&k::tenant_prefix(TENANT))
+            .unwrap()
+    };
+    let (ours, theirs) = (rows(&primary), rows(&replica));
+    let mismatch = ours
+        .iter()
+        .zip(&theirs)
+        .find(|(a, b)| a != b)
+        .map(|(a, _)| rushdb_types::keys::describe_key(&a.0));
+    assert_eq!(ours.len(), theirs.len(), "row counts differ ({counts:?})");
+    assert_eq!(mismatch, None, "first differing row ({counts:?})");
+    assert!(ours.iter().any(|(key, _)| is_derived(key)));
+    drop(eng);
+    drop(primary);
+    std::fs::remove_dir_all(dir).unwrap();
+}

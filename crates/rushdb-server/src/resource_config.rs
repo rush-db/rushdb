@@ -225,6 +225,12 @@ pub struct ResourceConfig {
     /// compared; a difference is counted and drops the entry. 0 = never.
     #[arg(long, env = "RUSHDB_RESIDENT_VERIFY_RATE", default_value_t = 0.0)]
     pub resident_verify_rate: f64,
+    /// `on` lets a commit that waits behind the publisher derive its
+    /// derived rows ahead, against its own snapshot; the publisher re-derives
+    /// it when a commit in between wrote what it read. `off` derives every
+    /// commit at publication. Results are the same either way.
+    #[arg(long, env = "RUSHDB_DERIVE_AHEAD", default_value = "on")]
+    pub derive_ahead: SwitchArg,
     /// Seconds an unused tenant's in-memory handles (vector engine,
     /// transaction coordinator) stay resident. Default 300.
     #[arg(long, env = "RUSHDB_TENANT_IDLE_SECONDS", default_value_t = 300)]
@@ -520,6 +526,7 @@ impl Default for ResourceConfig {
             column_cache_bytes: ByteSize(storage.column_cache_bytes),
             resident_caches: SwitchArg::On,
             resident_verify_rate: storage.resident_verify_rate,
+            derive_ahead: SwitchArg::On,
             tenant_idle_seconds: 300,
             tenant_resident_bytes: ByteSize(512 * 1024 * 1024),
             metrics_tenant_limit: 0,
@@ -624,6 +631,7 @@ impl ResourceConfig {
             column_cache_bytes: self.column_cache_bytes.0,
             resident_caches: self.resident_caches == SwitchArg::On,
             resident_verify_rate: self.resident_verify_rate,
+            derive_ahead: self.derive_ahead == SwitchArg::On,
         };
         if !(0.0..=1.0).contains(&self.resident_verify_rate) {
             return Err("resident-verify-rate must be between 0 and 1".into());

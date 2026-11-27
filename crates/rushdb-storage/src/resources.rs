@@ -629,6 +629,13 @@ pub struct StorageResources {
     /// Share of resident hits rebuilt from storage in the background and
     /// compared (`resident-verify-rate`, 0 = never, 1 = every hit).
     pub resident_verify_rate: f64,
+    /// Whether a commit waiting behind a busy publisher derives its rows
+    /// ahead, against its own snapshot (`derive-ahead`, W3). The publisher
+    /// uses them when nothing published since wrote what they read, and
+    /// derives the commit itself otherwise. Off (or `RUSHDB_DERIVE_AHEAD=off`
+    /// in the environment), the publisher derives every commit: the
+    /// reference behaviour. Derived rows are the same either way.
+    pub derive_ahead: bool,
 }
 
 /// Logical durability contract (research D10). `Local` is the default and
@@ -694,6 +701,7 @@ impl Default for StorageResources {
             column_cache_bytes: 256 * 1024 * 1024,
             resident_caches: true,
             resident_verify_rate: 0.0,
+            derive_ahead: true,
         }
     }
 }

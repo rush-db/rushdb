@@ -4,12 +4,34 @@
 //! section.
 
 use std::collections::BTreeMap;
+use std::sync::{mpsc, Arc};
 
 use super::backend::CommitOps;
 use super::{
-    derive, wal, CommitPhase, DeriveRead, Op, Ordering, PendingCommit, PreparedCommand,
-    StorageError, Store,
+    derive, wal, CommitPhase, DeriveRead, Op, Ordering, PreparedCommand, StorageError, Store,
 };
+
+/// A fully-admitted op-set awaiting batched durable publication, keyed by
+/// its reserved commit index. The publisher drains the contiguous prefix from
+/// the published watermark in one redb write transaction.
+pub(super) struct PendingCommit {
+    pub(super) ci: u64,
+    /// Physical shard this commit belongs to (tenant routing). The publisher
+    /// fans out durability across shard backends so different tenants persist
+    /// in parallel once `shard_count > 1`.
+    pub(super) shard: usize,
+    /// Shared with the sequencer's layer for this commit.
+    pub(super) ops: Arc<Vec<Op>>,
+    pub(super) prepared: PreparedCommand,
+    /// The originating `CommitBatch`, pre-serialized: paired with
+    /// `ops` in the WAL record so the command journal is derivable from the
+    /// WAL alone, without a separate `__log__` redb row.
+    pub(super) command_payload: Vec<u8>,
+    pub(super) ack: mpsc::Sender<Result<(), StorageError>>,
+    /// The commit's derived rows prepared ahead by its committer, if it
+    /// derived them while the publisher was busy (W3).
+    pub(super) ahead: Arc<derive::ahead::Ahead>,
+}
 
 impl Store {
     /// V2 WAL batching: hold the publish lock briefly so concurrent commits
@@ -216,7 +238,16 @@ impl Store {
                         base: bases[&pc.shard].as_ref(),
                         buffer,
                     };
-                    Self::derive_ops(Some(&deriver), pc.ci, &pc.ops, &before)?
+                    // What the earlier members of the group write, which a
+                    // derivation ahead of them could not have seen.
+                    let earlier = batch[..position]
+                        .iter()
+                        .zip(&outputs)
+                        .flat_map(|(prior, derived)| {
+                            prior.ops.iter().chain(derived.get().into_iter().flatten())
+                        })
+                        .map(Op::key);
+                    self.derive_published(&deriver, &pc.ahead, pc.ci, &pc.ops, earlier, &before)?
                 };
                 let ops = cell.get_or_init(|| ops);
                 // The last commit has no successor in this group to read it.

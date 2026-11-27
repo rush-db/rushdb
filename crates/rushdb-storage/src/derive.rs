@@ -9,6 +9,8 @@
 //! PITR, replicas) all call [`Store::derive_ops`], so every node derives the
 //! same rows from the same base log.
 
+pub(crate) mod ahead;
+
 use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::sync::Arc;

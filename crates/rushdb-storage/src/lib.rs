@@ -59,7 +59,7 @@ pub use usage::is_usage_bytes_key;
 pub mod wal;
 mod wal_replay;
 use backend::StorageBackend;
-pub use derive::{DeriveRead, Deriver, Prepared};
+pub use derive::{ahead::AheadCounts, DeriveRead, Deriver, Prepared};
 pub use maintenance::{CompactOutcome, OnlineCompaction};
 pub use observability::{
     BackendLockTimes, CommitObserver, CommitPhase, WriteCounters, WriterHolder, WriterHolds,
@@ -109,27 +109,9 @@ use std::ops::Bound::{Included, Unbounded};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, RwLock};
+use publish::PendingCommit;
 use thiserror::Error;
 use uuid::Uuid;
-
-/// A fully-admitted op-set awaiting batched durable publication, keyed by
-/// its reserved commit index. The publisher drains the contiguous prefix from
-/// the published watermark in one redb write transaction.
-struct PendingCommit {
-    ci: u64,
-    /// Physical shard this commit belongs to (tenant routing). The publisher
-    /// fans out durability across shard backends so different tenants persist
-    /// in parallel once `shard_count > 1`.
-    shard: usize,
-    /// Shared with the sequencer's layer for this commit.
-    ops: Arc<Vec<Op>>,
-    prepared: PreparedCommand,
-    /// The originating `CommitBatch`, pre-serialized: paired with
-    /// `ops` in the WAL record so the command journal is derivable from the
-    /// WAL alone, without a separate `__log__` redb row.
-    command_payload: Vec<u8>,
-    ack: mpsc::Sender<Result<(), StorageError>>,
-}
 
 /// Pending-overlay state for the commit sequencer.
 ///
@@ -640,6 +622,8 @@ pub struct Store {
     /// Last durably persisted + applied index. `committed_version()` reads
     /// this watermark (a reservation may run ahead of publication).
     published: AtomicU64,
+    /// How the publisher used commits' derivations ahead (W3).
+    derive_ahead_stats: derive::ahead::Stats,
     expander: RwLock<Option<Arc<ExpandFn>>>,
     /// Called with each durable commit's latency in seconds (metrics hook).
     commit_observer: Arc<RwLock<Option<Arc<CommitObserver>>>>,
@@ -861,6 +845,7 @@ impl Store {
             pending_cv: Condvar::new(),
             next_commit_index: AtomicU64::new(1),
             published: AtomicU64::new(0),
+            derive_ahead_stats: derive::ahead::Stats::default(),
             expander: RwLock::new(None),
             commit_observer: Arc::default(),
             deriver: RwLock::new(None),

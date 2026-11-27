@@ -216,6 +216,7 @@ fn persistence_failure_completes_all_waiters_and_fences_new_writes() {
             prepared: PreparedCommand::from_ops(2, &[]),
             command_payload: Vec::new(),
             ack: later_tx,
+            ahead: Default::default(),
         },
     );
     let (done_tx, done_rx) = mpsc::channel();
@@ -573,6 +574,7 @@ fn a_shard_past_its_buffered_bound_is_checkpointed_by_its_materializer() {
             ops: Arc::new(ops),
             command_payload: Vec::new(),
             ack,
+            ahead: Default::default(),
         }];
         store
             .persist_many_sharded(&batch, vec![Vec::new()])
@@ -638,6 +640,7 @@ fn multi_shard_persist_fans_out_to_both_backends_in_parallel() {
             ),
             command_payload: Vec::new(),
             ack: ack0,
+            ahead: Default::default(),
         },
         PendingCommit {
             ci: 2,
@@ -649,6 +652,7 @@ fn multi_shard_persist_fans_out_to_both_backends_in_parallel() {
             ),
             command_payload: Vec::new(),
             ack: ack1,
+            ahead: Default::default(),
         },
     ];
     store
