@@ -329,7 +329,7 @@ async fn idle_transaction_payloads_and_unreferenced_coordinators_are_reclaimed()
         .unwrap();
     let staged = pool.snapshot().used;
     let reaper = crate::http::spawn_background_jobs(
-        Arc::downgrade(&node),
+        &Arc::downgrade(&node),
         crate::http::BackgroundJobs {
             transaction_reaper: Some(std::time::Duration::from_millis(10)),
             ..crate::http::BackgroundJobs::default()

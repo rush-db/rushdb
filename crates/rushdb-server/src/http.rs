@@ -210,7 +210,7 @@ impl HttpRouter {
             // scan is O(keyspace), so it runs every 15 minutes. Idle-window
             // compaction and the RSS watchdog are opt-in.
             let jobs = spawn_background_jobs(
-                weak_node.clone(),
+                &weak_node,
                 BackgroundJobs {
                     transaction_reaper: Some(std::time::Duration::from_secs(1)),
                     index_applier: Some(std::time::Duration::from_millis(250)),
@@ -400,7 +400,7 @@ pub(crate) struct BackgroundJobs {
 /// on the node's maintenance pool, one at a time per job, and no loop holds
 /// the node between steps.
 pub(crate) fn spawn_background_jobs(
-    node: std::sync::Weak<Node>,
+    node: &std::sync::Weak<Node>,
     set: BackgroundJobs,
 ) -> std::sync::Arc<crate::jobs::Jobs<Node>> {
     use crate::jobs::{Policy, Wake};
@@ -412,14 +412,24 @@ pub(crate) fn spawn_background_jobs(
     let mut jobs = crate::jobs::Jobs::default();
     let strong = node.upgrade();
     if let Some(period) = set.transaction_reaper {
-        jobs.register("transaction-reaper", TransactionReaper, periodic(period), Policy::default());
+        jobs.register(
+            "transaction-reaper",
+            TransactionReaper,
+            periodic(period),
+            Policy::default(),
+        );
     }
     if let Some(period) = set.index_applier {
         let wake = Wake {
             notify: strong.as_ref().map(|node| node.index_apply_wake()),
             ..periodic(period)
         };
-        jobs.register("index-applier", IndexApplier { period }, wake, Policy::default());
+        jobs.register(
+            "index-applier",
+            IndexApplier { period },
+            wake,
+            Policy::default(),
+        );
     }
     if let Some(period) = set.index_builder {
         let wake = Wake {
@@ -435,7 +445,12 @@ pub(crate) fn spawn_background_jobs(
             delay_first: true,
             ..periodic(period)
         };
-        jobs.register("storage-stats", StorageStats { period }, wake, Policy::default());
+        jobs.register(
+            "storage-stats",
+            StorageStats { period },
+            wake,
+            Policy::default(),
+        );
     }
     if let Some(compaction) = set.compaction {
         let wake = periodic(compaction.period);
@@ -464,7 +479,7 @@ pub(crate) fn spawn_background_jobs(
     if let Some(strong) = strong {
         let pool: std::sync::Arc<dyn crate::jobs::Offload> =
             std::sync::Arc::new(strong.maintenance_work().clone());
-        jobs.start(&node, &pool);
+        jobs.start(node, &pool);
         strong.attach_jobs(&jobs);
     }
     jobs
@@ -602,7 +617,7 @@ impl HistoryGc {
 /// The history GC job alone, started (tests).
 #[cfg(test)]
 pub(crate) fn spawn_gc_worker(
-    node: std::sync::Weak<Node>,
+    node: &std::sync::Weak<Node>,
     period: std::time::Duration,
     max_keys_per_tick: usize,
     retention: RetentionPolicy,
@@ -1801,7 +1816,7 @@ mod p11_tests {
         node.acknowledge_retention_consumer("test-protected", protected)
             .unwrap();
         let worker = spawn_gc_worker(
-            Arc::downgrade(&node),
+            &Arc::downgrade(&node),
             std::time::Duration::from_millis(1),
             512,
             // KeepNone is the soft target consumers hold back (a byte or
@@ -1849,7 +1864,7 @@ mod p11_tests {
             .import_json_document("Doc", &serde_json::json!({"n": 1}))
             .unwrap();
         let worker = spawn_gc_worker(
-            Arc::downgrade(&node),
+            &Arc::downgrade(&node),
             std::time::Duration::from_millis(1),
             512,
             RetentionPolicy::KeepNone,
@@ -1919,7 +1934,7 @@ mod p11_tests {
         }
         // Keep 10 commits: a hard cap the stalled consumer cannot hold back.
         let worker = spawn_gc_worker(
-            Arc::downgrade(&node),
+            &Arc::downgrade(&node),
             std::time::Duration::from_millis(1),
             512,
             RetentionPolicy::Commits(10),
@@ -2000,7 +2015,7 @@ mod p11_tests {
         let defaults = crate::retention::MaintenanceConfig::default();
         assert_eq!(defaults.keep_commits, 0);
         let worker = spawn_gc_worker(
-            Arc::downgrade(&node),
+            &Arc::downgrade(&node),
             std::time::Duration::from_millis(1),
             512,
             defaults.retention,
@@ -2041,7 +2056,7 @@ mod p11_tests {
         node.acknowledge_retention_consumer("test-protected-zero", 0)
             .unwrap();
         let worker = spawn_gc_worker(
-            Arc::downgrade(&node),
+            &Arc::downgrade(&node),
             std::time::Duration::from_millis(1),
             512,
             // KeepNone is the soft target consumers hold back (a byte or
@@ -2193,7 +2208,7 @@ mod p11_tests {
         // The fallback tick is far away: once the startup pass (nothing
         // pending) is done, only the wake-up can start the build.
         let builder = spawn_background_jobs(
-            Arc::downgrade(&node),
+            &Arc::downgrade(&node),
             BackgroundJobs {
                 index_builder: Some(std::time::Duration::from_secs(3_600)),
                 ..BackgroundJobs::default()

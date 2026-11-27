@@ -17,7 +17,10 @@ pub mod grpc;
 pub mod http;
 #[cfg_attr(
     not(test),
-    allow(dead_code, reason = "stepping a job by hand and tokio's pool serve tests")
+    allow(
+        dead_code,
+        reason = "stepping a job by hand and tokio's pool serve tests"
+    )
 )]
 mod jobs;
 pub mod lifecycle;

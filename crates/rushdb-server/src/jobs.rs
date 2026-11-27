@@ -182,7 +182,7 @@ struct Registered<C> {
 
 /// The registered jobs over one context, and their loops once started.
 pub(crate) struct Jobs<C> {
-    jobs: BTreeMap<&'static str, Registered<C>>,
+    registered: BTreeMap<&'static str, Registered<C>>,
     stop: watch::Sender<bool>,
     loops: Mutex<Vec<JoinHandle<()>>>,
 }
@@ -190,7 +190,7 @@ pub(crate) struct Jobs<C> {
 impl<C: Send + Sync + 'static> Default for Jobs<C> {
     fn default() -> Self {
         Self {
-            jobs: BTreeMap::new(),
+            registered: BTreeMap::new(),
             stop: watch::channel(false).0,
             loops: Mutex::new(Vec::new()),
         }
@@ -207,7 +207,7 @@ impl<C: Send + Sync + 'static> Jobs<C> {
         wake: Wake,
         policy: Policy,
     ) {
-        self.jobs.insert(
+        self.registered.insert(
             name,
             Registered {
                 job: Arc::new(job),
@@ -224,7 +224,7 @@ impl<C: Send + Sync + 'static> Jobs<C> {
             .loops
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for (&name, registered) in &self.jobs {
+        for (&name, registered) in &self.registered {
             loops.push(tokio::spawn(run_loop(
                 name,
                 Arc::clone(&registered.job),
@@ -240,7 +240,7 @@ impl<C: Send + Sync + 'static> Jobs<C> {
     /// Run job `name`'s step once on the calling thread, recorded as its
     /// loop records a step. `None`: no such job.
     pub(crate) fn step(&self, name: &str, cx: &C) -> Option<Result<Progress, String>> {
-        let registered = self.jobs.get(name)?;
+        let registered = self.registered.get(name)?;
         Some(guarded_step(&*registered.job, cx, &registered.state))
     }
 
@@ -276,7 +276,7 @@ impl<C: Send + Sync + 'static> Jobs<C> {
 
     /// Every job's state, by name.
     pub(crate) fn snapshot(&self) -> Vec<JobSnapshot> {
-        self.jobs
+        self.registered
             .iter()
             .map(|(&name, registered)| {
                 let state = &registered.state;
@@ -300,7 +300,7 @@ impl<C: Send + Sync + 'static> Jobs<C> {
     /// The jobs that have been failing for at least their limit (jobs
     /// without one are never listed).
     pub(crate) fn failing(&self) -> Vec<&'static str> {
-        self.jobs
+        self.registered
             .iter()
             .filter(|(_, registered)| {
                 registered
@@ -317,7 +317,7 @@ impl<C: Send + Sync + 'static> Jobs<C> {
 }
 
 /// One step, with a panic contained and counted as a failure.
-fn guarded_step<C>(job: &dyn Job<C>, cx: &C, state: &State) -> Result<Progress, String> {
+fn guarded_step<C: 'static>(job: &dyn Job<C>, cx: &C, state: &State) -> Result<Progress, String> {
     let started = Instant::now();
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.step(cx)))
         .unwrap_or_else(|_| Err("step panicked".to_owned()));
@@ -360,12 +360,12 @@ async fn run_loop<C: Send + Sync + 'static>(
                 return;
             }
             let Some(cx) = cx.upgrade() else { return };
-            let (job, state) = (Arc::clone(&job), Arc::clone(&state));
+            let (job, step_state) = (Arc::clone(&job), Arc::clone(&state));
             let (sender, receiver) = tokio::sync::oneshot::channel();
             // The context is dropped on the pool thread, after the step:
             // the loop never holds it while waiting.
             drop(offload.run(Box::new(move || {
-                let outcome = guarded_step(&*job, &cx, &state);
+                let outcome = guarded_step(&*job, &cx, &step_state);
                 drop(cx);
                 let _ = sender.send(outcome);
             })));
@@ -413,9 +413,7 @@ mod tests {
 
     impl Job<Probe> for ProbeJob {
         fn step(&self, cx: &Probe) -> Result<Progress, String> {
-            if cx.panics.load(Ordering::SeqCst) {
-                panic!("injected");
-            }
+            assert!(!cx.panics.load(Ordering::SeqCst), "injected");
             if cx.broken.load(Ordering::SeqCst) {
                 return Err("injected".to_owned());
             }

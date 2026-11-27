@@ -40,6 +40,52 @@ pub(crate) fn row_bound(columns: &[Arc<Column>]) -> usize {
 }
 
 impl Partial {
+    /// Whether nothing [`Self::accumulate_batch`] checks can fail on members
+    /// `ats`: the group cap, a lossy (or typed) summed value, and `room`.
+    fn folds_at_once(
+        &self,
+        (plan, coded): (&RowPlan<'_>, &CodedPlan),
+        (columns, ats): (&[Arc<Column>], &[usize]),
+        room: Option<usize>,
+    ) -> bool {
+        let column = |source: &Source<'_>| match source {
+            Source::Slot(field) => field.map(|slot| &*columns[slot]),
+            Source::Alias(_) => None,
+        };
+        if self.groups.len().saturating_add(ats.len()) > MAX_AGGREGATE_BUCKETS {
+            return false;
+        }
+        if let Some(room) = room {
+            let per_row = row_bound(columns)
+                .saturating_add(group_bound(plan, coded, columns))
+                .saturating_add(
+                    plan.mins
+                        .iter()
+                        .chain(&plan.maxs)
+                        .filter_map(|(_, source)| column(source))
+                        .fold(0usize, |sum, column| {
+                            sum.saturating_add(column.max_heap_bytes())
+                        }),
+                );
+            if per_row.saturating_mul(ats.len()) > room {
+                return false;
+            }
+        }
+        let summed = plan
+            .sums
+            .iter()
+            .map(|(_, source)| source)
+            .chain(plan.avgs.iter().map(|(_, _, source)| source));
+        for source in summed {
+            if let Some(column) = column(source) {
+                if ats.iter().any(|&at| may_fail(column, at)) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     /// Fold members `ats` of `columns` (in this order) in, as
     /// [`Self::accumulate_coded`] would fold each in turn, when the fold
     /// cannot fail for any of them: the groups stay under the cap, no
@@ -63,36 +109,8 @@ impl Partial {
             // A coded plan has no alias source.
             Source::Alias(_) => None,
         };
-        if self.groups.len().saturating_add(ats.len()) > MAX_AGGREGATE_BUCKETS {
+        if !self.folds_at_once((plan, coded), (columns, ats), room) {
             return Ok(None);
-        }
-        if let Some(room) = room {
-            let per_row = row_bound(columns)
-                .saturating_add(group_bound(plan, coded, columns))
-                .saturating_add(
-                    plan.mins
-                        .iter()
-                        .chain(&plan.maxs)
-                        .filter_map(|(_, source)| column(source))
-                        .fold(0usize, |sum, column| {
-                            sum.saturating_add(column.max_heap_bytes())
-                        }),
-                );
-            if per_row.saturating_mul(ats.len()) > room {
-                return Ok(None);
-            }
-        }
-        let summed = plan
-            .sums
-            .iter()
-            .map(|(_, source)| source)
-            .chain(plan.avgs.iter().map(|(_, _, source)| source));
-        for source in summed {
-            if let Some(column) = column(source) {
-                if ats.iter().any(|&at| may_fail(column, at)) {
-                    return Ok(None);
-                }
-            }
         }
 
         let mut added = 0usize;

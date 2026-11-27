@@ -6,8 +6,26 @@ use super::{
     log_key, mpsc, resources, wal, Arc, BTreeMap, BTreeSet, CommitBatch, CommitOutcome,
     CommitPhase, DependencySet, DeserializeOwned, Op, Ordering, OutcomeKind, OutcomeStatus,
     PendingCommit, PreparedCommand, RefCell, SequencerState, Serialize, StorageError, Store,
-    TenantId, TxAccumulator, Txn, TxnBase, Uuid, LAST_APPLIED_KEY, SERIALIZABLE_CONFLICT,
+    TenantId, TxAccumulator, Txn, TxnBase, Uuid, LAST_APPLIED_KEY,
 };
+
+/// Reason prefix of a [`CommitOutcome::Conflicted`] caused by a read
+/// dependency that a later commit wrote (first-committer-wins).
+pub const SERIALIZABLE_CONFLICT: &str = "serializable_conflict";
+
+/// Reason prefix of a cross-request transaction refused at commit because a
+/// later commit wrote what it read or also wrote.
+const TRANSACTION_CONFLICT: &str = "transaction_conflict";
+
+/// The reason a commit refused for a conflict carries: `token` first (the
+/// error mapping and retry loops match on it), then what happened in words.
+/// `probe` is the first later commit that wrote what this one read.
+fn conflict_reason(token: &str, probe: u64) -> String {
+    format!(
+        "{token}: another write changed data this request read after it \
+         started (commit {probe}); nothing was written, retry the request"
+    )
+}
 
 impl Store {
     /// Data-map guard for a transaction base. `None` when the transaction
@@ -347,7 +365,7 @@ impl Store {
             }
             if let Some(probe) = self.first_conflict_since(state, snapshot_ci, deps)? {
                 self.record_aborted_outcome_admitted(commit_key)?;
-                return Ok(CommitOutcome::Conflicted(crate::conflict_reason(
+                return Ok(CommitOutcome::Conflicted(conflict_reason(
                     SERIALIZABLE_CONFLICT,
                     probe,
                 )));
@@ -690,7 +708,7 @@ impl Store {
                 // outcome is keyed by the commit key, so the contiguous
                 // publisher never has to fill a hole for it.
                 self.record_outcome_locked(commit_key, OutcomeStatus::Aborted, 0)?;
-                return Ok(CommitOutcome::Conflicted(crate::conflict_reason(
+                return Ok(CommitOutcome::Conflicted(conflict_reason(
                     SERIALIZABLE_CONFLICT,
                     probe,
                 )));
@@ -1139,8 +1157,8 @@ impl Store {
             }
             if let Some(probe) = conflicted {
                 self.record_outcome_locked(commit_key, OutcomeStatus::Aborted, 0)?;
-                return Err(StorageError::Builder(crate::conflict_reason(
-                    crate::TRANSACTION_CONFLICT,
+                return Err(StorageError::Builder(conflict_reason(
+                    TRANSACTION_CONFLICT,
                     probe,
                 )));
             }
