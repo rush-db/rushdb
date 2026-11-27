@@ -93,6 +93,9 @@ struct Walk<'a> {
     second: Vec<u64>,
     /// Best-first frontier (max-heap by score).
     frontier: BinaryHeap<Scored>,
+    /// Rejected keys a bridge reached, in the order reached: crossed
+    /// further only when the frontier runs dry short of `breadth`.
+    unbridged: std::collections::VecDeque<u64>,
     /// The best `breadth` measured so far (min-heap by score).
     best: BinaryHeap<std::cmp::Reverse<Scored>>,
     breadth: usize,
@@ -190,7 +193,9 @@ impl Walk<'_> {
             let next = self.second[at];
             if self.mark(next) == Mark::Unseen {
                 taken += 1;
-                self.visit(next);
+                if self.visit(next) {
+                    self.unbridged.push_back(next);
+                }
             }
         }
     }
@@ -242,6 +247,7 @@ pub(crate) fn gather(
         neighbours: Vec::new(),
         second: Vec::new(),
         frontier: BinaryHeap::new(),
+        unbridged: std::collections::VecDeque::new(),
         best: BinaryHeap::new(),
         breadth,
         stats: WalkStats::default(),
@@ -258,17 +264,34 @@ pub(crate) fn gather(
     for seed in bridges {
         walk.bridge(seed, SEEDS.saturating_mul(TWO_HOP_FANOUT));
     }
-    while let Some(next) = walk.frontier.pop() {
-        if walk.bound().is_some_and(|bound| next.score < bound) {
+    loop {
+        while let Some(next) = walk.frontier.pop() {
+            if walk.bound().is_some_and(|bound| next.score < bound) {
+                break;
+            }
+            walk.expand(next.key);
+        }
+        if walk.best.len() >= breadth {
             break;
         }
-        walk.expand(next.key);
+        // The admitted nodes reached are exhausted short of `breadth`: the
+        // gaps between them are wider than two hops (a sparse or
+        // anti-correlated owner set). Cross further through the rejected
+        // nodes, nearest to the walk first, until admitted ones turn up
+        // again or nothing is left to reach.
+        let Some(key) = walk.unbridged.pop_front() else {
+            break;
+        };
+        if walk.mark(key) == Mark::Rejected {
+            walk.bridge(key, usize::MAX);
+        }
     }
+    let stats = walk.stats;
     let mut best: Vec<Scored> = walk.best.into_iter().map(|kept| kept.0).collect();
     best.sort_unstable_by(|a, b| b.cmp(a));
-    let keys = best
+    let keys: Vec<usize> = best
         .into_iter()
         .filter_map(|scored| usize::try_from(scored.key).ok())
         .collect();
-    (keys, walk.stats)
+    (keys, stats)
 }
