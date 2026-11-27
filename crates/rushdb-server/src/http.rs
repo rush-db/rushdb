@@ -205,12 +205,32 @@ impl HttpRouter {
             // The reaper, the index applier (≤ 250 ms linger; idle tenants
             // cost one catalog read and never commit) and the declared-index
             // builder (runs while any build is pending), as background jobs.
+            // Durable byte accounting is refreshed off the request path so
+            // a `/metrics` scrape never blocks on a full keyspace scan; the
+            // scan is O(keyspace), so it runs every 15 minutes. Idle-window
+            // compaction and the RSS watchdog are opt-in.
             let jobs = spawn_background_jobs(
                 weak_node.clone(),
-                &JobPeriods {
+                BackgroundJobs {
                     transaction_reaper: Some(std::time::Duration::from_secs(1)),
                     index_applier: Some(std::time::Duration::from_millis(250)),
                     index_builder: Some(checkpoint_interval),
+                    storage_stats: Some(std::time::Duration::from_mins(15)),
+                    compaction: maintenance.compact_interval.map(|period| Compaction {
+                        period,
+                        quiesce: maintenance.compact_quiesce,
+                        growth_percent: maintenance.compact_growth_percent,
+                        max_file_bytes: maintenance.compact_max_file_bytes,
+                        over_cap: std::sync::atomic::AtomicBool::new(false),
+                    }),
+                    memory_watchdog: maintenance.rss_max_bytes.map(|rss_max_bytes| {
+                        MemoryWatchdog {
+                            period: std::time::Duration::from_secs(10),
+                            rss_max_bytes,
+                            quiesce: maintenance.compact_quiesce,
+                            max_file_bytes: maintenance.compact_max_file_bytes,
+                        }
+                    }),
                 },
             );
             // Continuous incremental GC: bounded, resumable history sweeps and
@@ -223,22 +243,6 @@ impl HttpRouter {
                 maintenance.keep_commits,
                 maintenance.retention_bytes,
             );
-            // Optional idle-window compaction (opt-in): operators choose when
-            // the rewrite cost is acceptable.
-            let compaction = maintenance.compact_interval.map(|period| {
-                spawn_compaction_worker(
-                    weak_node.clone(),
-                    period,
-                    maintenance.compact_quiesce,
-                    maintenance.compact_growth_percent,
-                    maintenance.compact_max_file_bytes,
-                )
-            });
-            // Durable byte accounting is refreshed off the request path so a
-            // `/metrics` scrape never blocks on a full keyspace scan. The scan
-            // is O(keyspace) CPU/IO, so on a large store it runs infrequently.
-            let storage_stats =
-                spawn_storage_stats_worker(weak_node.clone(), std::time::Duration::from_mins(15));
             // Continuous logical-WAL archiving: append-only segment files
             // plus a durable watermark, for off-box durability and PITR.
             let wal_archiver = maintenance.wal_archive_dir.clone().map(|dir| {
@@ -258,20 +262,8 @@ impl HttpRouter {
                     replica,
                 ))
             });
-            // Kept for the shutdown path (the watchdog below consumes the other
-            // handle).
-            let shutdown_node = weak_node.clone();
-            // Optional RSS watchdog (opt-in): when resident memory exceeds the
-            // threshold, reclaim allocator pages and compact if idle.
-            let watchdog = maintenance.rss_max_bytes.map(|limit| {
-                spawn_memory_watchdog(
-                    weak_node,
-                    std::time::Duration::from_secs(10),
-                    limit,
-                    maintenance.compact_quiesce,
-                    maintenance.compact_max_file_bytes,
-                )
-            });
+            // Kept for the shutdown path.
+            let shutdown_node = weak_node;
             let addr = self_addr;
             let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
             let tls_handle = axum_server::Handle::new();
@@ -329,18 +321,11 @@ impl HttpRouter {
             };
             jobs.stop();
             gc.abort();
-            storage_stats.abort();
             if let Some(archiver) = wal_archiver.as_ref() {
                 archiver.abort();
             }
             if let Some(follower) = replication_follower.as_ref() {
                 follower.abort();
-            }
-            if let Some(compaction) = compaction.as_ref() {
-                compaction.abort();
-            }
-            if let Some(watchdog) = watchdog.as_ref() {
-                watchdog.abort();
             }
             // Make shutdown deterministic: cancel maintenance, wait for every
             // task to observe cancellation, then flush buffered durability
@@ -366,18 +351,11 @@ impl HttpRouter {
             }
             jobs.drain().await;
             let _ = gc.await;
-            let _ = storage_stats.await;
             if let Some(archiver) = wal_archiver {
                 let _ = archiver.await;
             }
             if let Some(follower) = replication_follower {
                 let _ = follower.await;
-            }
-            if let Some(compaction) = compaction {
-                let _ = compaction.await;
-            }
-            if let Some(watchdog) = watchdog {
-                let _ = watchdog.await;
             }
             outcome
         });
@@ -408,10 +386,9 @@ impl crate::jobs::Job<Node> for TransactionReaper {
     }
 }
 
-/// The periods of the jobs [`spawn_background_jobs`] starts; `None`
-/// leaves a job out.
+/// The jobs [`spawn_background_jobs`] starts; `None` leaves one out.
 #[derive(Default)]
-pub(crate) struct JobPeriods {
+pub(crate) struct BackgroundJobs {
     /// Expire idle transactions this often.
     pub(crate) transaction_reaper: Option<std::time::Duration>,
     /// Apply pending text and structural index changes at least this often
@@ -420,6 +397,11 @@ pub(crate) struct JobPeriods {
     /// Look for pending index builds at least this often (declaring or
     /// dropping an index also wakes it).
     pub(crate) index_builder: Option<std::time::Duration>,
+    /// Refresh the durable byte accounting this often, the first time one
+    /// period after start.
+    pub(crate) storage_stats: Option<std::time::Duration>,
+    pub(crate) compaction: Option<Compaction>,
+    pub(crate) memory_watchdog: Option<MemoryWatchdog>,
 }
 
 /// The background jobs moved onto the job framework so far, started and
@@ -428,31 +410,49 @@ pub(crate) struct JobPeriods {
 /// the node between steps.
 pub(crate) fn spawn_background_jobs(
     node: std::sync::Weak<Node>,
-    periods: &JobPeriods,
+    set: BackgroundJobs,
 ) -> std::sync::Arc<crate::jobs::Jobs<Node>> {
     use crate::jobs::{Policy, Wake};
+    let periodic = |period| Wake {
+        period,
+        notify: None,
+        delay_first: false,
+    };
     let mut jobs = crate::jobs::Jobs::default();
     let strong = node.upgrade();
-    if let Some(period) = periods.transaction_reaper {
-        let wake = Wake {
-            period,
-            notify: None,
-        };
-        jobs.register("transaction-reaper", TransactionReaper, wake, Policy::default());
+    if let Some(period) = set.transaction_reaper {
+        jobs.register("transaction-reaper", TransactionReaper, periodic(period), Policy::default());
     }
-    if let Some(period) = periods.index_applier {
+    if let Some(period) = set.index_applier {
         let wake = Wake {
-            period,
             notify: strong.as_ref().map(|node| node.index_apply_wake()),
+            ..periodic(period)
         };
         jobs.register("index-applier", IndexApplier { period }, wake, Policy::default());
     }
-    if let Some(period) = periods.index_builder {
+    if let Some(period) = set.index_builder {
         let wake = Wake {
-            period,
             notify: strong.as_ref().map(|node| node.index_build_wake()),
+            ..periodic(period)
         };
         jobs.register("index-builder", IndexBuilder, wake, Policy::default());
+    }
+    if let Some(period) = set.storage_stats {
+        // Startup already pays the open, replay and rebuild cost: the first
+        // storage walk waits a period.
+        let wake = Wake {
+            delay_first: true,
+            ..periodic(period)
+        };
+        jobs.register("storage-stats", StorageStats { period }, wake, Policy::default());
+    }
+    if let Some(compaction) = set.compaction {
+        let wake = periodic(compaction.period);
+        jobs.register("compaction", compaction, wake, Policy::default());
+    }
+    if let Some(watchdog) = set.memory_watchdog {
+        let wake = periodic(watchdog.period);
+        jobs.register("memory-watchdog", watchdog, wake, Policy::default());
     }
     let jobs = std::sync::Arc::new(jobs);
     if let Some(strong) = strong {
@@ -615,138 +615,107 @@ pub(crate) fn spawn_gc_worker(
 }
 
 /// Optional idle-window compaction. Disabled unless
-/// `RUSHDB_COMPACT_INTERVAL_SECONDS` is a positive integer; then a background
-/// loop calls `Store::compact_if_needed` every `period` (the ticker is the
-/// rate limit), which defers while commits are flowing (quiescence) and only
+/// `RUSHDB_COMPACT_INTERVAL_SECONDS` is a positive integer; then a step
+/// calls `Store::compact_if_needed` every `period` (the period is the rate
+/// limit), which defers while commits are flowing (quiescence) and only
 /// rewrites the file once it has grown by `compact.growth_percent` or enough
-/// keys were purged. Compaction reclaims
-/// the copy-on-write high-water mark that retention cannot, and is logged with
-/// before/after file size.
-pub(crate) fn spawn_compaction_worker(
-    node: std::sync::Weak<Node>,
-    period: std::time::Duration,
-    quiesce: std::time::Duration,
-    growth_percent: u32,
-    max_file_bytes: Option<u64>,
-) -> tokio::task::JoinHandle<()> {
-    // The file stays over the cap until an offline compaction, so the skip
-    // is reported once when it starts, not on every tick.
-    let over_cap = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(period);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            interval.tick().await;
-            let Some(node) = node.upgrade() else {
-                break;
-            };
-            let over_cap = std::sync::Arc::clone(&over_cap);
-            let result = node
-                .maintenance_work()
-                .clone()
-                .spawn(move || {
-                    let store = node.store();
-                    let before = store.storage_file_bytes();
-                    let outcome = store.compact_if_needed(quiesce, growth_percent, max_file_bytes);
-                    let too_large = matches!(
-                        outcome,
-                        Ok(rushdb_storage::CompactOutcome::FileTooLarge { .. })
+/// keys were purged. Compaction reclaims the copy-on-write high-water mark
+/// that retention cannot, and is logged with before/after file size.
+pub(crate) struct Compaction {
+    pub(crate) period: std::time::Duration,
+    pub(crate) quiesce: std::time::Duration,
+    pub(crate) growth_percent: u32,
+    pub(crate) max_file_bytes: Option<u64>,
+    /// The file stays over the cap until an offline compaction, so the skip
+    /// is reported once when it starts, not on every step.
+    pub(crate) over_cap: std::sync::atomic::AtomicBool,
+}
+
+impl crate::jobs::Job<Node> for Compaction {
+    fn step(&self, node: &Node) -> Result<crate::jobs::Progress, String> {
+        let store = node.store();
+        let before = store.storage_file_bytes();
+        let outcome =
+            store.compact_if_needed(self.quiesce, self.growth_percent, self.max_file_bytes);
+        let too_large = matches!(
+            outcome,
+            Ok(rushdb_storage::CompactOutcome::FileTooLarge { .. })
+        );
+        let reported = self
+            .over_cap
+            .swap(too_large, std::sync::atomic::Ordering::Relaxed);
+        match outcome {
+            Ok(rushdb_storage::CompactOutcome::FileTooLarge {
+                file_bytes,
+                max_bytes,
+            }) if !reported => {
+                tracing::info!(
+                    file_bytes,
+                    max_bytes,
+                    "automatic compaction skipped: the store file is over \
+                     compact-max-file-bytes; run `rushdb serve --data-dir <dir> \
+                     --compact` with the server stopped to reclaim space"
+                );
+            }
+            Ok(rushdb_storage::CompactOutcome::Compacted(ci)) => {
+                let after = store.storage_file_bytes();
+                if let (Some(before), Some(after)) = (before, after) {
+                    tracing::info!(
+                        commit_index = ci,
+                        before_bytes = before,
+                        after_bytes = after,
+                        "storage compaction complete"
                     );
-                    let reported = over_cap.swap(too_large, std::sync::atomic::Ordering::Relaxed);
-                    match outcome {
-                        Ok(rushdb_storage::CompactOutcome::FileTooLarge {
-                            file_bytes,
-                            max_bytes,
-                        }) if !reported => {
-                            tracing::info!(
-                                file_bytes,
-                                max_bytes,
-                                "automatic compaction skipped: the store file is over \
-                                 compact-max-file-bytes; run `rushdb serve --data-dir <dir> \
-                                 --compact` with the server stopped to reclaim space"
-                            );
-                        }
-                        Ok(rushdb_storage::CompactOutcome::Compacted(ci)) => {
-                            let after = store.storage_file_bytes();
-                            if let (Some(before), Some(after)) = (before, after) {
-                                tracing::info!(
-                                    commit_index = ci,
-                                    before_bytes = before,
-                                    after_bytes = after,
-                                    "storage compaction complete"
-                                );
-                            }
-                        }
-                        // Commits flowing, a pinned reader, or below the
-                        // thresholds: retry next tick.
-                        Ok(deferred) => {
-                            tracing::debug!(reason = ?deferred, "compaction not run");
-                        }
-                        // Includes readers that outlived the backend's drain
-                        // wait; the next tick retries.
-                        Err(error) => {
-                            tracing::info!(%error, "compaction deferred");
-                        }
-                    }
-                })
-                .await;
-            if let Err(error) = result {
-                tracing::error!(%error, "compaction worker stopped");
-                break;
+                }
+            }
+            // Commits flowing, a pinned reader, or below the thresholds:
+            // retry next period.
+            Ok(deferred) => {
+                tracing::debug!(reason = ?deferred, "compaction not run");
+            }
+            // Includes readers that outlived the backend's drain wait; the
+            // next period retries.
+            Err(error) => {
+                tracing::info!(%error, "compaction deferred");
             }
         }
-    })
+        Ok(crate::jobs::Progress::Idle)
+    }
 }
 
 /// Optional RSS watchdog. When resident memory exceeds `rss_max_bytes`, log a
 /// warning and reclaim: a bounded GC tick plus a compaction under the same
-/// quiescence gate as the compaction worker (never while commits flow).
+/// quiescence gate as the compaction job (never while commits flow).
 /// This is a policy signal, never a hard allocation cap.
-pub(crate) fn spawn_memory_watchdog(
-    node: std::sync::Weak<Node>,
-    period: std::time::Duration,
-    rss_max_bytes: u64,
-    quiesce: std::time::Duration,
-    max_file_bytes: Option<u64>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(period);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            interval.tick().await;
-            let Some(node) = node.upgrade() else {
-                break;
-            };
-            let resident = crate::allocator::stats().map(|stats| stats.resident as u64);
-            if !over_rss_limit(resident, rss_max_bytes) {
-                continue;
-            }
-            let result = node
-                .maintenance_work()
-                .clone()
-                .spawn(move || {
-                    let store = node.store();
-                    tracing::warn!(
-                        resident_bytes = resident.unwrap_or(0),
-                        limit_bytes = rss_max_bytes,
-                        "resident memory over watchdog limit; reclaiming"
-                    );
-                    let released = store.expire_read_pins(node.read_lease_ms());
-                    if released > 0 {
-                        tracing::warn!(released, "watchdog expired read leases");
-                    }
-                    if let Err(error) = store.gc_tick(512) {
-                        tracing::warn!(%error, "watchdog history GC tick failed");
-                    }
-                    watchdog_compact(&store, quiesce, max_file_bytes);
-                })
-                .await;
-            if let Err(error) = result {
-                tracing::error!(%error, "memory watchdog stopped");
-                break;
-            }
+pub(crate) struct MemoryWatchdog {
+    pub(crate) period: std::time::Duration,
+    pub(crate) rss_max_bytes: u64,
+    pub(crate) quiesce: std::time::Duration,
+    pub(crate) max_file_bytes: Option<u64>,
+}
+
+impl crate::jobs::Job<Node> for MemoryWatchdog {
+    fn step(&self, node: &Node) -> Result<crate::jobs::Progress, String> {
+        let resident = crate::allocator::stats().map(|stats| stats.resident as u64);
+        if !over_rss_limit(resident, self.rss_max_bytes) {
+            return Ok(crate::jobs::Progress::Idle);
         }
-    })
+        let store = node.store();
+        tracing::warn!(
+            resident_bytes = resident.unwrap_or(0),
+            limit_bytes = self.rss_max_bytes,
+            "resident memory over watchdog limit; reclaiming"
+        );
+        let released = store.expire_read_pins(node.read_lease_ms());
+        if released > 0 {
+            tracing::warn!(released, "watchdog expired read leases");
+        }
+        if let Err(error) = store.gc_tick(512) {
+            tracing::warn!(%error, "watchdog history GC tick failed");
+        }
+        watchdog_compact(&store, self.quiesce, self.max_file_bytes);
+        Ok(crate::jobs::Progress::Idle)
+    }
 }
 
 /// The watchdog's compaction: any growth qualifies (memory pressure is the
@@ -870,39 +839,18 @@ async fn shutdown_signal() {
 
 /// Refresh the cached durable byte accounting off the request path. The scan is
 /// O(keyspace) — on a multi-GB store it takes tens of seconds — so it must never
-/// run during a `/metrics` scrape. `/metrics` serves the last snapshot.
-pub(crate) fn spawn_storage_stats_worker(
-    node: std::sync::Weak<Node>,
+/// run during a `/metrics` scrape. `/metrics` serves the last snapshot. (The
+/// per-tenant record-count scan is not scheduled: it walks every key in the
+/// tenant keyspace, which is prohibitively expensive on a large shared store.)
+struct StorageStats {
     period: std::time::Duration,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        // First refresh one period after start, not at boot: startup already
-        // pays the open/replay/rebuild cost and must not add a storage walk.
-        let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            interval.tick().await;
-            let Some(node) = node.upgrade() else {
-                break;
-            };
-            // The scan is CPU/IO heavy and runs in a blocking pool; a scrape
-            // always reads the previously cached snapshot immediately.
-            let result = node
-                .maintenance_work()
-                .clone()
-                .spawn(move || {
-                    // Durable byte accounting. (The per-tenant record-count scan is
-                    // not scheduled: it walks every key in the tenant keyspace,
-                    // which is prohibitively expensive on a large shared store.)
-                    node.refresh_storage_stats(period);
-                })
-                .await;
-            if result.is_err() {
-                tracing::error!("storage-stats worker stopped");
-                break;
-            }
-        }
-    })
+}
+
+impl crate::jobs::Job<Node> for StorageStats {
+    fn step(&self, node: &Node) -> Result<crate::jobs::Progress, String> {
+        node.refresh_storage_stats(self.period);
+        Ok(crate::jobs::Progress::Idle)
+    }
 }
 
 /// Declared-index builder. Woken when an index is declared or dropped (and
@@ -2247,9 +2195,9 @@ mod p11_tests {
         // pending) is done, only the wake-up can start the build.
         let builder = spawn_background_jobs(
             Arc::downgrade(&node),
-            &JobPeriods {
+            BackgroundJobs {
                 index_builder: Some(std::time::Duration::from_secs(3_600)),
-                ..JobPeriods::default()
+                ..BackgroundJobs::default()
             },
         );
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;

@@ -52,6 +52,9 @@ pub(crate) struct Wake {
     pub(crate) period: Duration,
     /// Wake when notified (a write the job serves, a declared index).
     pub(crate) notify: Option<Arc<Notify>>,
+    /// The first periodic wake comes one period after start instead of at
+    /// once (work startup must not add to).
+    pub(crate) delay_first: bool,
 }
 
 /// How a job's failures are handled and reported.
@@ -328,7 +331,11 @@ async fn run_loop<C: Send + Sync + 'static>(
     (cx, offload): (Weak<C>, Arc<dyn Offload>),
     mut stop: watch::Receiver<bool>,
 ) {
-    let mut interval = tokio::time::interval(wake.period);
+    let mut interval = if wake.delay_first {
+        tokio::time::interval_at(tokio::time::Instant::now() + wake.period, wake.period)
+    } else {
+        tokio::time::interval(wake.period)
+    };
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let notified = || async {
         match &wake.notify {
@@ -337,7 +344,7 @@ async fn run_loop<C: Send + Sync + 'static>(
         }
     };
     loop {
-        // Wait for a wake (the first tick is immediate).
+        // Wait for a wake (the first tick is immediate unless delayed).
         tokio::select! {
             () = notified() => {}
             _ = interval.tick() => {}
@@ -434,6 +441,7 @@ mod tests {
             Wake {
                 period: Duration::from_hours(1),
                 notify,
+                delay_first: false,
             },
             fast(),
         );

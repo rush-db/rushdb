@@ -330,9 +330,9 @@ async fn idle_transaction_payloads_and_unreferenced_coordinators_are_reclaimed()
     let staged = pool.snapshot().used;
     let reaper = crate::http::spawn_background_jobs(
         Arc::downgrade(&node),
-        &crate::http::JobPeriods {
+        crate::http::BackgroundJobs {
             transaction_reaper: Some(std::time::Duration::from_millis(10)),
-            ..crate::http::JobPeriods::default()
+            ..crate::http::BackgroundJobs::default()
         },
     );
     // `active_count` drops to zero as soon as the reaper detaches the
@@ -485,6 +485,7 @@ fn a_failing_background_job_is_reported_in_metrics_and_readiness() {
         crate::jobs::Wake {
             period: std::time::Duration::from_hours(1),
             notify: None,
+            delay_first: false,
         },
         crate::jobs::Policy {
             failing_limit: std::time::Duration::ZERO,
