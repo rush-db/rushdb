@@ -1877,10 +1877,15 @@ mod tests {
                 "{percent}%: {} checks",
                 stats.checked
             );
-            // Fewer distances than an exact scan of the admitted positions.
+            // Each admitted position is measured at most once per query:
+            // never more distances than an exact scan of them.
+            let admitted = (0..vectors.len())
+                .filter(|at| {
+                    ((*at as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) % 100 < percent
+                })
+                .count();
             assert!(
-                stats.measured
-                    < queries.len() * vectors.len() * usize::try_from(percent).unwrap() / 100,
+                stats.measured <= queries.len() * admitted,
                 "{percent}%: {} measured",
                 stats.measured
             );
