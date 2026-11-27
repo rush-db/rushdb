@@ -50,6 +50,21 @@ fn company(graph: &Lmpg, name: &str) {
         .unwrap();
 }
 
+/// A record of `label` holding `fields`, so the label is a table DML can
+/// target.
+fn seed_record(graph: &Lmpg, label: &str, fields: &[(&str, serde_json::Value)]) {
+    graph
+        .create_record(
+            label,
+            None,
+            fields
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), FieldChange::Set(value.clone())))
+                .collect(),
+        )
+        .unwrap();
+}
+
 fn pinned(graph: &Lmpg) -> Arc<ReadView> {
     Arc::new(graph.store.read_view().unwrap())
 }
@@ -136,6 +151,7 @@ fn a_row_deleted_from_the_predicate_after_the_snapshot_refuses_it() {
 fn a_count_read_by_the_statement_is_a_dependency() {
     on_backends(|graph| {
         person(graph, "ada", 36);
+        seed_record(graph, "Tally", &[("people", json!(0))]);
         let view = pinned(graph);
         // The label's count is read while planning; a recording view must
         // read the rows instead, so a new row conflicts.
@@ -153,6 +169,7 @@ fn a_count_read_by_the_statement_is_a_dependency() {
 fn a_catalog_table_read_falls_back_to_the_whole_tenant() {
     on_backends(|graph| {
         person(graph, "ada", 36);
+        seed_record(graph, "Listing", &[("name", json!(""))]);
         let view = pinned(graph);
         // pg_catalog is built while planning; nothing narrower than the
         // tenant describes what it read, so any later write conflicts.
@@ -278,15 +295,26 @@ fn balances(graph: &Lmpg) -> Vec<i64> {
 /// shows up as a mismatch (a lost update or a missed phantom).
 fn serial_oracle_round(graph: &Lmpg, seed: u64) {
     let mut rng = Rng(seed | 1);
-    execute_sql_mutation(graph, "DELETE FROM account", None).unwrap();
+    // The label stays a table: this round's accounts are created before
+    // the last round's are deleted.
+    let round = seed % 1_000_000;
     for n in 0..ACCOUNTS {
-        execute_sql_mutation(
+        seed_record(
             graph,
-            &format!("INSERT INTO account (n, bal) VALUES ({n}, 100)"),
-            None,
-        )
-        .unwrap();
+            "Account",
+            &[
+                ("n", json!(n)),
+                ("bal", json!(100)),
+                ("round", json!(round)),
+            ],
+        );
     }
+    execute_sql_mutation(
+        graph,
+        &format!("DELETE FROM account WHERE round <> {round}"),
+        None,
+    )
+    .unwrap();
     let mut model = balances(graph);
     let statements: Vec<Statement> = (0..2 + rng.below(4))
         .map(|_| Statement::random(&mut rng))
@@ -301,7 +329,12 @@ fn serial_oracle_round(graph: &Lmpg, seed: u64) {
             usize::try_from(rng.below(u64::try_from(i + 1).unwrap())).unwrap(),
         );
     }
+    let mut log = Vec::new();
     for &i in &order {
+        log.push(format!(
+            "snapshot {i} at {}",
+            graph.store.committed_version()
+        ));
         pending[i] = Some(pinned(graph));
         // Run some statements whose snapshot is already taken.
         while rng.below(2) == 0 {
@@ -312,29 +345,50 @@ fn serial_oracle_round(graph: &Lmpg, seed: u64) {
                 break;
             }
             let j = ready[usize::try_from(rng.below(u64::try_from(ready.len()).unwrap())).unwrap()];
-            run(
+            log.push(run(
                 graph,
-                &statements[j],
+                (j, &statements[j]),
                 pending[j].take().unwrap(),
                 &mut model,
                 seed,
-            );
+            ));
         }
     }
     for j in 0..statements.len() {
         if let Some(view) = pending[j].take() {
-            run(graph, &statements[j], view, &mut model, seed);
+            log.push(run(graph, (j, &statements[j]), view, &mut model, seed));
         }
     }
-    assert_eq!(balances(graph), model, "seed {seed}");
+    assert_eq!(balances(graph), model, "seed {seed}:\n{}", log.join("\n"));
 }
 
-fn run(graph: &Lmpg, statement: &Statement, view: Arc<ReadView>, model: &mut [i64], seed: u64) {
-    match execute_sql_mutation_in_view_with_budget(graph, view, &statement.sql(), None, None, None)
-    {
-        Ok(_) => statement.apply(model),
-        Err(SqlError::WriteConflict(_)) => {}
-        Err(other) => panic!("seed {seed}: {}: {other:?}", statement.sql()),
+/// Run `statement` at `view`: a commit applies it to the model. Returns
+/// what happened, for a failing seed's report.
+fn run(
+    graph: &Lmpg,
+    (i, statement): (usize, &Statement),
+    view: Arc<ReadView>,
+    model: &mut [i64],
+    seed: u64,
+) -> String {
+    let sql = statement.sql();
+    let snapshot = view.commit_index();
+    match execute_sql_mutation_in_view_with_budget(graph, view, &sql, None, None, None) {
+        // A statement that wrote nothing (no row matched, or every new value
+        // equals the old one) is read-only: it serializes at its snapshot,
+        // and changes nothing in the serial run either.
+        Ok(done) if done.commit_index == snapshot => {
+            format!("{i} wrote nothing at {snapshot} ({sql})")
+        }
+        Ok(done) => {
+            statement.apply(model);
+            format!(
+                "{i} committed at {} ({sql}) -> model {model:?}",
+                done.commit_index
+            )
+        }
+        Err(SqlError::WriteConflict(_)) => format!("{i} conflicted ({sql})"),
+        Err(other) => panic!("seed {seed}: {sql}: {other:?}"),
     }
 }
 

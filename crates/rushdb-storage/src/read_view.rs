@@ -569,12 +569,36 @@ impl ReadView {
         limits: ReadLimits,
         visit: impl FnOnce(Option<&[u8]>) -> R,
     ) -> Result<R, StorageError> {
-        self.health.check()?;
-        self.cancellation.check()?;
-        limits.check_item(key.len(), 0)?;
         if let Some(recorder) = &self.recorder {
             recorder.point(key);
         }
+        self.visit_unrecorded(key, projection, limits, visit)
+    }
+
+    /// Read one key that only shapes how a read is split, never which rows
+    /// it returns (an allocator watermark sizing a walk's parts): a recording
+    /// view does not record it, so a write that only moves it is no
+    /// conflict. The caller's recorded ranges must cover every row the
+    /// value could bound. Otherwise the same read as [`Self::get`].
+    ///
+    /// # Errors
+    /// The same as [`Self::get`].
+    pub fn get_statistic(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
+        self.visit_unrecorded(key, ScanProjection::KeyValue, self.limits, |value| {
+            value.map(<[u8]>::to_vec)
+        })
+    }
+
+    fn visit_unrecorded<R>(
+        &self,
+        key: &[u8],
+        projection: ScanProjection,
+        limits: ReadLimits,
+        visit: impl FnOnce(Option<&[u8]>) -> R,
+    ) -> Result<R, StorageError> {
+        self.health.check()?;
+        self.cancellation.check()?;
+        limits.check_item(key.len(), 0)?;
         let storage = self.storage_view();
         let views = storage
             .views
