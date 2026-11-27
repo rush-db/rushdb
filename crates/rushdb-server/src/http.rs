@@ -325,7 +325,7 @@ impl HttpRouter {
                         .await.unwrap_or_else(|_| Err("HTTP transport drain deadline elapsed".into()))
                 }
             };
-            reaper.abort();
+            reaper.stop();
             gc.abort();
             storage_stats.abort();
             index_applier.abort();
@@ -364,7 +364,7 @@ impl HttpRouter {
                     failed => { outcome = Err(format!("final durability checkpoint failed: {failed:?}")); }
                 }
             }
-            let _ = reaper.await;
+            reaper.drain().await;
             let _ = gc.await;
             let _ = storage_stats.await;
             let _ = index_applier.await;
@@ -400,31 +400,43 @@ pub fn node_released(node: &std::sync::Weak<Node>, deadline: std::time::Duration
     node.strong_count()
 }
 
+/// Expires idle transactions, one sweep per step.
+struct TransactionReaper;
+
+impl crate::jobs::Job<Node> for TransactionReaper {
+    fn step(&self, node: &Node) -> Result<crate::jobs::Progress, String> {
+        node.reap_expired_transactions();
+        Ok(crate::jobs::Progress::Idle)
+    }
+}
+
+/// The background jobs moved onto the job framework so far, started: the
+/// transaction reaper, every `period`. Steps run one at a time on the
+/// node's maintenance pool, and no loop holds the node between steps.
 pub(crate) fn spawn_transaction_reaper(
     node: std::sync::Weak<Node>,
     period: std::time::Duration,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(period);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            interval.tick().await;
-            let Some(node) = node.upgrade() else {
-                break;
-            };
-            // One sweep at a time, off the async executor; do not retain a
-            // strong node reference while sleeping or create per-tenant tasks.
-            if let Err(error) = node
-                .maintenance_work()
-                .clone()
-                .spawn(move || node.reap_expired_transactions())
-                .await
-            {
-                tracing::error!(%error, "transaction reaper stopped");
-                break;
-            }
-        }
-    })
+) -> std::sync::Arc<crate::jobs::Jobs<Node>> {
+    let mut jobs = crate::jobs::Jobs::default();
+    jobs.register(
+        "transaction-reaper",
+        TransactionReaper,
+        crate::jobs::Wake {
+            period,
+            notify: None,
+        },
+        crate::jobs::Policy::default(),
+    );
+    let jobs = std::sync::Arc::new(jobs);
+    let offload = node.upgrade().map(|node| {
+        let pool: std::sync::Arc<dyn crate::jobs::Offload> =
+            std::sync::Arc::new(node.maintenance_work().clone());
+        pool
+    });
+    if let Some(offload) = offload {
+        jobs.start(&node, &offload);
+    }
+    jobs
 }
 
 /// Continuous incremental GC (W5, D8): a background loop drives bounded,

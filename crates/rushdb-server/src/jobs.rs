@@ -261,6 +261,15 @@ impl<C: Send + Sync + 'static> Jobs<C> {
         }
     }
 
+    /// Whether every started loop has ended (stopped, or its context gone).
+    pub(crate) fn finished(&self) -> bool {
+        self.loops
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .all(JoinHandle::is_finished)
+    }
+
     /// Every job's state, by name.
     pub(crate) fn snapshot(&self) -> Vec<JobSnapshot> {
         self.jobs
@@ -519,14 +528,7 @@ mod tests {
         drop(probe);
         // The next wake finds no context: the loop ends without a stop.
         notify.notify_one();
-        wait_for(|| {
-            jobs.loops
-                .lock()
-                .unwrap()
-                .iter()
-                .all(tokio::task::JoinHandle::is_finished)
-        })
-        .await;
+        wait_for(|| jobs.finished()).await;
     }
 
     /// Waits for a condition the loop reaches (the loop's own progress, not

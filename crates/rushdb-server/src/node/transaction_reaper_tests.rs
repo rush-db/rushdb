@@ -362,10 +362,13 @@ async fn idle_transaction_payloads_and_unreferenced_coordinators_are_reclaimed()
     .await
     .expect("idle tenant was not evicted");
     drop(node);
-    tokio::time::timeout(std::time::Duration::from_secs(1), reaper)
-        .await
-        .expect("reaper retained the node")
-        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        while !reaper.finished() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("reaper retained the node");
 }
 
 #[test]
