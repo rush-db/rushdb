@@ -59,7 +59,7 @@ pub use usage::is_usage_bytes_key;
 pub mod wal;
 mod wal_replay;
 use backend::StorageBackend;
-pub use derive::{DeriveRead, Deriver};
+pub use derive::{DeriveRead, Deriver, Prepared};
 pub use maintenance::{CompactOutcome, OnlineCompaction};
 pub use observability::{
     BackendLockTimes, CommitObserver, CommitPhase, WriteCounters, WriterHolder, WriterHolds,
