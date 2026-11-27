@@ -231,29 +231,26 @@ impl HttpRouter {
                             max_file_bytes: maintenance.compact_max_file_bytes,
                         }
                     }),
+                    // Continuous incremental GC: bounded, resumable history
+                    // sweeps and policy-driven per-commit metadata retention.
+                    history_gc: Some(HistoryGc {
+                        period: checkpoint_interval,
+                        max_keys_per_tick: 512,
+                        retention: maintenance.retention,
+                        keep_commits: maintenance.keep_commits,
+                        retention_bytes: maintenance.retention_bytes,
+                    }),
+                    // Continuous logical-WAL archiving: append-only segment
+                    // files plus a durable watermark, for off-box durability
+                    // and PITR.
+                    wal_archiver: maintenance.wal_archive_dir.clone().map(|dir| WalArchiver {
+                        period: std::time::Duration::from_secs(5),
+                        dir,
+                        retention: maintenance.wal_archive_retention,
+                        retention_bytes: maintenance.wal_archive_retention_bytes,
+                    }),
                 },
             );
-            // Continuous incremental GC: bounded, resumable history sweeps and
-            // policy-driven per-commit metadata retention.
-            let gc = spawn_gc_worker(
-                weak_node.clone(),
-                checkpoint_interval,
-                512,
-                maintenance.retention,
-                maintenance.keep_commits,
-                maintenance.retention_bytes,
-            );
-            // Continuous logical-WAL archiving: append-only segment files
-            // plus a durable watermark, for off-box durability and PITR.
-            let wal_archiver = maintenance.wal_archive_dir.clone().map(|dir| {
-                spawn_wal_archiver(
-                    weak_node.clone(),
-                    std::time::Duration::from_secs(5),
-                    dir,
-                    maintenance.wal_archive_retention,
-                    maintenance.wal_archive_retention_bytes,
-                )
-            });
             // Streaming replication follower: tails a
             // configured leader's WAL and replays it locally.
             let replication_follower = maintenance.replica.clone().map(|replica| {
@@ -320,10 +317,6 @@ impl HttpRouter {
                 }
             };
             jobs.stop();
-            gc.abort();
-            if let Some(archiver) = wal_archiver.as_ref() {
-                archiver.abort();
-            }
             if let Some(follower) = replication_follower.as_ref() {
                 follower.abort();
             }
@@ -350,10 +343,6 @@ impl HttpRouter {
                 }
             }
             jobs.drain().await;
-            let _ = gc.await;
-            if let Some(archiver) = wal_archiver {
-                let _ = archiver.await;
-            }
             if let Some(follower) = replication_follower {
                 let _ = follower.await;
             }
@@ -402,6 +391,8 @@ pub(crate) struct BackgroundJobs {
     pub(crate) storage_stats: Option<std::time::Duration>,
     pub(crate) compaction: Option<Compaction>,
     pub(crate) memory_watchdog: Option<MemoryWatchdog>,
+    pub(crate) history_gc: Option<HistoryGc>,
+    pub(crate) wal_archiver: Option<WalArchiver>,
 }
 
 /// The background jobs moved onto the job framework so far, started and
@@ -454,6 +445,21 @@ pub(crate) fn spawn_background_jobs(
         let wake = periodic(watchdog.period);
         jobs.register("memory-watchdog", watchdog, wake, Policy::default());
     }
+    // GC and archiving retried once a period after a failure, as before,
+    // and reported in their metrics, not by `/ready`.
+    let per_period = |period| Policy {
+        backoff: period,
+        max_backoff: period,
+        failing_limit: None,
+    };
+    if let Some(gc) = set.history_gc {
+        let (wake, policy) = (periodic(gc.period), per_period(gc.period));
+        jobs.register("history-gc", gc, wake, policy);
+    }
+    if let Some(archiver) = set.wal_archiver {
+        let (wake, policy) = (periodic(archiver.period), per_period(archiver.period));
+        jobs.register("wal-archiver", archiver, wake, policy);
+    }
     let jobs = std::sync::Arc::new(jobs);
     if let Some(strong) = strong {
         let pool: std::sync::Arc<dyn crate::jobs::Offload> =
@@ -464,12 +470,137 @@ pub(crate) fn spawn_background_jobs(
     jobs
 }
 
-/// Continuous incremental GC (W5, D8): a background loop drives bounded,
+/// Continuous incremental GC (W5, D8): a background job drives bounded,
 /// resumable `retire_before_batch` sweeps so history reclamation never
 /// performs one monolithic redb txn. Each tick is a small write transaction
 /// and a full sweep ends with a published per-shard checkpoint. The same tick
 /// drives bounded per-commit metadata retention (command-log rows and outcome
 /// payloads) so the durable file tracks live data instead of commit count.
+pub(crate) struct HistoryGc {
+    pub(crate) period: std::time::Duration,
+    pub(crate) max_keys_per_tick: usize,
+    pub(crate) retention: RetentionPolicy,
+    pub(crate) keep_commits: u64,
+    pub(crate) retention_bytes: Option<u64>,
+}
+
+impl HistoryGc {
+    /// How long a step's history and receipt sweeps may each run.
+    fn sweep_budget(&self) -> std::time::Duration {
+        self.period / 5
+    }
+
+    /// One GC tick.
+    fn tick(&self, node: &Node) -> Result<(), rushdb_storage::StorageError> {
+        let tick_started = std::time::Instant::now();
+        let _observe = scopeguard_tick(|| {
+            node.observe_gc_tick(tick_started.elapsed().as_secs_f64());
+        });
+        // Pull the store off the node's store and run one GC tick,
+        // expiring abandoned read leases so history can advance.
+        let store = node.store();
+        // Each step is timed (`rushdb_maintenance_step_seconds`), so a
+        // long tick names the step that held the writer.
+        let step = std::time::Instant::now();
+        store.expire_read_pins(node.read_lease_ms());
+        // Freeze and merge ANN segments off the write path.
+        let step = node.observe_maintenance_step("read_pins", step);
+        node.maintain_vector_segments();
+        let step = node.observe_maintenance_step("vector_segments", step);
+        // Records-per-tenant gauge source: label counters, so cheap
+        // enough to refresh twice a minute.
+        node.refresh_records_by_tenant(std::time::Duration::from_secs(30));
+        // C5: a consumer that stopped acknowledging (dead backup job,
+        // removed replica, disabled archiver) must not pin the WAL.
+        node.expire_retention_consumers();
+        // Read-pin expiry must happen before sampling this floor;
+        // otherwise one abandoned view can delay metadata pruning for
+        // an extra maintenance interval.
+        //
+        // Tenants are enumerated ONCE per tick (an O(tenants)
+        // skip-scan) and shared by every per-tenant step below.
+        let tenants = match node.durable_tenants() {
+            Ok(tenants) => Some(tenants),
+            Err(error) => {
+                tracing::warn!(%error, "cannot enumerate tenants; protecting full history this tick");
+                None
+            }
+        };
+        let protected_floor = node.protected_retention_floor();
+        // History reclamation in batches until the sweep completes or
+        // a fifth of the tick period has passed.
+        let step = node.observe_maintenance_step("housekeeping", step);
+        let _swept = store.gc_tick_for(self.max_keys_per_tick, self.sweep_budget())?;
+        let step = node.observe_maintenance_step("history_gc", step);
+        // Retention runs after history GC so the sweep sees the newest
+        // watermark. The commit floor is fixed for this tick; the loop
+        // drains the bounded backlog. A byte target additionally prunes
+        // the oldest command-log rows until the log fits.
+        let floor = self.retention.capped_floor(
+            store.committed_version(),
+            self.keep_commits,
+            self.retention_bytes
+                .map(|max| store.log_byte_floor(max))
+                .transpose()?,
+            protected_floor,
+        );
+        // The caps are hard. Consumers the floor passed are
+        // lost and must resync.
+        node.enforce_retention_floor(floor);
+        let mut pruned = 0usize;
+        loop {
+            if store.maintenance_aborted() {
+                return Ok(());
+            }
+            let n = store.retire_commit_metadata_before(floor, self.max_keys_per_tick)?;
+            pruned += n;
+            if n == 0 {
+                break;
+            }
+        }
+        if pruned > 0 {
+            tracing::debug!(pruned, "retention advanced past retired commits");
+        }
+        let step = node.observe_maintenance_step("retention", step);
+        // Retry receipts past the idempotency window: batches of
+        // `self.max_keys_per_tick` until the backlog is gone or a fifth
+        // of the tick period has passed (SOAK-1: a fixed batch per
+        // tick fell behind sustained writes).
+        let swept = store.sweep_expired_receipts(self.max_keys_per_tick, self.sweep_budget())?;
+        if swept > 0 {
+            tracing::debug!(swept, "expired retry receipts removed");
+        }
+        let step = node.observe_maintenance_step("receipts", step);
+        // Reclaim embedding slots superseded below the history floor.
+        // Their bytes were retained only so pinned views could read the
+        // historical binding; once the floor passes that version they
+        // are garbage. Best-effort: a failure must not stop GC.
+        if let Some(tenants) = tenants.as_deref() {
+            if let Err(error) = node.reclaim_vector_slots_for(tenants, store.gc_watermark()) {
+                tracing::warn!(%error, "embedding-slot reclamation failed");
+            }
+        }
+        let step = node.observe_maintenance_step("vector_slots", step);
+        // SELF-HEAL: repair labels whose derived rows a read found
+        // disagreeing with their base rows.
+        node.heal_derived();
+        let step = node.observe_maintenance_step("self_heal", step);
+        // The periodic checkpoint is the only point at which redb's
+        // materialization becomes durable (commits are WAL-fsynced and
+        // applied to redb with `Durability::None`), and the sole
+        // trigger for WAL segment reclamation (`truncate_log`, clamped to the retention cursor this tick's
+        // sweep just advanced). A tick with nothing new to make
+        // durable writes nothing to the store file.
+        if let Err(error) = store.checkpoint() {
+            tracing::warn!(%error, "durability checkpoint failed");
+        }
+        node.observe_maintenance_step("checkpoint", step);
+        Ok(())
+    }
+}
+
+/// The history GC job alone, started (tests).
+#[cfg(test)]
 pub(crate) fn spawn_gc_worker(
     node: std::sync::Weak<Node>,
     period: std::time::Duration,
@@ -477,141 +608,33 @@ pub(crate) fn spawn_gc_worker(
     retention: RetentionPolicy,
     keep_commits: u64,
     retention_bytes: Option<u64>,
-) -> tokio::task::JoinHandle<()> {
-    let sweep_budget = period / 5;
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(period);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            interval.tick().await;
-            let Some(node) = node.upgrade() else {
-                break;
-            };
-            if let Some(acknowledged) = node.store().replication_acknowledged_commit() {
-                if let Err(error) = node.acknowledge_retention_consumer("replica", acknowledged) {
-                    tracing::error!(%error, "replication acknowledgement fell behind the retention cap");
-                }
-            }
-            let result = node.maintenance_work().clone().spawn(move || {
-                let tick_started = std::time::Instant::now();
-                let observe_node = std::sync::Arc::clone(&node);
-                let _observe = scopeguard_tick(move || {
-                    observe_node.observe_gc_tick(tick_started.elapsed().as_secs_f64());
-                });
-                // Pull the store off the node's store and run one GC tick,
-                // expiring abandoned read leases so history can advance.
-                let store = node.store();
-                // Each step is timed (`rushdb_maintenance_step_seconds`), so a
-                // long tick names the step that held the writer.
-                let step = std::time::Instant::now();
-                store.expire_read_pins(node.read_lease_ms());
-                // Freeze and merge ANN segments off the write path.
-                let step = node.observe_maintenance_step("read_pins", step);
-                node.maintain_vector_segments();
-                let step = node.observe_maintenance_step("vector_segments", step);
-                // Records-per-tenant gauge source: label counters, so cheap
-                // enough to refresh twice a minute.
-                node.refresh_records_by_tenant(std::time::Duration::from_secs(30));
-                // C5: a consumer that stopped acknowledging (dead backup job,
-                // removed replica, disabled archiver) must not pin the WAL.
-                node.expire_retention_consumers();
-                // Read-pin expiry must happen before sampling this floor;
-                // otherwise one abandoned view can delay metadata pruning for
-                // an extra maintenance interval.
-                //
-                // Tenants are enumerated ONCE per tick (an O(tenants)
-                // skip-scan) and shared by every per-tenant step below.
-                let tenants = match node.durable_tenants() {
-                    Ok(tenants) => Some(tenants),
-                    Err(error) => {
-                        tracing::warn!(%error, "cannot enumerate tenants; protecting full history this tick");
-                        None
-                    }
-                };
-                let protected_floor = node.protected_retention_floor();
-                // History reclamation in batches until the sweep completes or
-                // a fifth of the tick period has passed.
-                let step = node.observe_maintenance_step("housekeeping", step);
-                let done = store.gc_tick_for(max_keys_per_tick, sweep_budget)?;
-                let step = node.observe_maintenance_step("history_gc", step);
-                // Retention runs after history GC so the sweep sees the newest
-                // watermark. The commit floor is fixed for this tick; the loop
-                // drains the bounded backlog. A byte target additionally prunes
-                // the oldest command-log rows until the log fits.
-                let floor = retention.capped_floor(
-                    store.committed_version(),
-                    keep_commits,
-                    retention_bytes
-                        .map(|max| store.log_byte_floor(max))
-                        .transpose()?,
-                    protected_floor,
-                );
-                // The caps are hard. Consumers the floor passed are
-                // lost and must resync.
-                node.enforce_retention_floor(floor);
-                let mut pruned = 0usize;
-                loop {
-                    if store.maintenance_aborted() {
-                        return Ok(done);
-                    }
-                    let n = store.retire_commit_metadata_before(floor, max_keys_per_tick)?;
-                    pruned += n;
-                    if n == 0 {
-                        break;
-                    }
-                }
-                if pruned > 0 {
-                    tracing::debug!(pruned, "retention advanced past retired commits");
-                }
-                let step = node.observe_maintenance_step("retention", step);
-                // Retry receipts past the idempotency window: batches of
-                // `max_keys_per_tick` until the backlog is gone or a fifth
-                // of the tick period has passed (SOAK-1: a fixed batch per
-                // tick fell behind sustained writes).
-                let swept = store.sweep_expired_receipts(max_keys_per_tick, sweep_budget)?;
-                if swept > 0 {
-                    tracing::debug!(swept, "expired retry receipts removed");
-                }
-                let step = node.observe_maintenance_step("receipts", step);
-                // Reclaim embedding slots superseded below the history floor.
-                // Their bytes were retained only so pinned views could read the
-                // historical binding; once the floor passes that version they
-                // are garbage. Best-effort: a failure must not stop GC.
-                if let Some(tenants) = tenants.as_deref() {
-                    if let Err(error) = node.reclaim_vector_slots_for(tenants, store.gc_watermark()) {
-                        tracing::warn!(%error, "embedding-slot reclamation failed");
-                    }
-                }
-                let step = node.observe_maintenance_step("vector_slots", step);
-                // SELF-HEAL: repair labels whose derived rows a read found
-                // disagreeing with their base rows.
-                node.heal_derived();
-                let step = node.observe_maintenance_step("self_heal", step);
-                // The periodic checkpoint is the only point at which redb's
-                // materialization becomes durable (commits are WAL-fsynced and
-                // applied to redb with `Durability::None`), and the sole
-                // trigger for WAL segment reclamation (`truncate_log`, clamped to the retention cursor this tick's
-                // sweep just advanced). A tick with nothing new to make
-                // durable writes nothing to the store file.
-                if let Err(error) = store.checkpoint() {
-                    tracing::warn!(%error, "durability checkpoint failed");
-                }
-                node.observe_maintenance_step("checkpoint", step);
-                Ok::<_, rushdb_storage::StorageError>(done)
-            })
-            .await;
-            match result {
-                Ok(Ok(_done)) => {}
-                Ok(Err(error)) => {
-                    tracing::warn!(%error, "incremental GC tick failed");
-                }
-                Err(error) => {
-                    tracing::error!(%error, "incremental GC worker stopped");
-                    break;
-                }
+) -> std::sync::Arc<crate::jobs::Jobs<Node>> {
+    spawn_background_jobs(
+        node,
+        BackgroundJobs {
+            history_gc: Some(HistoryGc {
+                period,
+                max_keys_per_tick,
+                retention,
+                keep_commits,
+                retention_bytes,
+            }),
+            ..BackgroundJobs::default()
+        },
+    )
+}
+
+impl crate::jobs::Job<Node> for HistoryGc {
+    fn step(&self, node: &Node) -> Result<crate::jobs::Progress, String> {
+        if let Some(acknowledged) = node.store().replication_acknowledged_commit() {
+            if let Err(error) = node.acknowledge_retention_consumer("replica", acknowledged) {
+                tracing::error!(%error, "replication acknowledgement fell behind the retention cap");
             }
         }
-    })
+        self.tick(node)
+            .map(|()| crate::jobs::Progress::Idle)
+            .map_err(|error| format!("incremental GC tick failed: {error}"))
+    }
 }
 
 /// Optional idle-window compaction. Disabled unless
@@ -738,77 +761,58 @@ pub(crate) fn watchdog_compact(
     }
 }
 
-/// Continuously archive committed WAL segments into `dir`. Each tick
-/// writes the range since the durable watermark as one append-only segment.
-pub(crate) fn spawn_wal_archiver(
-    node: std::sync::Weak<Node>,
-    period: std::time::Duration,
-    dir: std::path::PathBuf,
-    retention: std::time::Duration,
-    retention_bytes: Option<u64>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(period);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            interval.tick().await;
-            let Some(node) = node.upgrade() else {
-                break;
-            };
-            let dir = dir.clone();
-            let archive_node = std::sync::Arc::clone(&node);
-            let result = node
-                .maintenance_work()
-                .clone()
-                .spawn(move || {
-                    // A segment at a time until caught up, or the store shuts
-                    // down.
-                    let mut archived = None;
-                    while !archive_node.store().maintenance_aborted() {
-                        match archive_node.archive_wal(&dir)? {
-                            Some(lsn) => archived = Some(lsn),
-                            None => break,
-                        }
-                    }
-                    // Archive retention, after the new segment landed.
-                    let pruned = crate::archive::prune_archive(
-                        &dir,
-                        crate::retention::unix_ms(),
-                        retention,
-                        retention_bytes,
-                    )?;
-                    if pruned.forced > 0 {
-                        tracing::warn!(
-                            segments = pruned.forced,
-                            "WAL archive byte cap removed segments inside the retention window"
-                        );
-                    }
-                    Ok::<_, String>(archived)
-                })
-                .await;
-            match result {
-                Ok(Ok(Some(lsn))) => {
-                    // The archive watermark is durable before this acknowledgement.
-                    // Retention must therefore keep command metadata through the
-                    // covered LSN until an operator releases the consumer.
-                    match node.acknowledge_retention_consumer("wal-archive", lsn) {
-                        Ok(()) => tracing::debug!(lsn, "archived WAL segment"),
-                        // The archive has a gap: PITR across it is impossible
-                        // until a new base backup is taken.
-                        Err(error) => {
-                            tracing::error!(%error, "WAL archive fell behind the retention cap");
-                        }
-                    }
-                }
-                Ok(Ok(None)) => {}
-                Ok(Err(error)) => tracing::warn!(%error, "WAL archiving failed"),
+/// Continuously archive committed WAL segments into `dir`. Each step
+/// writes the range since the durable watermark as append-only segments
+/// until caught up, then applies the archive's retention.
+pub(crate) struct WalArchiver {
+    pub(crate) period: std::time::Duration,
+    pub(crate) dir: std::path::PathBuf,
+    pub(crate) retention: std::time::Duration,
+    pub(crate) retention_bytes: Option<u64>,
+}
+
+impl crate::jobs::Job<Node> for WalArchiver {
+    fn step(&self, node: &Node) -> Result<crate::jobs::Progress, String> {
+        // A segment at a time until caught up, or the store shuts down.
+        let mut archived = None;
+        while !node.store().maintenance_aborted() {
+            match node
+                .archive_wal(&self.dir)
+                .map_err(|error| format!("WAL archiving failed: {error}"))?
+            {
+                Some(lsn) => archived = Some(lsn),
+                None => break,
+            }
+        }
+        // Archive retention, after the new segment landed.
+        let pruned = crate::archive::prune_archive(
+            &self.dir,
+            crate::retention::unix_ms(),
+            self.retention,
+            self.retention_bytes,
+        )
+        .map_err(|error| format!("WAL archiving failed: {error}"))?;
+        if pruned.forced > 0 {
+            tracing::warn!(
+                segments = pruned.forced,
+                "WAL archive byte cap removed segments inside the retention window"
+            );
+        }
+        if let Some(lsn) = archived {
+            // The archive watermark is durable before this acknowledgement.
+            // Retention must therefore keep command metadata through the
+            // covered LSN until an operator releases the consumer.
+            match node.acknowledge_retention_consumer("wal-archive", lsn) {
+                Ok(()) => tracing::debug!(lsn, "archived WAL segment"),
+                // The archive has a gap: PITR across it is impossible until a
+                // new base backup is taken.
                 Err(error) => {
-                    tracing::error!(%error, "WAL archiver stopped");
-                    break;
+                    tracing::error!(%error, "WAL archive fell behind the retention cap");
                 }
             }
         }
-    })
+        Ok(crate::jobs::Progress::Idle)
+    }
 }
 
 /// Resolve when the process receives SIGTERM or SIGINT, so the server can shut
@@ -1826,8 +1830,7 @@ mod p11_tests {
             );
             tokio::task::yield_now().await;
         }
-        worker.abort();
-        let _ = worker.await;
+        worker.drain().await;
         drop(node);
         std::fs::remove_dir_all(data_dir).unwrap();
     }
@@ -1883,8 +1886,7 @@ mod p11_tests {
             );
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
-        worker.abort();
-        let _ = worker.await;
+        worker.drain().await;
         // SCALE-2: the import was materialized and the tick checkpointed,
         // each under its own writer holder.
         let rendered = node.metrics_render();
@@ -1940,8 +1942,7 @@ mod p11_tests {
             );
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
-        worker.abort();
-        let _ = worker.await;
+        worker.drain().await;
         // The consumer no longer protects anything. Aborting the worker does
         // not stop a tick already running on a blocking thread, whose read
         // view may still be pinned for a moment: wait for that pin to drop
@@ -2019,8 +2020,7 @@ mod p11_tests {
             );
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
-        worker.abort();
-        let _ = worker.await;
+        worker.drain().await;
         drop(node);
         std::fs::remove_dir_all(data_dir).ok();
     }
@@ -2056,8 +2056,7 @@ mod p11_tests {
             0,
             "a consumer at 0 holds every commit"
         );
-        worker.abort();
-        let _ = worker.await;
+        worker.drain().await;
         drop(node);
         std::fs::remove_dir_all(data_dir).unwrap();
     }

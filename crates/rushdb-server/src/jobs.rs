@@ -65,8 +65,9 @@ pub(crate) struct Policy {
     /// Retries never wait longer than this.
     pub(crate) max_backoff: Duration,
     /// A job failing for at least this long is reported by
-    /// [`Jobs::failing`] (and so by `/ready`).
-    pub(crate) failing_limit: Duration,
+    /// [`Jobs::failing`] (and so by `/ready`). `None`: its failures are
+    /// reported in its metrics only.
+    pub(crate) failing_limit: Option<Duration>,
 }
 
 impl Default for Policy {
@@ -74,7 +75,7 @@ impl Default for Policy {
         Self {
             backoff: Duration::from_millis(100),
             max_backoff: Duration::from_secs(30),
-            failing_limit: Duration::from_mins(1),
+            failing_limit: Some(Duration::from_mins(1)),
         }
     }
 }
@@ -296,7 +297,8 @@ impl<C: Send + Sync + 'static> Jobs<C> {
             .collect()
     }
 
-    /// The jobs that have been failing for at least their limit.
+    /// The jobs that have been failing for at least their limit (jobs
+    /// without one are never listed).
     pub(crate) fn failing(&self) -> Vec<&'static str> {
         self.jobs
             .iter()
@@ -306,7 +308,8 @@ impl<C: Send + Sync + 'static> Jobs<C> {
                     .failing_since
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .is_some_and(|since| since.elapsed() >= registered.policy.failing_limit)
+                    .zip(registered.policy.failing_limit)
+                    .is_some_and(|(since, limit)| since.elapsed() >= limit)
             })
             .map(|(&name, _)| name)
             .collect()
@@ -429,7 +432,7 @@ mod tests {
         Policy {
             backoff: Duration::from_millis(1),
             max_backoff: Duration::from_millis(4),
-            failing_limit: Duration::ZERO,
+            failing_limit: Some(Duration::ZERO),
         }
     }
 
@@ -483,11 +486,34 @@ mod tests {
     }
 
     #[test]
+    fn a_job_without_a_failing_limit_is_reported_in_its_state_only() {
+        let mut jobs = Jobs::default();
+        jobs.register(
+            "probe",
+            ProbeJob,
+            Wake {
+                period: Duration::from_hours(1),
+                notify: None,
+                delay_first: false,
+            },
+            Policy {
+                failing_limit: None,
+                ..fast()
+            },
+        );
+        let probe = Probe::default();
+        probe.broken.store(true, Ordering::SeqCst);
+        assert!(jobs.step("probe", &probe).unwrap().is_err());
+        assert_eq!(jobs.snapshot()[0].consecutive_failures, 1);
+        assert!(jobs.failing().is_empty());
+    }
+
+    #[test]
     fn backoff_doubles_per_failure_up_to_its_bound() {
         let policy = Policy {
             backoff: Duration::from_millis(100),
             max_backoff: Duration::from_secs(1),
-            failing_limit: Duration::from_mins(1),
+            failing_limit: Some(Duration::from_mins(1)),
         };
         let waits: Vec<u128> = (1..=6)
             .map(|failures| policy.retry_after(failures).as_millis())

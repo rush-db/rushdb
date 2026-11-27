@@ -15,9 +15,9 @@ pub mod capability;
 pub mod config;
 pub mod grpc;
 pub mod http;
-#[allow(
-    dead_code,
-    reason = "the background workers move onto the framework one by one (revamp item 6)"
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "stepping a job by hand and tokio's pool serve tests")
 )]
 mod jobs;
 pub mod lifecycle;

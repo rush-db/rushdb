@@ -488,7 +488,7 @@ fn a_failing_background_job_is_reported_in_metrics_and_readiness() {
             delay_first: false,
         },
         crate::jobs::Policy {
-            failing_limit: std::time::Duration::ZERO,
+            failing_limit: Some(std::time::Duration::ZERO),
             ..crate::jobs::Policy::default()
         },
     );
