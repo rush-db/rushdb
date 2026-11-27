@@ -303,11 +303,12 @@ impl Store {
             return false;
         };
         let reads = derived.reads.index();
-        let mut written = between
+        let mut earlier = earlier;
+        !between
             .iter()
-            .flat_map(|keys| keys.iter().map(Vec::as_slice))
-            .chain(earlier);
-        !written.any(|key| reads.contains(key))
+            .flat_map(|keys| keys.iter())
+            .any(|key| reads.contains(key.as_slice()))
+            && !earlier.any(|key| reads.contains(key))
     }
 
     /// The publisher's side: commit `ci`'s derived ops against `before`,

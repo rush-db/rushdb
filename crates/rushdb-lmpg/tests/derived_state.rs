@@ -880,11 +880,13 @@ fn ahead_writer(eng: &Lmpg, shared: &[RecordRef], seed: u64) {
     let mut rng = Rng(seed);
     let mut own: Vec<RecordRef> = Vec::new();
     let fields_of = |rng: &mut Rng| -> Vec<(String, FieldChange)> {
-        fields
-            .iter()
-            .filter(|_| rng.below(3) > 0)
-            .map(|field| (field.to_string(), random_value(rng)))
-            .collect()
+        let mut changes = Vec::new();
+        for field in fields {
+            if rng.below(3) > 0 {
+                changes.push((field.to_string(), random_value(rng)));
+            }
+        }
+        changes
     };
     for _ in 0..40 {
         let mut batch = eng.begin_batch();
