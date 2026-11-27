@@ -450,13 +450,8 @@ pub struct ResourceConfig {
     /// (rejected ones are crossed to their neighbours) instead of being
     /// scored exactly or walked measuring every vector reached. Results are
     /// reranked exactly either way.
-    #[arg(
-        long,
-        env = "RUSHDB_VECTOR_FILTERED_WALK",
-        default_value_t = false,
-        action = clap::ArgAction::Set
-    )]
-    pub vector_filtered_walk: bool,
+    #[arg(long, env = "RUSHDB_VECTOR_FILTERED_WALK", default_value = "off")]
+    pub vector_filtered_walk: SwitchArg,
     /// Longest text, in characters, that catalog introspection shows for a
     /// sample, listed value or bound (`describe` schema and properties,
     /// `describe.schemaSummary`): a longer one is cut there and ends with
@@ -566,7 +561,7 @@ impl Default for ResourceConfig {
             require_vector_index_name: true,
             vector_exact_max_pool: ExactPool::Auto,
             vector_default_ef: 128,
-            vector_filtered_walk: false,
+            vector_filtered_walk: SwitchArg::Off,
             introspection_value_max_chars: 64,
         }
     }

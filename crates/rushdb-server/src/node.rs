@@ -232,7 +232,7 @@ pub struct Node {
     /// See `resources.vector-default-ef`.
     vector_default_ef: usize,
     /// See `resources.vector-filtered-walk`.
-    vector_filtered_walk: bool,
+    vector_filtered_walk: crate::resource_config::SwitchArg,
     /// See `resources.introspection-value-max-chars`.
     introspection_value_max_chars: usize,
     /// Acknowledged floors for active transaction/replica/backup/index

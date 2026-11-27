@@ -121,7 +121,7 @@ impl Node {
         // scoring it costs no more than twice the walk; under a fixed
         // pool, or below the selectivity it is trusted at, routing is as
         // before.
-        let filtered_walk = self.vector_filtered_walk
+        let filtered_walk = self.vector_filtered_walk == crate::resource_config::SwitchArg::On
             && candidates.is_some()
             && matches!(self.vector_exact_max_pool, ExactPool::Auto)
             && walk_admits_enough(pool, ready);

@@ -457,7 +457,7 @@ fn auto_routes_a_forced_ann_by_cost_with_the_default_setting() {
 #[test]
 fn a_middling_filter_takes_the_filtered_walk_when_it_is_on() {
     let mut cfg = ServerConfig::default();
-    cfg.resources.vector_filtered_walk = true;
+    cfg.resources.vector_filtered_walk = rushdb_server::resource_config::SwitchArg::On;
     let n = Node::bootstrap(&mut cfg).unwrap();
     index(&n, "docs", "DOC", "cosine");
     // Tenant 0: 1% of the index, tenant 1: 9%, tenant 2: the rest.
