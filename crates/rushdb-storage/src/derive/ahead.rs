@@ -265,7 +265,7 @@ impl Store {
         if !slot.begin() {
             return;
         }
-        let derived = (|| {
+        let result = (|| {
             // Everything published by now is in the view opened next; a
             // commit published while it opens may be too, and is checked
             // anyway. So the snapshot counts as no newer than this.
@@ -279,7 +279,7 @@ impl Store {
                 prepared,
             })
         })();
-        slot.complete(derived);
+        slot.complete(result);
     }
 
     /// Whether nothing written after `derived`'s snapshot meets what it
@@ -323,14 +323,14 @@ impl Store {
         earlier: impl Iterator<Item = &'k [u8]>,
         before: &dyn DeriveRead,
     ) -> Result<Vec<Op>, StorageError> {
-        let (derived, late) = slot.take();
+        let (ahead, late) = slot.take();
         if late {
             self.derive_ahead_stats.late.fetch_add(1, Ordering::Relaxed);
         }
-        if let Some(derived) = derived {
-            if self.unchanged(&derived, earlier) {
+        if let Some(ahead) = ahead {
+            if self.unchanged(&ahead, earlier) {
                 self.derive_ahead_stats.used.fetch_add(1, Ordering::Relaxed);
-                return deriver.finish(derived.prepared, ci, ops, before);
+                return deriver.finish(ahead.prepared, ci, ops, before);
             }
             self.derive_ahead_stats
                 .stale

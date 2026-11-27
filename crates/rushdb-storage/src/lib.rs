@@ -99,6 +99,7 @@ pub fn remove_store(path: &std::path::Path) -> std::io::Result<()> {
     std::fs::remove_file(path)
 }
 
+use publish::PendingCommit;
 use rushdb_types::command::CommitBatch;
 use rushdb_types::ids::TenantId;
 use serde::de::DeserializeOwned;
@@ -109,7 +110,6 @@ use std::ops::Bound::{Included, Unbounded};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, RwLock};
-use publish::PendingCommit;
 use thiserror::Error;
 use uuid::Uuid;
 

@@ -33,7 +33,12 @@ fn fields(writer: usize, row: usize) -> Vec<(String, FieldChange)> {
             "name".into(),
             FieldChange::Set(json!(format!("w{writer}-r{row}"))),
         ),
-        ("score".into(), FieldChange::Set(json!(row as f64 * 0.5))),
+        (
+            "score".into(),
+            FieldChange::Set(json!(
+                f64::from(u32::try_from(row).unwrap_or(u32::MAX)) * 0.5
+            )),
+        ),
     ]
 }
 
@@ -124,6 +129,7 @@ fn run(ahead: bool, writers: usize, batches: usize, rows: usize, nested: bool) -
 }
 
 #[test]
+#[expect(clippy::cast_precision_loss, reason = "a mean of a few rates")]
 #[ignore = "measurement: prints write throughput with and without deriving ahead"]
 fn write_throughput_with_and_without_deriving_ahead() {
     let writers = env("DERIVE_AHEAD_WRITERS", 8);
@@ -137,9 +143,9 @@ fn write_throughput_with_and_without_deriving_ahead() {
     for ahead in [false, true, true, false] {
         let rate = run(ahead, writers, batches, rows, nested);
         if ahead {
-            on.push(rate)
+            on.push(rate);
         } else {
-            off.push(rate)
+            off.push(rate);
         }
     }
     let mean = |rates: &[f64]| rates.iter().sum::<f64>() / rates.len() as f64;
