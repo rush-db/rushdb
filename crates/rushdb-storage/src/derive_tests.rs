@@ -494,12 +494,6 @@ fn layered_overlay_derives_each_commit_once_and_matches_the_published_state() {
     let groups = ["t1-a", "t1-b", "t2-a", "t3-a"];
     let tenant_of = |group: usize| TenantId::from_ordinal([1, 1, 2, 3][group]);
     let derived_keys = family_keys(&groups);
-    let ranges: [(&[u8], &[u8]); 4] = [
-        (b"base/", b"presence0"),
-        (b"count/", b"count0"),
-        (b"dict/t1-a/", b"dict/t2-a0"),
-        (b"", b""),
-    ];
 
     let mut state = 0x2545_F491_4F6C_DD1D_u64;
     let mut next = |bound: u64| xorshift_u64(&mut state) % bound;
@@ -507,7 +501,7 @@ fn layered_overlay_derives_each_commit_once_and_matches_the_published_state() {
     let mut layers: Vec<Arc<overlay_view::CommitLayer>> = Vec::new();
     for step in 0..120 {
         let group = usize::try_from(next(4)).unwrap();
-        let writes: Vec<(Vec<u8>, Option<u8>)> = (0..1 + next(6))
+        let writes: Vec<(Vec<u8>, Option<u8>)> = (0..=next(6))
             .map(|_| {
                 let key = base_key(groups[group], usize::try_from(next(5)).unwrap());
                 let value = (next(4) > 0).then(|| u8::try_from(next(4)).unwrap());
@@ -546,57 +540,82 @@ fn layered_overlay_derives_each_commit_once_and_matches_the_published_state() {
                     .cloned()
                     .collect();
                 let layered = OverlayView::with_layers(at_base(base), kept.clone());
-                let mut staged = BTreeMap::new();
-                for layer in &kept {
-                    for op in layer.ops().iter() {
-                        match op {
-                            Op::Put(key, value) | Op::Set(key, value) => {
-                                staged.insert(key.clone(), Some(value.clone()));
-                            }
-                            Op::Del(key) | Op::Purge(key) => {
-                                staged.insert(key.clone(), None);
-                            }
-                        }
-                    }
-                }
-                let at_once = OverlayView::with_buffer(at_base(base), staged);
+                let at_once = OverlayView::with_buffer(at_base(base), staged_of(&kept));
                 let context = format!("step {step}, ci {ci}, base {base}, trimmed {trimmed}");
-                for key in &derived_keys {
-                    let got = layered.get(key).unwrap();
-                    assert_eq!(
-                        got,
-                        at_once.get(key).unwrap(),
-                        "{context}: {key:?} vs at once"
-                    );
-                    assert_eq!(
-                        got,
-                        published.get(key).unwrap(),
-                        "{context}: {key:?} vs published"
-                    );
-                }
-                for (start, end) in ranges {
-                    let got = layered.range(start, end).unwrap();
-                    let expected = published.range(start, end).unwrap();
-                    assert_eq!(
-                        got,
-                        at_once.range(start, end).unwrap(),
-                        "{context}: range vs at once"
-                    );
-                    // The unbounded range also holds rows only publication
-                    // writes.
-                    if !end.is_empty() {
-                        assert_eq!(got, expected, "{context}: range {start:?} vs published");
-                    }
-                }
-                assert_eq!(
-                    layered.range_prefix(b"presence/").unwrap(),
-                    published.range_prefix(b"presence/").unwrap(),
-                    "{context}: presence prefix"
-                );
+                assert_same_derived_reads(&layered, &at_once, &published, &derived_keys, &context);
             }
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Every staged write of `layers`, newest winning, as one buffer.
+fn staged_of(layers: &[Arc<overlay_view::CommitLayer>]) -> BTreeMap<Vec<u8>, Option<Vec<u8>>> {
+    let mut staged = BTreeMap::new();
+    for layer in layers {
+        for op in layer.ops().iter() {
+            match op {
+                Op::Put(key, value) | Op::Set(key, value) => {
+                    staged.insert(key.clone(), Some(value.clone()));
+                }
+                Op::Del(key) | Op::Purge(key) => {
+                    staged.insert(key.clone(), None);
+                }
+            }
+        }
+    }
+    staged
+}
+
+/// The layered overlay's derived point reads and ranges against the
+/// derivation of all staged writes at once and the published state.
+fn assert_same_derived_reads(
+    layered: &OverlayView,
+    at_once: &OverlayView,
+    published: &ReadView,
+    derived_keys: &[Vec<u8>],
+    context: &str,
+) {
+    let ranges: [(&[u8], &[u8]); 4] = [
+        (b"base/", b"presence0"),
+        (b"count/", b"count0"),
+        (b"dict/t1-a/", b"dict/t2-a0"),
+        (b"", b""),
+    ];
+    for key in derived_keys {
+        let got = layered.get(key).unwrap();
+        assert_eq!(
+            got,
+            at_once.get(key).unwrap(),
+            "{context}: {key:?} vs at once"
+        );
+        assert_eq!(
+            got,
+            published.get(key).unwrap(),
+            "{context}: {key:?} vs published"
+        );
+    }
+    for (start, end) in ranges {
+        let got = layered.range(start, end).unwrap();
+        assert_eq!(
+            got,
+            at_once.range(start, end).unwrap(),
+            "{context}: range vs at once"
+        );
+        // The unbounded range also holds rows only publication writes.
+        if !end.is_empty() {
+            assert_eq!(
+                got,
+                published.range(start, end).unwrap(),
+                "{context}: range {start:?} vs published"
+            );
+        }
+    }
+    assert_eq!(
+        layered.range_prefix(b"presence/").unwrap(),
+        published.range_prefix(b"presence/").unwrap(),
+        "{context}: presence prefix"
+    );
 }
 
 fn xorshift_u64(state: &mut u64) -> u64 {
