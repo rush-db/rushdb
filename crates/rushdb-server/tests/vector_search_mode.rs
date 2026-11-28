@@ -493,6 +493,31 @@ fn a_middling_filter_takes_the_filtered_walk_when_it_is_on() {
     );
 }
 
+/// Either `resources.vector-graph-scalar` builds a graph that answers: the
+/// ANN page matches the exact one.
+#[test]
+fn either_graph_scalar_answers_ann_searches() {
+    use rushdb_server::resource_config::{ExactPool, GraphScalarArg};
+    for scalar in [GraphScalarArg::I8, GraphScalarArg::F16] {
+        let mut cfg = ServerConfig::default();
+        cfg.resources.vector_exact_max_pool = ExactPool::Fixed(EXACT_MAX_POOL);
+        cfg.resources.vector_graph_scalar = scalar;
+        let n = Node::bootstrap(&mut cfg).unwrap();
+        index(&n, "docs", "DOC", "cosine");
+        bind_tenants(&n, "docs", "DOC", 500, |_| 0);
+        let mut ann = query("docs", "DOC");
+        ann.ef = Some(32);
+        ann.limit = 5;
+        let (hits, report) = ranked(&n, &ann).unwrap();
+        assert_eq!(report.mode, "ann", "{scalar:?}");
+        let exact = VectorQuery {
+            mode: Some(VectorSearchMode::Exact),
+            ..ann
+        };
+        assert_eq!(hits, ranked(&n, &exact).unwrap().0, "{scalar:?}");
+    }
+}
+
 #[test]
 fn explain_reports_the_route_the_search_takes() {
     let n = node();

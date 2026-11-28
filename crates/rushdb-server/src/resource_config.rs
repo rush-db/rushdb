@@ -458,6 +458,13 @@ pub struct ResourceConfig {
     /// reranked exactly either way.
     #[arg(long, env = "RUSHDB_VECTOR_FILTERED_WALK", default_value = "off")]
     pub vector_filtered_walk: SwitchArg,
+    /// The scalar new ANN segments keep their graph's copy of each vector
+    /// in: `i8` (one byte per dimension) or `f16` (two, the format of
+    /// segments built before 3.0.16, which an earlier release can open).
+    /// Results are reranked against the stored vectors either way. Existing
+    /// segments keep the scalar they were built with until they are rebuilt.
+    #[arg(long, env = "RUSHDB_VECTOR_GRAPH_SCALAR", default_value = "i8")]
+    pub vector_graph_scalar: GraphScalarArg,
     /// Longest text, in characters, that catalog introspection shows for a
     /// sample, listed value or bound (`describe` schema and properties,
     /// `describe.schemaSummary`): a longer one is cut there and ends with
@@ -480,6 +487,25 @@ pub enum SwitchArg {
     On,
     /// Disabled.
     Off,
+}
+
+/// Config-surface spelling of an ANN graph scalar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum GraphScalarArg {
+    /// One byte per dimension (default).
+    I8,
+    /// Two bytes per dimension.
+    F16,
+}
+
+impl From<GraphScalarArg> for rushdb_vector::GraphScalar {
+    fn from(scalar: GraphScalarArg) -> Self {
+        match scalar {
+            GraphScalarArg::I8 => Self::I8,
+            GraphScalarArg::F16 => Self::F16,
+        }
+    }
 }
 
 /// Config-surface spelling of the durability contract.
@@ -569,6 +595,7 @@ impl Default for ResourceConfig {
             vector_exact_max_pool: ExactPool::Auto,
             vector_default_ef: 128,
             vector_filtered_walk: SwitchArg::Off,
+            vector_graph_scalar: GraphScalarArg::I8,
             introspection_value_max_chars: 64,
         }
     }

@@ -366,9 +366,35 @@ The ANN graph is a rebuildable cache over the stored vectors: it is checked
 against the query's snapshot, reopened from its persisted segments after a
 restart or an idle eviction (decoding only what changed since), and kept
 current as vectors are bound. Internally it holds vectors at reduced precision
-(8-bit for segments built since 3.0.16, 16-bit before) and walks the graph wider
-to make up for it; results are always reranked with the stored 32-bit vectors. See
+and results are always reranked with the stored 32-bit vectors. See
 [Vector internals](../architecture/vector-internals.md).
+
+#### Graph precision
+
+`resources.vector-graph-scalar` (`RUSHDB_VECTOR_GRAPH_SCALAR`) sets the
+precision new graph segments hold their vectors at:
+
+| Value | Bytes per dimension | Notes |
+|---|---|---|
+| `i8` (default since 3.0.16) | 1 | The walk gathers wider (at least `ef + 16` and `ef + ⌈ef/4⌉` candidates) to make up for 8-bit distances. |
+| `f16` | 2 | The format of every segment built before 3.0.16. |
+
+On 100,000 text embeddings of 1,536 dimensions (1,000 queries), `i8` kept at
+least `f16`'s recall@10 at every `ef` from 16 to 256 (0.982–0.985 against
+0.979–0.980 at `ef` 128) with half the graph memory, and its median search
+at `ef` 128 was 14–28% faster.
+
+A segment always opens and searches with the precision it was built with, so
+changing the setting affects only segments built afterwards, and one index can
+hold segments of both kinds. Existing segments keep their precision until a
+rebuild or a merge replaces them.
+
+**Rolling back.** The setting is the way back from `i8`: set
+`vector-graph-scalar: f16` and segments built from then on are 16-bit again,
+as before 3.0.16, while `i8` segments keep serving until a rebuild or a merge
+replaces them. Rolling the release back to 3.0.15 does not depend on it: a
+3.0.16 store is restored from a base backup with the earlier binary, backups
+do not hold ANN segments, and 3.0.15 builds its own from the stored vectors.
 
 ### Filters
 

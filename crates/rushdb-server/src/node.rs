@@ -249,6 +249,8 @@ pub struct Node {
     vector_default_ef: usize,
     /// See `resources.vector-filtered-walk`.
     vector_filtered_walk: crate::resource_config::SwitchArg,
+    /// See `resources.vector-graph-scalar`.
+    vector_graph_scalar: rushdb_vector::GraphScalar,
     /// See `resources.introspection-value-max-chars`.
     introspection_value_max_chars: usize,
     /// Acknowledged floors for active transaction/replica/backup/index
@@ -680,6 +682,7 @@ impl Node {
             vector_exact_max_pool: cfg.resources.vector_exact_max_pool,
             vector_default_ef: cfg.resources.vector_default_ef,
             vector_filtered_walk: cfg.resources.vector_filtered_walk,
+            vector_graph_scalar: cfg.resources.vector_graph_scalar.into(),
             introspection_value_max_chars: cfg.resources.introspection_value_max_chars,
             heal_deferred: std::sync::Mutex::new(std::collections::BTreeSet::new()),
             heal_quiet: std::time::Duration::from_secs(cfg.resources.compact_quiesce_seconds),
@@ -1209,7 +1212,8 @@ impl RequestScope<'_> {
                     std::sync::Arc::clone(&self.store),
                     tenant,
                     self.authorizer(),
-                )));
+                )))
+                .with_graph_scalar(self.vector_graph_scalar);
             // A pure in-memory store (no data_dir) has nowhere to persist a
             // frozen ANN segment; segments then stay resident-only.
             match &self.data_dir {

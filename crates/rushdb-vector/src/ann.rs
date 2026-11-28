@@ -66,6 +66,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use crate::search::{Candidates, FallbackReason, SearchPath};
+use crate::segment::GraphScalar;
 use crate::{ScoredSource, SourceRef, VectorEngine, VectorError};
 
 /// A rebuildable ANN projection of one Space's canonical vector segments.
@@ -467,15 +468,15 @@ fn wants_provider(dims: usize) -> bool {
 
 /// Bytes a build of `n` vectors of `dims` holds before it is measured:
 /// the per-vector index footprint ([`crate::segment::build_bytes_per_vector`])
-/// for segments; the canonical f32 corpus plus graph headroom for the
-/// provider, which decodes the corpus whole.
-fn build_estimate(n: usize, dims: usize) -> usize {
+/// for segments of `scalar`; the canonical f32 corpus plus graph headroom
+/// for the provider, which decodes the corpus whole.
+fn build_estimate(n: usize, dims: usize, scalar: GraphScalar) -> usize {
     let per_vector = if wants_provider(dims) {
         dims.saturating_mul(std::mem::size_of::<f32>())
             .saturating_add(64)
             .saturating_mul(2)
     } else {
-        crate::segment::build_bytes_per_vector(u32::try_from(dims).unwrap_or(u32::MAX))
+        crate::segment::build_bytes_per_vector(u32::try_from(dims).unwrap_or(u32::MAX), scalar)
     };
     n.saturating_mul(per_vector)
 }
@@ -733,7 +734,7 @@ impl VectorEngine {
         #[cfg(feature = "turbovec")]
         if wants_provider(dims) {
             let mut reservation = budget
-                .try_reserve(build_estimate(bindings.len(), dims))
+                .try_reserve(build_estimate(bindings.len(), dims, self.graph_scalar))
                 .map_err(refuse)?;
             let vectors: Vec<Vec<f32>> = bindings
                 .iter()
@@ -770,7 +771,7 @@ impl VectorEngine {
             }
         }
         while !missing.is_empty() {
-            let fits = budget.available() / build_estimate(1, dims).max(1);
+            let fits = budget.available() / build_estimate(1, dims, self.graph_scalar).max(1);
             let chunk = fits.min(missing.len()).min(MAX_BUILD_CHUNK);
             if chunk < HOT_SEGMENT_FREEZE_THRESHOLD.min(missing.len()) {
                 return Err(VectorError::AnnBudget(format!(
@@ -779,7 +780,7 @@ impl VectorEngine {
                 )));
             }
             let rest = missing.split_off(chunk);
-            let estimate = build_estimate(missing.len(), dims);
+            let estimate = build_estimate(missing.len(), dims, self.graph_scalar);
             reservation
                 .resize(set.measured_bytes().saturating_add(estimate))
                 .map_err(refuse)?;
@@ -792,6 +793,7 @@ impl VectorEngine {
                     vector_at,
                     space.dims,
                     space.similarity,
+                    self.graph_scalar,
                     &path,
                 ),
                 None => crate::segment::FrozenSegment::build_in_memory(
@@ -799,6 +801,7 @@ impl VectorEngine {
                     vector_at,
                     space.dims,
                     space.similarity,
+                    self.graph_scalar,
                 ),
             }?;
             set.push(Arc::new(crate::segment::Segment::Frozen(frozen)));
@@ -963,7 +966,7 @@ impl VectorEngine {
         // Backstop only: maintenance normally freezes at the threshold.
         if new_set.newest_hot_len() >= HOT_SEGMENT_BACKSTOP {
             let path = self.space_segment_path(space_id);
-            let _ = new_set.freeze_newest_hot(dims, similarity, path.as_deref());
+            let _ = new_set.freeze_newest_hot(dims, similarity, self.graph_scalar, path.as_deref());
         }
         let assignments = entries
             .iter()
@@ -1116,6 +1119,7 @@ impl VectorEngine {
                     HOT_SEGMENT_FREEZE_THRESHOLD,
                     dims,
                     similarity,
+                    self.graph_scalar,
                     self.space_segment_path(space_id).as_deref(),
                 )
                 .unwrap_or_else(|error| {
@@ -1128,7 +1132,7 @@ impl VectorEngine {
             let frozen = fork.fork();
             let mut merged = 0;
             let mergeable = self.store.vector_cache_budget().map_or(0, |budget| {
-                budget.available() / build_estimate(1, cached.dims).max(1)
+                budget.available() / build_estimate(1, cached.dims, self.graph_scalar).max(1)
             });
             let merge = (!self.store.maintenance_aborted())
                 .then(|| fork.merge_candidates(HOT_SEGMENT_FREEZE_THRESHOLD, mergeable));
@@ -1215,7 +1219,11 @@ impl VectorEngine {
         // segment is built (its retained size is charged with the set).
         let Some(_building) = self.store.vector_cache_budget().and_then(|budget| {
             budget
-                .try_reserve(build_estimate(entries.len(), dims as usize))
+                .try_reserve(build_estimate(
+                    entries.len(),
+                    dims as usize,
+                    self.graph_scalar,
+                ))
                 .ok()
         }) else {
             return Ok(false);
@@ -1234,12 +1242,21 @@ impl VectorEngine {
             )?
         };
         let merged = match self.space_segment_path(space_id) {
-            Some(path) => {
-                crate::segment::FrozenSegment::build(entries, vectors, dims, similarity, &path)
-            }
-            None => {
-                crate::segment::FrozenSegment::build_in_memory(entries, vectors, dims, similarity)
-            }
+            Some(path) => crate::segment::FrozenSegment::build(
+                entries,
+                vectors,
+                dims,
+                similarity,
+                self.graph_scalar,
+                &path,
+            ),
+            None => crate::segment::FrozenSegment::build_in_memory(
+                entries,
+                vectors,
+                dims,
+                similarity,
+                self.graph_scalar,
+            ),
         };
         drop(view);
         let Ok(merged) = merged else {
@@ -1784,6 +1801,7 @@ mod tests {
                 |i: usize| Ok(&vectors[i]),
                 2,
                 rushdb_types::occurrence::Similarity::Cosine,
+                crate::segment::NEW_GRAPH_SCALAR,
             )
             .unwrap();
 
@@ -1862,10 +1880,14 @@ mod tests {
                 |i: usize| Ok(&vectors[i]),
                 dims32,
                 rushdb_types::occurrence::Similarity::Cosine,
+                crate::segment::NEW_GRAPH_SCALAR,
             )
             .unwrap();
             let real = built.measured_bytes();
-            let estimate = n * crate::segment::build_bytes_per_vector(dims32);
+            let estimate = n * crate::segment::build_bytes_per_vector(
+                dims32,
+                crate::segment::NEW_GRAPH_SCALAR,
+            );
             assert!(
                 real <= estimate,
                 "{n}x{dims}: built segment holds {real} B, estimate {estimate} B"
@@ -1904,6 +1926,7 @@ mod tests {
             |i: usize| Ok(&vectors[i]),
             u32::try_from(dims).unwrap(),
             rushdb_types::occurrence::Similarity::Cosine,
+            crate::segment::NEW_GRAPH_SCALAR,
         )
         .unwrap();
         let turbo = TurboProvider::build(&vectors).unwrap();

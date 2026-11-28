@@ -1366,6 +1366,82 @@ fn evicted_space_reopens_its_segments_and_decodes_only_what_changed() {
     );
 }
 
+/// The scalars of a space's frozen segments, oldest first.
+fn segment_scalars(engine: &VectorEngine, space: &EmbeddingSpace) -> Vec<GraphScalar> {
+    cached_segments(engine, space)
+        .iter()
+        .filter_map(|segment| match segment.as_ref() {
+            crate::segment::Segment::Frozen(frozen) => Some(frozen.manifest().scalar),
+            crate::segment::Segment::Hot(_) => None,
+        })
+        .collect()
+}
+
+#[test]
+fn new_segments_take_the_configured_scalar_and_old_ones_keep_theirs() {
+    // Segments built under `f16` stay F16 after the engine is reopened with
+    // `i8`, the new ones are I8, and searches answer across both.
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::new_in_memory());
+    let lmpg = Arc::new(Lmpg::new(Arc::clone(&store), TenantId::from_ordinal(83)));
+    let open = |scalar| {
+        VectorEngine::new(Arc::clone(&lmpg))
+            .with_segments_dir(dir.path().to_path_buf())
+            .with_graph_scalar(scalar)
+    };
+    let record = || {
+        let root = lmpg
+            .create_record("Doc", None, vec![("n".into(), FieldChange::Set(json!(0)))])
+            .unwrap();
+        external(root.ordinal)
+    };
+    // One batch near each of two directions (neither the fixture's), with
+    // one vector exactly along it.
+    let freeze = |engine: &VectorEngine, along: [f32; 2]| {
+        let marked = record();
+        let mut batch: Vec<(SourceRef, Vec<f32>)> = (1..crate::ann::HOT_SEGMENT_FREEZE_THRESHOLD)
+            .map(|at| {
+                let off = 0.01 + 0.001 * f32::from(u8::try_from(at % 50).unwrap());
+                (
+                    record(),
+                    vec![along[0] - off * along[1], along[1] + off * along[0]],
+                )
+            })
+            .collect();
+        batch.push((marked, along.to_vec()));
+        engine.bind_external_many("mixed", batch).unwrap();
+        engine.maintain_segments().unwrap();
+        marked
+    };
+
+    let f16 = open(GraphScalar::F16);
+    let (_, space, _) = fixture(&f16, "mixed");
+    let first = freeze(&f16, [0.6, 0.8]);
+    let built = segment_scalars(&f16, &space);
+    assert!(!built.is_empty());
+    assert!(
+        built.iter().all(|scalar| *scalar == GraphScalar::F16),
+        "{built:?}"
+    );
+    let hits = f16
+        .search_ann("mixed", &[0.6, 0.8], 1, 64, Candidates::All)
+        .unwrap();
+    assert_eq!(hits[0].source.owner_ord, first.owner_ord);
+    drop(f16);
+
+    let i8 = open(GraphScalar::I8);
+    let second = freeze(&i8, [-0.8, 0.6]);
+    let scalars = segment_scalars(&i8, &space);
+    assert_eq!(scalars[..built.len()], built[..], "reopened as built");
+    assert_eq!(scalars.last(), Some(&GraphScalar::I8), "{scalars:?}");
+    for (query, want) in [([0.6, 0.8], first), ([-0.8, 0.6], second)] {
+        let hits = i8
+            .search_ann("mixed", &query, 1, 64, Candidates::All)
+            .unwrap();
+        assert_eq!(hits[0].source.owner_ord, want.owner_ord, "{query:?}");
+    }
+}
+
 #[test]
 fn space_larger_than_the_vector_budget_is_built_in_persisted_chunks() {
     // A full build reserves before it decodes and builds in chunks
@@ -1377,7 +1453,7 @@ fn space_larger_than_the_vector_budget_is_built_in_persisted_chunks() {
     // provider (which decodes whole and is not chunked).
     let dims = 764u32;
     let n = 3_000usize;
-    let per_vector = crate::segment::build_bytes_per_vector(dims);
+    let per_vector = crate::segment::build_bytes_per_vector(dims, crate::segment::NEW_GRAPH_SCALAR);
     // Room for about a third of the corpus at once.
     let config = rushdb_storage::resources::StorageResources {
         vector_cache_bytes: n * per_vector / 3,
