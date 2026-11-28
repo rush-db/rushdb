@@ -80,7 +80,18 @@ pub(crate) struct SegmentManifest {
 /// The scalar of a segment graph's copy of each vector. Candidates are
 /// reranked exactly against the canonical f32 vectors, so the scalar decides
 /// which candidates are gathered, never a returned score.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum GraphScalar {
     /// Two bytes per dimension: every segment built before 3.0.16, and new
@@ -1330,6 +1341,17 @@ impl SegmentSet {
             .iter()
             .filter(|segment| matches!(segment.as_ref(), Segment::Frozen(_)))
             .count()
+    }
+
+    /// Frozen segments counted by the scalar they were built with.
+    pub(crate) fn scalar_counts(&self) -> std::collections::BTreeMap<GraphScalar, usize> {
+        let mut counts = std::collections::BTreeMap::new();
+        for segment in self.state.load().segments.iter() {
+            if let Segment::Frozen(frozen) = segment.as_ref() {
+                *counts.entry(frozen.manifest.scalar).or_default() += 1;
+            }
+        }
+        counts
     }
 
     /// Mark every persisted segment's file for deletion when its last holder

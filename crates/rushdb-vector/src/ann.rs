@@ -62,7 +62,7 @@ use rushdb_types::ids::TenantId;
 use rushdb_types::keys::emb_vector_key;
 use rushdb_types::occurrence::BindingStatus;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
 use crate::search::{Candidates, FallbackReason, SearchPath};
@@ -460,6 +460,16 @@ fn ann_source_key(source: SourceRef) -> (u8, u64, u64, u64) {
     )
 }
 
+/// The resident graph's frozen segments counted by the scalar they were
+/// built with (`{"i8": n, "f16": m}`; empty for the provider).
+fn graph_scalars(cached: &CachedAnn) -> BTreeMap<GraphScalar, usize> {
+    match &cached.backing {
+        AnnBacking::Segments(set) => set.scalar_counts(),
+        #[cfg(feature = "turbovec")]
+        AnnBacking::Provider(_) => BTreeMap::new(),
+    }
+}
+
 /// Whether a space of `dims` is served by the `turbovec` provider instead of
 /// segments (high-dimensional spaces, with the feature only).
 fn wants_provider(dims: usize) -> bool {
@@ -590,18 +600,20 @@ impl VectorEngine {
         let manifest_current = manifest
             .as_ref()
             .is_some_and(|manifest| manifest.input_fingerprint == current_fingerprint);
-        let provider_cached = self
+        let cached = self
             .ann_cache
             .lock()
             .map_err(|_| VectorError::Engine("ANN cache mutex poisoned".into()))?
             .get(&space.space_id)
-            .is_some_and(|cached| {
+            .filter(|cached| {
                 Self::generation_fingerprint(&cached.generation) == current_fingerprint
-            });
+            })
+            .cloned();
         Ok(serde_json::json!({
             "manifestState": if manifest_current { "current" } else { "rebuildRequired" },
-            "providerState": if provider_cached { "memoryCached" } else { "rebuildRequired" },
+            "providerState": if cached.is_some() { "memoryCached" } else { "rebuildRequired" },
             "manifest": manifest,
+            "graphScalars": cached.as_deref().map(graph_scalars),
         }))
     }
     pub(super) fn current_ann(

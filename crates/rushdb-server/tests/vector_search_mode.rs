@@ -493,8 +493,8 @@ fn a_middling_filter_takes_the_filtered_walk_when_it_is_on() {
     );
 }
 
-/// Either `resources.vector-graph-scalar` builds a graph that answers: the
-/// ANN page matches the exact one.
+/// Either `resources.vector-graph-scalar` builds a graph that answers (the
+/// ANN page matches the exact one) and is reported in the index stats.
 #[test]
 fn either_graph_scalar_answers_ann_searches() {
     use rushdb_server::resource_config::{ExactPool, GraphScalarArg};
@@ -515,6 +515,16 @@ fn either_graph_scalar_answers_ann_searches() {
             ..ann
         };
         assert_eq!(hits, ranked(&n, &exact).unwrap().0, "{scalar:?}");
+        // The resident graph's segments report the scalar they were built with.
+        let stats = n.scope().vector_index_stats("docs").unwrap();
+        let name = if scalar == GraphScalarArg::I8 {
+            "i8"
+        } else {
+            "f16"
+        };
+        let scalars = stats["annLifecycle"]["graphScalars"].as_object().unwrap();
+        assert_eq!(scalars.keys().collect::<Vec<_>>(), [name], "{stats}");
+        assert!(scalars[name].as_u64().unwrap() >= 1);
     }
 }
 

@@ -388,6 +388,8 @@ A segment always opens and searches with the precision it was built with, so
 changing the setting affects only segments built afterwards, and one index can
 hold segments of both kinds. Existing segments keep their precision until a
 rebuild or a merge replaces them.
+The [index stats](#index-status) report how many of the resident graph's
+segments hold each precision (`annLifecycle.graphScalars`).
 
 **Rolling back.** The setting is the way back from `i8`: set
 `vector-graph-scalar: f16` and segments built from then on are 16-bit again,
@@ -467,7 +469,7 @@ index's statistics as a `vectorIndexStats` response.
 | `staleBindings` | Bindings whose source value changed since they were bound. |
 | `retiredBindings` | Bindings whose owner was deleted. |
 | `sourceTrackedBindings` / `externalBindings` | Bindings with and without a source hash. |
-| `annLifecycle` | `manifestState` and `providerState` (`memoryCached` or `rebuildRequired`; `rebuildRequired` after every restart is expected). |
+| `annLifecycle` | `manifestState` and `providerState` (`memoryCached` or `rebuildRequired`; `rebuildRequired` after every restart is expected), and `graphScalars`: the resident graph's segments counted by [precision](#graph-precision), such as `{"f16": 2, "i8": 5}` (`null` while the graph is not resident). |
 
 Status is computed from the bindings and the source records at the read
 snapshot; it is never a stored flag.
