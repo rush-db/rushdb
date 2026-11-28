@@ -6,6 +6,9 @@
 //! here before planning, and refused when it names something the policy
 //! hides.
 
+// The moved `authorize_search_in_view` names this module as its parent did.
+use super::policy_gate;
+use super::RequestScope;
 use rushdb_query::{
     AggregateRequest, CollectSpec, Expr, FieldPred, OutputExpr, RelatedExpr, RelatedSpec,
     SearchRequest, TraversalStep,
@@ -275,5 +278,75 @@ fn pred_field(pred: &FieldPred) -> Option<&str> {
         | FieldPred::Within(f, _)
         | FieldPred::DatetimeComponent { field: f, .. } => Some(f),
         FieldPred::Id(_) => None,
+    }
+}
+
+impl RequestScope<'_> {
+    /// Intersect a records search with the active policy in a pinned view.
+    /// This narrows labels and relationship traversals before candidate
+    /// planning, so denied data cannot affect totals or pagination.
+    pub(crate) fn authorize_search_in_view(
+        &self,
+        view: &rushdb_storage::ReadView,
+        request: &SearchRequest,
+    ) -> Result<SearchRequest, String> {
+        let Some(active) = rushdb_authz::load_active_policy_in_view(view, self.tenant())
+            .map_err(|error| error.to_string())?
+        else {
+            return Ok(request.clone());
+        };
+        if active.mode != rushdb_authz::AuthorizationMode::PolicyEnforced {
+            return Ok(request.clone());
+        }
+        // Under `*` an "all labels" request stays one (no labels).
+        let every = request.labels.is_empty() && active.policy.allows_every_label();
+        let labels = if every {
+            Vec::new()
+        } else if request.labels.is_empty() {
+            // The labels present that the policy allows, as stored (the
+            // policy may spell them differently).
+            rushdb_lmpg::reader::try_access::labels(view, self.tenant())
+                .map_err(|error| error.to_string())?
+                .into_iter()
+                .filter(|label| active.policy.allows_label(label))
+                .collect()
+        } else {
+            request
+                .labels
+                .iter()
+                .filter(|label| active.policy.allows_label(label))
+                .cloned()
+                .collect()
+        };
+        if labels.is_empty() && !every {
+            if request.labels.is_empty() && !active.policy.allowed_labels.is_empty() {
+                // Allowed labels that hold no records yet: nothing to read.
+                return Ok(SearchRequest {
+                    labels: active.policy.allowed_labels,
+                    ..request.clone()
+                });
+            }
+            return Err("policy denied all record labels".into());
+        }
+        let mut related = Vec::with_capacity(request.related.len());
+        for spec in &request.related {
+            if let Some(rel_type) = &spec.rel_type {
+                if active
+                    .policy
+                    .denied_rel_types
+                    .iter()
+                    .any(|denied| denied == rel_type)
+                {
+                    return Err(format!("relationship type `{rel_type}` denied by policy"));
+                }
+            }
+            related.push(spec.clone());
+        }
+        policy_gate::PolicyGate::new(&active.policy).search(&labels, request)?;
+        Ok(SearchRequest {
+            labels,
+            related,
+            ..request.clone()
+        })
     }
 }

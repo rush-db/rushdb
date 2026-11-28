@@ -6,7 +6,7 @@ set -euo pipefail
 # intentional and reviewed instead of silently increasing architectural debt.
 declare -A LIMITS=(
   [crates/rushdb-server/src/http.rs]=470
-  [crates/rushdb-server/src/node.rs]=1900
+  [crates/rushdb-server/src/node.rs]=1130
   [crates/rushdb-server/src/node/catalog.rs]=470
   [crates/rushdb-server/src/protocol.rs]=980
   [crates/rushdb-query/src/lib.rs]=150

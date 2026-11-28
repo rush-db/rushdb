@@ -633,3 +633,110 @@ pub(super) fn value_type_name(value: &serde_json::Value) -> Option<&'static str>
         Json::Null | Json::Object(_) => None,
     }
 }
+
+impl RequestScope<'_> {
+    /// Explain a query using a caller-owned pinned snapshot.
+    pub(crate) fn explain_in_view(
+        &self,
+        query: &rushdb_protocol::QueryDocument,
+        snap: &Arc<rushdb_storage::ReadView>,
+    ) -> Result<rushdb_protocol::ExplainPlan, String> {
+        let tenant = self.tenant();
+        let mut estimate: u64 = 0;
+        for label in &query.labels {
+            // Exact O(1) count from the on-disk label counter.
+            let count = rushdb_lmpg::derived::label_count(snap, tenant, label)
+                .map_err(|e| e.to_string())?;
+            estimate = estimate.saturating_add(count);
+        }
+        let parsed_where = rushdb_query::document::parse_where(&query.predicate).ok();
+        // Exact most-selective predicate-leaf cardinality from the maintained
+        // derived postings; `None` when the predicate is not
+        // index-eligible.
+        let estimated_cardinality = parsed_where.as_ref().and_then(|expr| {
+            rushdb_query::explain_cardinality(snap, tenant, &query.labels, expr)
+                .ok()
+                .flatten()
+        });
+        // Separate, approximate selectivity estimate for a range leaf
+        // (never the same field as `estimated_cardinality` above).
+        let range_selectivity_estimate = parsed_where.as_ref().and_then(|expr| {
+            rushdb_query::explain_range_selectivity(snap, tenant, expr)
+                .ok()
+                .flatten()
+        });
+        // A declared ordered index on a predicate leaf is the access
+        // path; otherwise records queries scan label membership.
+        let index = parsed_where.as_ref().and_then(|expr| {
+            rushdb_query::explain_index(snap, tenant, &query.labels, expr)
+                .ok()
+                .flatten()
+        });
+        let unindexed_walk = match (&index, parsed_where.as_ref()) {
+            (None, Some(expr)) => rushdb_query::explain_walk(snap, tenant, &query.labels, expr)
+                .map_err(|e| e.to_string())?
+                .map(
+                    |(property, owners, labels)| rushdb_protocol::UnindexedWalk {
+                        suggested_indexes: labels
+                            .into_iter()
+                            .map(|label| rushdb_protocol::IndexSuggestion {
+                                label,
+                                property: property.clone(),
+                            })
+                            .collect(),
+                        property,
+                        owners,
+                    },
+                ),
+            _ => None,
+        };
+        let relation_expansion = match parsed_where.as_ref() {
+            Some(expr) => rushdb_query::explain_expansion(snap, tenant, &query.labels, expr)
+                .map_err(|e| e.to_string())?
+                .map(|target_estimate| rushdb_protocol::RelationExpansion { target_estimate }),
+            None => None,
+        };
+        // A page ordered by one key (or deep in creation order) may be read
+        // from a source already in that order: the order planner's choice.
+        let order_path = match rushdb_query::document::parse_document(
+            &crate::protocol::query_document_to_parser_input(query),
+        ) {
+            Ok(parsed) => rushdb_query::explain_order(
+                &self.lmpg(),
+                &parsed.search,
+                snap,
+                usize::try_from(query.offset).unwrap_or(usize::MAX),
+                query.limit.map_or(usize::MAX, |limit| {
+                    usize::try_from(limit).unwrap_or(usize::MAX)
+                }),
+            )
+            .map_err(|e| e.to_string())?
+            .map(|order| rushdb_protocol::OrderPath {
+                source: order.source.to_string(),
+                reverse_walk: order.reverse_walk,
+                estimated_reads: order.estimated_reads,
+                predicate_first_reads: order.predicate_first_reads,
+            }),
+            Err(_) => None,
+        };
+        Ok(rushdb_protocol::ExplainPlan {
+            access_path: match (&index, &unindexed_walk, &relation_expansion) {
+                (Some(name), _, _) => format!("index:{name}"),
+                (None, Some(walk), _) => format!("property_walk:{}", walk.property),
+                (None, None, Some(_)) => "relation_expand".to_string(),
+                (None, None, None) if query.labels.is_empty() => "full_scan".to_string(),
+                (None, None, None) => "label_scan".to_string(),
+            },
+            relation_expansion,
+            unindexed_walk,
+            labels: query.labels.clone(),
+            predicate: query.predicate.clone(),
+            scan_estimate: estimate,
+            estimated_cardinality,
+            range_selectivity_estimate,
+            order_path,
+            limit: query.limit,
+            offset: query.offset,
+        })
+    }
+}
