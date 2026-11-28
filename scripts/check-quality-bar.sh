@@ -5,6 +5,7 @@ set -euo pipefail
 # Refactors may lower a ceiling; a new growth in a known hotspot must be
 # intentional and reviewed instead of silently increasing architectural debt.
 declare -A LIMITS=(
+  [crates/rushdb-server/src/http.rs]=470
   [crates/rushdb-server/src/node.rs]=1900
   # 3.0 baseline: the Catalog impl is cohesive but oversized; extraction is
   # tracked separately, so ratchet it here instead of letting it grow.
@@ -26,6 +27,7 @@ done
 # Extracted production modules must remain focused. Test fixtures have their
 # own files and do not consume a production module's size allowance.
 for file in crates/rushdb-server/src/node/*.rs crates/rushdb-server/src/protocol/*.rs \
+  crates/rushdb-server/src/http/*.rs \
   crates/rushdb-query/src/{planner,aggregation,property_predicate,equality,cycle}.rs \
   crates/rushdb-storage/src/{commit,maintenance,transaction_view,health,publish,conflict_window,fair_gate,persist,derive,tenant_dir,store_metadata}.rs; do
   case "$file" in
