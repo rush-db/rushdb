@@ -96,9 +96,11 @@ pub use request::{
     TraversalStep, MAX_AVG_PRECISION, MISSING_SENTINEL,
 };
 mod find;
+#[cfg(any(test, feature = "test-support"))]
+pub use find::find_records_streaming;
 use find::{cancel_probe, check_walk_budget, sort_ordered_rows, working_set_budget};
 pub use find::{
-    find_records, find_records_in_view, find_records_in_view_with_budget, find_records_streaming,
+    find_records, find_records_in_view, find_records_in_view_with_budget,
     find_records_streaming_with_total, find_records_with_cancel, matching_ordinals,
     matching_ordinals_first,
 };
