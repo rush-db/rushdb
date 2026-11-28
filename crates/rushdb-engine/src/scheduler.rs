@@ -1,15 +1,135 @@
 //! Bounded blocking work scheduler for embedded engine callers.
+//!
+//! At most `workers` jobs run at once, except while they wait: a job that
+//! enters a storage wait ([`rushdb_storage::waiting`]: a commit lock,
+//! admission, its group's durability) lends its slot to the next queued
+//! job, on a spare thread if no idle one is ready. When the wait ends the
+//! job takes its slot back without waiting for one (it may hold locks the
+//! others need), so the pool runs over its size until enough jobs finish.
+//! New jobs start only while fewer than `workers` run. Spare threads retire
+//! once they sit idle.
 
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{self, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
 use rushdb_types::ids::TenantId;
 
 type Job = Box<dyn FnOnce() + Send + 'static>;
+
+/// How long an idle thread waits for a job before a spare retires (and a
+/// pool thread looks again).
+const IDLE: std::time::Duration = std::time::Duration::from_secs(10);
+
+#[derive(Default)]
+struct Slots {
+    /// Jobs running outside a wait (may exceed `workers` after resumes).
+    running: usize,
+    /// Threads alive, pool and spare.
+    threads: usize,
+    /// Threads looking for a job.
+    pulling: usize,
+}
+
+/// The worker threads' shared state.
+struct Pool {
+    workers: usize,
+    max_threads: usize,
+    receiver: Mutex<Receiver<Job>>,
+    slots: Mutex<Slots>,
+    slot_free: Condvar,
+    panics: Arc<AtomicUsize>,
+    spares: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl Pool {
+    fn slots(&self) -> std::sync::MutexGuard<'_, Slots> {
+        self.slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Run jobs until the queue closes (or, for a spare, until it idles).
+    fn work(self: &Arc<Self>, spare: bool) {
+        rushdb_storage::waiting::install(Some(Arc::new(Lender(Arc::clone(self)))));
+        loop {
+            let (job, mut slots) = {
+                let receiver = self
+                    .receiver
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let job = match receiver.recv_timeout(IDLE) {
+                    Ok(job) => Some(job),
+                    Err(RecvTimeoutError::Timeout) if !spare => continue,
+                    Err(_) => None,
+                };
+                // Still under the receiver: a wait that looks for a puller
+                // must not count this thread once it holds a job.
+                let mut slots = self.slots();
+                slots.pulling -= 1;
+                (job, slots)
+            };
+            let Some(job) = job else {
+                slots.threads -= 1;
+                return;
+            };
+            while slots.running >= self.workers {
+                slots = self
+                    .slot_free
+                    .wait(slots)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            slots.running += 1;
+            drop(slots);
+            // A request is untrusted work from the scheduler's point of
+            // view. Keep a panic in one job from silently reducing the
+            // worker pool and turning a transient bug into an outage.
+            if catch_unwind(AssertUnwindSafe(job)).is_err() {
+                self.panics.fetch_add(1, Ordering::Relaxed);
+            }
+            let mut slots = self.slots();
+            slots.running -= 1;
+            slots.pulling += 1;
+            drop(slots);
+            self.slot_free.notify_one();
+        }
+    }
+}
+
+/// Lends a waiting job's slot (the hook on every pool thread).
+struct Lender(Arc<Pool>);
+
+impl rushdb_storage::waiting::Hook for Lender {
+    fn enter(&self) {
+        let pool = &self.0;
+        let mut slots = pool.slots();
+        slots.running = slots.running.saturating_sub(1);
+        let spawn = slots.pulling == 0 && slots.threads < pool.max_threads;
+        if spawn {
+            slots.threads += 1;
+            slots.pulling += 1;
+        }
+        drop(slots);
+        pool.slot_free.notify_one();
+        if spawn {
+            let spare = Arc::clone(pool);
+            let handle = thread::spawn(move || spare.work(true));
+            let mut spares = pool
+                .spares
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            spares.retain(|spare| !spare.is_finished());
+            spares.push(handle);
+        }
+    }
+
+    fn exit(&self) {
+        self.0.slots().running += 1;
+    }
+}
 
 /// Scheduler admission failures are explicit instead of silently growing an
 /// unbounded blocking-work queue.
@@ -32,6 +152,7 @@ pub enum SchedulerError {
 pub struct BoundedScheduler {
     sender: Option<SyncSender<Job>>,
     workers: Vec<JoinHandle<()>>,
+    pool: Arc<Pool>,
     tenant_usage: Arc<Mutex<HashMap<TenantId, usize>>>,
     max_per_tenant: usize,
     inflight: Arc<AtomicUsize>,
@@ -65,26 +186,30 @@ impl BoundedScheduler {
             return Err(SchedulerError::Unavailable);
         }
         let (sender, receiver) = mpsc::sync_channel::<Job>(queue_capacity);
-        let receiver = std::sync::Arc::new(std::sync::Mutex::new(receiver));
         let panics = Arc::new(AtomicUsize::new(0));
-        let mut handles = Vec::with_capacity(workers);
-        for _ in 0..workers {
-            let receiver = std::sync::Arc::clone(&receiver);
-            let panics = Arc::clone(&panics);
-            handles.push(thread::spawn(move || loop {
-                let job = receiver.lock().ok().and_then(|guard| guard.recv().ok());
-                let Some(job) = job else { break };
-                // A request is untrusted work from the scheduler's point of
-                // view. Keep a panic in one job from silently reducing the
-                // worker pool and turning a transient bug into an outage.
-                if catch_unwind(AssertUnwindSafe(job)).is_err() {
-                    panics.fetch_add(1, Ordering::Relaxed);
-                }
-            }));
-        }
+        let pool = Arc::new(Pool {
+            workers,
+            max_threads: workers.saturating_add(queue_capacity),
+            receiver: Mutex::new(receiver),
+            slots: Mutex::new(Slots {
+                threads: workers,
+                pulling: workers,
+                ..Slots::default()
+            }),
+            slot_free: Condvar::new(),
+            panics: Arc::clone(&panics),
+            spares: Mutex::new(Vec::new()),
+        });
+        let handles = (0..workers)
+            .map(|_| {
+                let pool = Arc::clone(&pool);
+                thread::spawn(move || pool.work(false))
+            })
+            .collect();
         Ok(Self {
             sender: Some(sender),
             workers: handles,
+            pool,
             tenant_usage: Arc::new(Mutex::new(HashMap::new())),
             max_per_tenant,
             inflight: Arc::new(AtomicUsize::new(0)),
@@ -228,7 +353,14 @@ impl Drop for BoundedScheduler {
         // Drop the sender so idle workers exit once the queue drains, then join
         // under a single deadline.
         self.sender.take();
-        let workers = std::mem::take(&mut self.workers);
+        let mut workers = std::mem::take(&mut self.workers);
+        workers.extend(std::mem::take(
+            &mut *self
+                .pool
+                .spares
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        ));
         let detached = join_bounded(workers, std::time::Duration::from_secs(5));
         if detached > 0 {
             eprintln!(
@@ -328,5 +460,113 @@ mod tests {
             Ok(7)
         );
         assert_eq!(scheduler.panics(), 1);
+    }
+
+    /// Run `job` on `scheduler` from a new thread.
+    fn spawn_job<R: Send + 'static>(
+        scheduler: &Arc<BoundedScheduler>,
+        job: impl FnOnce() -> R + Send + 'static,
+    ) -> thread::JoinHandle<Result<R, SchedulerError>> {
+        let scheduler = Arc::clone(scheduler);
+        thread::spawn(move || scheduler.execute(job))
+    }
+
+    const SOON: std::time::Duration = std::time::Duration::from_secs(5);
+
+    #[test]
+    fn a_waiting_job_lends_its_slot_and_resumes_without_one() {
+        let scheduler = Arc::new(BoundedScheduler::new(1, 8).unwrap());
+        let (waiting_tx, waiting_rx) = mpsc::channel();
+        let (wake_tx, wake_rx) = mpsc::channel::<()>();
+        let waiter = spawn_job(&scheduler, move || {
+            rushdb_storage::waiting::during(|| {
+                waiting_tx.send(()).unwrap();
+                wake_rx.recv().unwrap();
+            });
+            "waited"
+        });
+        waiting_rx.recv_timeout(SOON).unwrap();
+        // The only slot is lent: a second job runs while the first waits,
+        // and holds the slot.
+        let (running_tx, running_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let holder = spawn_job(&scheduler, move || {
+            running_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            "held"
+        });
+        running_rx.recv_timeout(SOON).unwrap();
+        // The waiter's wait ends while the slot is taken: it finishes anyway.
+        wake_tx.send(()).unwrap();
+        assert_eq!(waiter.join().unwrap(), Ok("waited"));
+        release_tx.send(()).unwrap();
+        assert_eq!(holder.join().unwrap(), Ok("held"));
+    }
+
+    #[test]
+    fn jobs_outside_waits_never_run_more_than_the_workers() {
+        let scheduler = Arc::new(BoundedScheduler::new(2, 64).unwrap());
+        let running = Arc::new(AtomicUsize::new(0));
+        let most = Arc::new(AtomicUsize::new(0));
+        let jobs: Vec<_> = (0..24)
+            .map(|at| {
+                let running = Arc::clone(&running);
+                let most = Arc::clone(&most);
+                spawn_job(&scheduler, move || {
+                    let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                    most.fetch_max(now, Ordering::SeqCst);
+                    thread::sleep(std::time::Duration::from_millis(2));
+                    running.fetch_sub(1, Ordering::SeqCst);
+                    if at % 2 == 0 {
+                        // Half the jobs wait in between: their slots are
+                        // lent meanwhile, and they resume without one.
+                        rushdb_storage::waiting::during(|| {
+                            thread::sleep(std::time::Duration::from_millis(5));
+                        });
+                    }
+                })
+            })
+            .collect();
+        for job in jobs {
+            job.join().unwrap().unwrap();
+        }
+        assert!(
+            most.load(Ordering::SeqCst) <= 2,
+            "{} jobs ran outside a wait at once",
+            most.load(Ordering::SeqCst)
+        );
+    }
+
+    #[test]
+    fn many_waiting_jobs_do_not_starve_queued_ones() {
+        // Eight jobs wait on one release; with two workers, a ninth still
+        // runs (on a spare thread) before any of them is woken.
+        let scheduler = Arc::new(BoundedScheduler::new(2, 64).unwrap());
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let (waiting_tx, waiting_rx) = mpsc::channel();
+        let waiters: Vec<_> = (0..8)
+            .map(|_| {
+                let release_rx = Arc::clone(&release_rx);
+                let waiting_tx = waiting_tx.clone();
+                spawn_job(&scheduler, move || {
+                    rushdb_storage::waiting::during(|| {
+                        waiting_tx.send(()).unwrap();
+                        release_rx.lock().unwrap().recv().unwrap();
+                    });
+                })
+            })
+            .collect();
+        for _ in 0..8 {
+            waiting_rx.recv_timeout(SOON).unwrap();
+        }
+        let queued = spawn_job(&scheduler, || 9);
+        assert_eq!(queued.join().unwrap(), Ok(9));
+        for _ in 0..8 {
+            release_tx.send(()).unwrap();
+        }
+        for waiter in waiters {
+            waiter.join().unwrap().unwrap();
+        }
     }
 }

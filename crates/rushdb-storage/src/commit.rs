@@ -214,7 +214,7 @@ impl Store {
         self.check_health()?;
         let tenant_lock = self.tenant_lock(routed_tenant)?;
         let lock_started = std::time::Instant::now();
-        let shard_guard = self.health.guard(tenant_lock.lock())?;
+        let shard_guard = self.health.guard(crate::waiting::lock(&tenant_lock))?;
         self.observe_phase(CommitPhase::TenantLockWait, lock_started);
         // Replication re-enters through apply_replicated_batch; do not hold
         // this mutex across the replication call. Local writes hold it through
@@ -553,7 +553,7 @@ impl Store {
         self.derive_ahead(ci, &ahead_ops, &ahead);
         drop(ahead_ops);
 
-        loop {
+        crate::waiting::during(|| loop {
             // Try to become the publisher — only until this commit is
             // published; later commits belong to their own committers.
             if let Ok(guard) = self.publish_lock.try_lock() {
@@ -606,7 +606,7 @@ impl Store {
                 )?
                 .0;
             drop(pending);
-        }
+        })
     }
 
     /// Serializable-optimistic entry point (document 07): `deps` records
@@ -1112,8 +1112,10 @@ impl Store {
         // scoped to this block: `enqueue_and_publish` must be able to become
         // the publisher afterwards.
         let ci = {
-            let publish = self.health.guard(self.publish_lock.lock())?;
-            self.drain_and_publish();
+            let publish = self
+                .health
+                .guard(crate::waiting::lock(&self.publish_lock))?;
+            crate::waiting::during(|| self.drain_and_publish());
             // The slot is reserved only after every abort check passes. An
             // aborted transaction's writes never take this slot: its terminal
             // outcome, keyed by its commit key, is recorded as its own commit

@@ -63,6 +63,7 @@ pub mod tenant_dir;
 mod usage;
 pub use temp_path::TempPath;
 pub use usage::is_usage_bytes_key;
+pub mod waiting;
 pub mod wal;
 mod wal_journal;
 mod wal_replay;

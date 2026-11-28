@@ -11,7 +11,7 @@ impl Store {
     /// unbounded writer queueing into a retryable `resource exhausted`
     /// instead of an unbounded stall (config #4). A follower's store admits
     /// no local commit ([`Self::set_following`]).
-    pub(super) fn acquire_admission(
+    pub(super) fn acquire_admission_now(
         &self,
         lane: fair_gate::Lane,
     ) -> Result<std::sync::MutexGuard<'_, SequencerState>, StorageError> {
@@ -21,7 +21,7 @@ impl Store {
         self.admit(lane)
     }
 
-    /// [`Self::acquire_admission`] without the follower fence: the
+    /// [`Self::acquire_admission_now`] without the follower fence: the
     /// replicated path's admission.
     pub(super) fn admit(
         &self,

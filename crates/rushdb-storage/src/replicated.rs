@@ -133,7 +133,7 @@ impl Store {
         self.check_health()?;
         // Replicated batches keep the leader's order: no tenant lanes. The
         // only commits a follower makes.
-        let _admission = self.admit(None)?;
+        let _admission = crate::waiting::during(|| self.admit(None))?;
         self.check_publisher()?;
         // A batch of store metadata has no commit key of its own: it is
         // applied every time it arrives, and writes no receipt.
