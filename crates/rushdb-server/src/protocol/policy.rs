@@ -1,5 +1,7 @@
 //! Protocol handler for a tenant's data-access policy (operator only).
 
+use rushdb_protocol::{Describe, Operation, Query, StatementLanguage};
+
 use super::{execution_failed, ErrorCode, ProtocolError, ProtocolExecutor, Response};
 
 impl ProtocolExecutor<'_> {
@@ -100,4 +102,62 @@ fn policy_from_wire(
         },
         wire.min_count,
     ))
+}
+
+/// Whether `operation` reads only what an enforced data-access policy
+/// allows: every read path that routes through `authorize_search_in_view`,
+/// `CatalogAccess` or an equivalent check, and every write (authorized at
+/// commit). Each variant is classified here without a catch-all, so a new
+/// adapter is refused under a policy until it is audited.
+pub(super) fn intersects_policy(operation: &Operation) -> bool {
+    match operation {
+        Operation::Query { query } => match query {
+            Query::Statement { language, .. } => match language {
+                StatementLanguage::Sql => true,
+                StatementLanguage::Gql
+                | StatementLanguage::Cypher
+                | StatementLanguage::Gremlin
+                | StatementLanguage::SqlPgq
+                | StatementLanguage::Mongo => false,
+            },
+            Query::Records { .. }
+            | Query::Cursor { .. }
+            | Query::Record { .. }
+            | Query::Relationships { .. }
+            | Query::PropertyValues { .. }
+            | Query::Vector { .. }
+            | Query::Hybrid { .. }
+            | Query::Path { .. }
+            | Query::ExportCsv { .. }
+            | Query::SearchValues { .. } => true,
+            // Bytecode becomes a Gremlin statement before dispatch.
+            Query::GremlinBytecode { .. }
+            | Query::JoinPairs(_)
+            | Query::VectorIndexCandidates { .. }
+            | Query::Text { .. } => false,
+        },
+        Operation::Describe { describe } => match describe {
+            Describe::Schema { .. }
+            | Describe::Labels { .. }
+            | Describe::Properties { .. }
+            | Describe::QueryLanguages
+            | Describe::Capabilities
+            | Describe::BuildInfo
+            | Describe::ExplainVector { .. }
+            | Describe::Indexes
+            | Describe::VectorIndexes
+            | Describe::VectorIndex { .. }
+            | Describe::Names { .. }
+            | Describe::SchemaSummary { .. }
+            | Describe::ValueOverlap { .. } => true,
+            Describe::Explain { .. } => false,
+        },
+        Operation::Mutate { .. }
+        | Operation::Ingest { .. }
+        | Operation::Index { .. }
+        | Operation::Transaction { .. }
+        | Operation::PurgeTenant
+        | Operation::Policy { .. } => true,
+        Operation::Backup { .. } => false,
+    }
 }

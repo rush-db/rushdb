@@ -10,7 +10,7 @@ declare -A LIMITS=(
   # 3.0 baseline: the Catalog impl is cohesive but oversized; extraction is
   # tracked separately, so ratchet it here instead of letting it grow.
   [crates/rushdb-server/src/node/catalog.rs]=1700
-  [crates/rushdb-server/src/protocol.rs]=1300
+  [crates/rushdb-server/src/protocol.rs]=980
   [crates/rushdb-query/src/lib.rs]=2250
   [crates/rushdb-storage/src/lib.rs]=2100
 )
