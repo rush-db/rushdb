@@ -12,12 +12,37 @@
 //! per in-flight commit, oldest first) and the view's own mutable `buffer`
 //! above them. A layer shares its commit's op vector with the publisher queue,
 //! so handing the in-flight state to the next command copies no key or value.
+//!
+//! A layer also keeps the derived rows of its commit once an overlay has
+//! derived them, against the state before that commit (the base plus the
+//! older layers' writes and derived rows), so every later command reuses
+//! them: each in-flight commit is derived once, not once per command that
+//! reads a derived key while it is in flight.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 use std::sync::Arc;
 
+use crate::derive::Layered;
 use crate::{Op, ReadCancellation, ReadView, ScanBounds, ScanProjection, StorageError};
+
+/// Derived rows by key (`None` = tombstone).
+type Rows = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
+
+fn rows_of(ops: Vec<Op>) -> Rows {
+    let mut rows = BTreeMap::new();
+    for op in ops {
+        match op {
+            Op::Put(key, value) | Op::Set(key, value) => {
+                rows.insert(key, Some(value));
+            }
+            Op::Del(key) | Op::Purge(key) => {
+                rows.insert(key, None);
+            }
+        }
+    }
+    rows
+}
 
 fn op_entry(op: &Op) -> (&[u8], Option<&[u8]>) {
     match op {
@@ -34,6 +59,11 @@ pub(crate) struct CommitLayer {
     ops: Arc<Vec<Op>>,
     /// Indices into `ops`, ordered by key, one per distinct key.
     order: Vec<usize>,
+    /// The commit's derived rows against the state before it, once derived.
+    /// That state is the same for every overlay that derives it (see
+    /// [`OverlayView::layer_rows`]), so the rows are shared; a failed
+    /// derivation is not kept.
+    derived: std::sync::OnceLock<Arc<Rows>>,
 }
 
 impl CommitLayer {
@@ -48,7 +78,12 @@ impl CommitLayer {
                 .then(b.cmp(a))
         });
         order.dedup_by(|later, kept| op_entry(&ops[*later]).0 == op_entry(&ops[*kept]).0);
-        Self { ci, ops, order }
+        Self {
+            ci,
+            ops,
+            order,
+            derived: std::sync::OnceLock::new(),
+        }
     }
 
     pub(crate) fn ci(&self) -> u64 {
@@ -109,6 +144,37 @@ impl CommitLayer {
     }
 }
 
+/// The derived rows of an overlay's staged writes: one map per layer above
+/// the base, oldest first, or a single map for all staged writes at once.
+#[derive(Default)]
+struct Derived(Vec<Arc<Rows>>);
+
+impl Derived {
+    #[expect(
+        clippy::option_option,
+        reason = "not derived and derived as a tombstone are different answers"
+    )]
+    fn get(&self, key: &[u8]) -> Option<Option<&[u8]>> {
+        self.0
+            .iter()
+            .rev()
+            .find_map(|rows| rows.get(key).map(Option::as_deref))
+    }
+
+    /// Rows in `(start, end)`, oldest map first, so applying them in order
+    /// leaves the newest.
+    fn range<'a>(
+        &'a self,
+        start: Bound<&'a [u8]>,
+        end: Bound<&'a [u8]>,
+    ) -> impl Iterator<Item = (&'a [u8], Option<&'a [u8]>)> + 'a {
+        self.0.iter().flat_map(move |rows| {
+            rows.range::<[u8], _>((start, end))
+                .map(|(key, value)| (key.as_slice(), value.as_deref()))
+        })
+    }
+}
+
 /// A pinned base snapshot plus uncommitted key overlays.
 ///
 /// `Clone` is cheap for the base and the commit layers (`Arc`) and copies
@@ -123,7 +189,7 @@ pub struct OverlayView {
     // Derived rows implied by the staged writes, computed lazily on the first
     // read of a derived key and reset by every write, so a transaction's own
     // writes are visible to derived reads (T-5b for aggregates, DC12).
-    derived: std::sync::OnceLock<Result<Arc<BTreeMap<Vec<u8>, Option<Vec<u8>>>>, StorageError>>,
+    derived: std::sync::OnceLock<Result<Arc<Derived>, StorageError>>,
 }
 
 impl std::fmt::Debug for OverlayView {
@@ -211,35 +277,89 @@ impl OverlayView {
 
     /// Derived rows of the staged writes against the base (lazy, cached until
     /// the next write).
-    fn derived_rows(&self) -> Result<Arc<BTreeMap<Vec<u8>, Option<Vec<u8>>>>, StorageError> {
+    fn derived_rows(&self) -> Result<Arc<Derived>, StorageError> {
         self.derived
             .get_or_init(|| {
-                let mut rows = BTreeMap::new();
-                if let Some(deriver) = self.base.deriver() {
-                    if self.has_staged() {
-                        let ops: Vec<Op> = self
-                            .staged_range(Bound::Unbounded, Bound::Unbounded)
-                            .into_iter()
-                            .map(|(key, value)| match value {
-                                Some(value) => Op::Put(key.to_vec(), value.to_vec()),
-                                None => Op::Del(key.to_vec()),
-                            })
-                            .collect();
-                        for op in deriver.derive(0, &ops, &*self.base)? {
-                            match op {
-                                Op::Put(key, value) | Op::Set(key, value) => {
-                                    rows.insert(key, Some(value));
-                                }
-                                Op::Del(key) | Op::Purge(key) => {
-                                    rows.insert(key, None);
-                                }
-                            }
-                        }
-                    }
+                let Some(deriver) = self.base.deriver() else {
+                    return Ok(Arc::default());
+                };
+                if !self.has_staged() {
+                    return Ok(Arc::default());
                 }
-                Ok(Arc::new(rows))
+                if let Some(layers) = self.chained_layers() {
+                    return self.layer_rows(deriver.as_ref(), &layers).map(Arc::new);
+                }
+                let ops: Vec<Op> = self
+                    .staged_range(Bound::Unbounded, Bound::Unbounded)
+                    .into_iter()
+                    .map(|(key, value)| match value {
+                        Some(value) => Op::Put(key.to_vec(), value.to_vec()),
+                        None => Op::Del(key.to_vec()),
+                    })
+                    .collect();
+                let rows = rows_of(deriver.derive(0, &ops, &*self.base)?);
+                Ok(Arc::new(Derived(vec![Arc::new(rows)])))
             })
             .clone()
+    }
+
+    /// The layers the base does not include yet, when they are the commits
+    /// right after it with no gap and nothing else is staged: then the state
+    /// before each of them is the base plus the ones before it, whatever the
+    /// base's index, and its derived rows can be kept on the layer. `None`
+    /// sends the overlay to the derivation of all staged writes at once.
+    fn chained_layers(&self) -> Option<Vec<&CommitLayer>> {
+        if !self.buffer.is_empty() {
+            return None;
+        }
+        let base = self.base.commit_index();
+        let above: Vec<&CommitLayer> = self
+            .layers
+            .iter()
+            .map(AsRef::as_ref)
+            .filter(|layer| layer.ci > base)
+            .collect();
+        above
+            .iter()
+            .zip(base + 1..)
+            .all(|(layer, ci)| layer.ci == ci)
+            .then_some(above)
+    }
+
+    /// Each layer's derived rows, deriving (and keeping) the ones no overlay
+    /// derived yet, each against the base plus the older layers' writes and
+    /// derived rows, as the publisher folds them.
+    fn layer_rows(
+        &self,
+        deriver: &dyn crate::derive::Deriver,
+        layers: &[&CommitLayer],
+    ) -> Result<Derived, StorageError> {
+        let last_missing = layers
+            .iter()
+            .rposition(|layer| layer.derived.get().is_none());
+        let mut before: BTreeMap<&[u8], Option<&[u8]>> = BTreeMap::new();
+        let mut out = Vec::with_capacity(layers.len());
+        for (at, layer) in layers.iter().enumerate() {
+            let rows = if let Some(rows) = layer.derived.get() {
+                rows
+            } else {
+                let read = Layered {
+                    base: &*self.base,
+                    buffer: &before,
+                };
+                let rows = Arc::new(rows_of(deriver.derive(layer.ci, &layer.ops, &read)?));
+                layer.derived.get_or_init(|| rows)
+            };
+            if last_missing.is_some_and(|last| at < last) {
+                crate::derive::fold(&mut before, layer.ops.iter());
+                before.extend(
+                    rows.iter()
+                        .map(|(key, value)| (key.as_slice(), value.as_deref())),
+                );
+            }
+            out.push(Arc::clone(rows));
+        }
+        Ok(Derived(out))
     }
 
     fn reaches_derived(&self, prefix: &[u8]) -> bool {
@@ -325,7 +445,7 @@ impl OverlayView {
                 .is_some_and(|deriver| deriver.is_derived_key(key))
         {
             if let Some(value) = self.derived_rows()?.get(key) {
-                return Ok(f(value.as_deref()));
+                return Ok(f(value));
             }
         }
         self.base.with_value(key, f)
@@ -359,13 +479,12 @@ impl OverlayView {
         mut merged: BTreeMap<Vec<u8>, Vec<u8>>,
         start: &[u8],
         end: Bound<&[u8]>,
-        derived: Option<&BTreeMap<Vec<u8>, Option<Vec<u8>>>>,
+        derived: Option<&Derived>,
     ) -> Vec<(Vec<u8>, Vec<u8>)> {
         let start = Bound::Included(start);
-        let derived_rows = derived.into_iter().flat_map(|rows| {
-            rows.range::<[u8], _>((start, end))
-                .map(|(key, value)| (key.as_slice(), value.as_deref()))
-        });
+        let derived_rows = derived
+            .into_iter()
+            .flat_map(|derived| derived.range(start, end));
         for (key, value) in self
             .staged_range(start, end)
             .into_iter()

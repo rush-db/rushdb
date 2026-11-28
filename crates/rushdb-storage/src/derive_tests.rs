@@ -350,3 +350,260 @@ fn a_derivation_ahead_whose_range_the_window_evicted_is_stale() {
         "nothing to check against means the publisher derives"
     );
 }
+
+/// Per group of `base/<group>/<id>` keys: a counter (`count/<group>`), a
+/// presence row while the group has a key (`presence/<group>`), and a
+/// refcount per distinct value (`dict/<group>/<value>`), each row dropped
+/// when it reaches zero: the shapes of the engine's derived families.
+struct FamiliesDeriver;
+
+fn family_rows(key: &[u8], value: Option<&[u8]>) -> Vec<Vec<u8>> {
+    let Some(group) = group_of(key) else {
+        return Vec::new();
+    };
+    let mut rows = Vec::new();
+    if value.is_some() {
+        rows.push([b"count/", group].concat());
+    }
+    if let Some(value) = value {
+        rows.push([b"dict/", group, b"/", value].concat());
+    }
+    rows
+}
+
+impl Deriver for FamiliesDeriver {
+    fn derive(
+        &self,
+        _ci: u64,
+        ops: &[Op],
+        before: &dyn DeriveRead,
+    ) -> Result<Vec<Op>, StorageError> {
+        let mut seen: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
+        let mut deltas: BTreeMap<Vec<u8>, i64> = BTreeMap::new();
+        for op in ops {
+            let (key, value) = match op {
+                Op::Put(key, value) | Op::Set(key, value) => (key, Some(value.clone())),
+                Op::Del(key) | Op::Purge(key) => (key, None),
+            };
+            if group_of(key).is_none() {
+                continue;
+            }
+            let old = match seen.get(key) {
+                Some(state) => state.clone(),
+                None => before.get(key)?,
+            };
+            for row in family_rows(key, old.as_deref()) {
+                *deltas.entry(row).or_default() -= 1;
+            }
+            for row in family_rows(key, value.as_deref()) {
+                *deltas.entry(row).or_default() += 1;
+            }
+            seen.insert(key.clone(), value);
+        }
+        let read = |row: &[u8]| -> Result<i64, StorageError> {
+            Ok(before.get(row)?.map_or(0, |raw| {
+                i64::from_be_bytes(raw.as_slice().try_into().unwrap_or([0; 8]))
+            }))
+        };
+        let mut out = Vec::new();
+        for (row, delta) in deltas.into_iter().filter(|(_, delta)| *delta != 0) {
+            let now = read(&row)? + delta;
+            if let Some(group) = row.strip_prefix(b"count/") {
+                let presence = [b"presence/", group].concat();
+                out.push(if now > 0 {
+                    Op::Put(presence, vec![1])
+                } else {
+                    Op::Del(presence)
+                });
+            }
+            out.push(if now > 0 {
+                Op::Put(row, now.to_be_bytes().to_vec())
+            } else {
+                Op::Del(row)
+            });
+        }
+        Ok(out)
+    }
+
+    fn is_derived_key(&self, key: &[u8]) -> bool {
+        [b"count/".as_slice(), b"dict/", b"presence/"]
+            .iter()
+            .any(|family| key.starts_with(family))
+    }
+
+    fn prefix_reaches_derived(&self, prefix: &[u8]) -> bool {
+        [b"count/".as_slice(), b"dict/", b"presence/"]
+            .iter()
+            .any(|family| family.starts_with(prefix) || prefix.starts_with(family))
+    }
+}
+
+fn valued_batch(commit_key: Uuid, tenant: TenantId, ops: &[(Vec<u8>, Option<u8>)]) -> CommitBatch {
+    CommitBatch {
+        command_version: rushdb_types::command::COMMAND_VERSION,
+        tenant,
+        transaction_id: format!("families-{commit_key}"),
+        commit_key,
+        start_index: 0,
+        isolation: rushdb_types::command::IsolationMode::Snapshot,
+        preconditions: vec![],
+        mutations: ops
+            .iter()
+            .map(|(key, value)| match value {
+                Some(value) => Mutation::PutRawKey {
+                    key: key.clone(),
+                    value: vec![b'v', b'0' + value],
+                },
+                None => Mutation::DeleteRawKey { key: key.clone() },
+            })
+            .collect(),
+    }
+}
+
+/// Every derived key the families workload can write.
+fn family_keys(groups: &[&str]) -> Vec<Vec<u8>> {
+    let mut keys = Vec::new();
+    for group in groups {
+        keys.push(format!("count/{group}").into_bytes());
+        keys.push(format!("presence/{group}").into_bytes());
+        for value in 0..4u8 {
+            keys.push(format!("dict/{group}/v{value}").into_bytes());
+        }
+    }
+    keys
+}
+
+/// The in-flight overlay keeps each commit's derived rows on its layer and
+/// reuses them across commands and bases. Under random commits of several
+/// tenants (new and repeated values, retypes, deletes, keys reappearing)
+/// every derived read through a fresh layered overlay must equal both the
+/// derivation of all staged writes at once and the published state, for
+/// point reads and for ranges that span derived and base prefixes, with
+/// the layers shared between overlays at different bases.
+#[test]
+fn layered_overlay_derives_each_commit_once_and_matches_the_published_state() {
+    let dir = durable_dir("families");
+    let store = Store::open_with_deriver(
+        &dir.join("rushdb.redb"),
+        resources::StorageResources::default(),
+        Some(Arc::new(FamiliesDeriver)),
+    )
+    .unwrap();
+    store.set_expander(put_expander());
+    store.set_receipt_clock(Arc::new(|| 1_000));
+    let groups = ["t1-a", "t1-b", "t2-a", "t3-a"];
+    let tenant_of = |group: usize| TenantId::from_ordinal([1, 1, 2, 3][group]);
+    let derived_keys = family_keys(&groups);
+    let ranges: [(&[u8], &[u8]); 4] = [
+        (b"base/", b"presence0"),
+        (b"count/", b"count0"),
+        (b"dict/t1-a/", b"dict/t2-a0"),
+        (b"", b""),
+    ];
+
+    let mut state = 0x2545_F491_4F6C_DD1D_u64;
+    let mut next = |bound: u64| xorshift_u64(&mut state) % bound;
+    let first = commit(&store, &[base_key("t1-a", 0)], &[]);
+    let mut layers: Vec<Arc<overlay_view::CommitLayer>> = Vec::new();
+    for step in 0..120 {
+        let group = usize::try_from(next(4)).unwrap();
+        let writes: Vec<(Vec<u8>, Option<u8>)> = (0..1 + next(6))
+            .map(|_| {
+                let key = base_key(groups[group], usize::try_from(next(5)).unwrap());
+                let value = (next(4) > 0).then(|| u8::try_from(next(4)).unwrap());
+                (key, value)
+            })
+            .collect();
+        let commit_key = Uuid::new_v4();
+        let batch = valued_batch(commit_key, tenant_of(group), &writes);
+        let ci = match store
+            .commit(commit_key, |_, _| Ok((batch.clone(), ())))
+            .expect("commit")
+        {
+            CommitOutcome::Committed { commit_index, .. } => commit_index,
+            CommitOutcome::Conflicted(reason) => panic!("unexpected conflict: {reason}"),
+        };
+        let at_base = |base: u64| Arc::new(store.read_at(base).expect("base view"));
+        let ops = store
+            .expand_against_overlay(
+                ci,
+                &batch,
+                &(),
+                Arc::new(OverlayView::with_layers(at_base(first), layers.clone())),
+            )
+            .expect("layered expansion");
+        layers.push(Arc::new(overlay_view::CommitLayer::new(ci, Arc::new(ops))));
+
+        let published = store.read_at(ci).expect("published view");
+        let picked = first + next(ci - first + 1);
+        for base in [first, picked, ci - 1, ci] {
+            // With the layers the base includes (a trim that raced the
+            // publisher) and without them.
+            for trimmed in [false, true] {
+                let kept: Vec<_> = layers
+                    .iter()
+                    .filter(|layer| !trimmed || layer.ci() > base)
+                    .cloned()
+                    .collect();
+                let layered = OverlayView::with_layers(at_base(base), kept.clone());
+                let mut staged = BTreeMap::new();
+                for layer in &kept {
+                    for op in layer.ops().iter() {
+                        match op {
+                            Op::Put(key, value) | Op::Set(key, value) => {
+                                staged.insert(key.clone(), Some(value.clone()));
+                            }
+                            Op::Del(key) | Op::Purge(key) => {
+                                staged.insert(key.clone(), None);
+                            }
+                        }
+                    }
+                }
+                let at_once = OverlayView::with_buffer(at_base(base), staged);
+                let context = format!("step {step}, ci {ci}, base {base}, trimmed {trimmed}");
+                for key in &derived_keys {
+                    let got = layered.get(key).unwrap();
+                    assert_eq!(
+                        got,
+                        at_once.get(key).unwrap(),
+                        "{context}: {key:?} vs at once"
+                    );
+                    assert_eq!(
+                        got,
+                        published.get(key).unwrap(),
+                        "{context}: {key:?} vs published"
+                    );
+                }
+                for (start, end) in ranges {
+                    let got = layered.range(start, end).unwrap();
+                    let expected = published.range(start, end).unwrap();
+                    assert_eq!(
+                        got,
+                        at_once.range(start, end).unwrap(),
+                        "{context}: range vs at once"
+                    );
+                    // The unbounded range also holds rows only publication
+                    // writes.
+                    if !end.is_empty() {
+                        assert_eq!(got, expected, "{context}: range {start:?} vs published");
+                    }
+                }
+                assert_eq!(
+                    layered.range_prefix(b"presence/").unwrap(),
+                    published.range_prefix(b"presence/").unwrap(),
+                    "{context}: presence prefix"
+                );
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn xorshift_u64(state: &mut u64) -> u64 {
+    let mut x = *state;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *state = x;
+    x
+}
