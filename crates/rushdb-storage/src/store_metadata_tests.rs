@@ -213,3 +213,62 @@ fn store_metadata_comes_only_from_the_store_and_only_in_format_2() {
     drop(store);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn the_receipt_sweep_reaches_every_shard() {
+    let dir = dir("shards");
+    let now = Arc::new(AtomicU64::new(1_000_000));
+    let store = Store::open_with_resources(
+        &dir.join("rushdb.redb"),
+        resources::StorageResources {
+            idempotency_window_seconds: WINDOW_SECONDS,
+            shard_count: 2,
+            experimental_multi_shard: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    store.set_expander(Arc::new(Box::new(|_, batch, txn| {
+        txn.put(format!("u/{}", batch.transaction_id).into_bytes(), vec![1]);
+        Ok(())
+    })));
+    let clock = Arc::clone(&now);
+    store.set_receipt_clock(Arc::new(move || clock.load(Ordering::SeqCst)));
+    // Two tenants on different shards, three commits each, and an abort.
+    let tenants: Vec<TenantId> = (1..64)
+        .map(TenantId::from_ordinal)
+        .fold(Vec::new(), |mut picked, tenant| {
+            let shard = resources::physical_shard_for(Some(&tenant), 2);
+            if !picked
+                .iter()
+                .any(|other| resources::physical_shard_for(Some(other), 2) == shard)
+            {
+                picked.push(tenant);
+            }
+            picked
+        });
+    assert_eq!(tenants.len(), 2);
+    for (index, tenant) in tenants.iter().enumerate() {
+        for n in 0..3 {
+            let key = Uuid::now_v7();
+            let body = format!("t{index}-{n}");
+            let mut planned = batch(key, &body, vec![]);
+            planned.tenant = *tenant;
+            store
+                .commit_for_tenant(tenant, key, move |_, _| Ok((planned, body)))
+                .unwrap();
+        }
+    }
+    abort(&store, Uuid::now_v7());
+    let rows = |store: &Store| {
+        store.wait_materialized().unwrap();
+        store.storage_stats().unwrap().receipt_keys
+    };
+    assert_eq!(rows(&store), 2 * 7);
+    now.fetch_add(WINDOW_SECONDS * 1000 + 1, Ordering::SeqCst);
+    assert_eq!(store.sweep_receipts(100).unwrap(), 7);
+    assert_eq!(rows(&store), 0, "every shard's receipts are gone");
+    assert_eq!(store.sweep_receipts(100).unwrap(), 0);
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}

@@ -90,9 +90,13 @@ Treat the move as an application migration, in three tracks:
   and earlier WAL records and command logs are still read. The change is one
   way: once migrated, a store, its WAL and the base backups it takes are
   refused by earlier releases, so take the base backup before upgrading if
-  you may roll back; rolling back means restoring that backup with the
-  earlier binary. With replication, upgrade the followers before the
-  leader: a follower on an earlier release refuses the new records.
+  you may roll back (with 3.0.15 or earlier, start and stop the server
+  cleanly first: an offline base those releases take right after an
+  unclean stop can miss the newest commits); rolling back means restoring
+  that backup with the earlier binary, then dropping and declaring the text
+  indexes again (a base taken by 3.0.15 or earlier holds no text index).
+  With replication, upgrade the followers before the leader: a follower on
+  an earlier release refuses the new records.
   A store in a format the binary does not know is refused at startup with
   `unsupported storage format version N; this build uses version M`. In
   that case, use the **old** binary to write a graph snapshot (`--export`),

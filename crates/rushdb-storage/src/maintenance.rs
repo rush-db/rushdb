@@ -2,7 +2,7 @@
 //! All fallible operations consult store health before accessing shared state.
 
 use super::{
-    receipt, wal, Op, Ordering, ReadLimits, ScanProjection, StorageError, StorageStatistics, Store,
+    wal, Op, Ordering, ReadLimits, ScanProjection, StorageError, StorageStatistics, Store,
     RETENTION_CURSOR_KEY,
 };
 
@@ -708,34 +708,37 @@ impl Store {
             .idempotency_window_seconds
             .saturating_mul(1000);
         let cutoff = self.receipt_now().saturating_sub(window_ms);
-        let view = self.read_view()?;
-        let mut cursor = view.scan(
-            crate::read_view::ScanBounds {
-                start: std::ops::Bound::Included(receipt::RECEIPT_EXP_PREFIX.to_vec()),
-                // Everything created strictly before the cutoff.
-                end: std::ops::Bound::Excluded(receipt::expiry_key(cutoff, uuid::Uuid::nil())),
-            },
-            ScanProjection::Keys,
-        )?;
-        let batch = cursor.next_batch(max_keys, usize::MAX)?;
-        drop(cursor);
-        drop(view);
-        if batch.rows.is_empty() {
-            return Ok(0);
+        // Receipts live in the shard of the commit that wrote them, and a
+        // commit purges its own shard only: one commit per shard with
+        // expired receipts, `max_keys` in all.
+        let mut swept = 0;
+        for shard in 0..self.resource_config.shard_count {
+            let shard = u32::try_from(shard).expect("at most 256 shards");
+            let rows = self
+                .expired_receipt_rows(shard, cutoff, max_keys - swept)?
+                .len();
+            if rows == 0 {
+                continue;
+            }
+            // The purge is a commit of its own, expanded against the
+            // pending overlay, so a receipt still in flight is seen and none
+            // is written back after it. A follower applies the same commit
+            // to its own receipts.
+            self.commit_store_metadata(
+                vec![rushdb_types::command::Mutation::SweepReceipts {
+                    cutoff_ms: cutoff,
+                    max_keys: rows as u64,
+                    shard,
+                }],
+                None,
+            )?;
+            swept += rows;
+            if swept == max_keys {
+                break;
+            }
         }
-        // The purge is a commit of its own, expanded against the pending
-        // overlay, so a receipt still in flight is seen and none is written
-        // back after it. A follower applies the same commit to its own
-        // receipts.
-        self.commit_store_metadata(
-            vec![rushdb_types::command::Mutation::SweepReceipts {
-                cutoff_ms: cutoff,
-                max_keys: u64::try_from(max_keys).unwrap_or(u64::MAX),
-            }],
-            None,
-        )?;
         self.receipts_swept
-            .fetch_add(batch.rows.len() as u64, Ordering::Relaxed);
-        Ok(batch.rows.len())
+            .fetch_add(swept as u64, Ordering::Relaxed);
+        Ok(swept)
     }
 }

@@ -75,7 +75,6 @@ step "rollback by restoring a base backup"
 UPGRADE_FIXTURE_FLAGS="--disk-space-threshold-percent 0" ./scripts/upgrade-fixtures.py rollback ./target/release/rushdb > "$L/rollback.log" 2>&1 ||
   { tail -5 "$L/rollback.log"; fail "rollback by restore"; }
 echo "  $(grep -c 'restored from the base, reads match' "$L/rollback.log") rollback cases"
-grep 'KNOWN-GAP' "$L/rollback.log" | sed 's/^/  /'
 step "vector upgrade (3.0.13 segments)"
 python3 -I scripts/vector-upgrade-check.py ./target/release/rushdb 3.0.13 > "$L/vector-upgrade.log" 2>&1 ||
   { tail -5 "$L/vector-upgrade.log"; fail "vector upgrade"; }

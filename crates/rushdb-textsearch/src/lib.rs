@@ -152,6 +152,10 @@ struct OpenIndex {
 pub struct TextIndexes {
     store: Arc<rushdb_storage::Store>,
     open: Mutex<HashMap<(TenantId, u32), Arc<OpenIndex>>>,
+    /// Held shared by everything that writes or removes index files, and
+    /// exclusively by [`Self::paused`]: a base backup copies the files with
+    /// no applier between its tantivy commit and its `IndexApplied`.
+    gate: std::sync::RwLock<()>,
 }
 
 fn err(error: impl std::fmt::Display) -> String {
@@ -165,7 +169,49 @@ impl TextIndexes {
         Self {
             store,
             open: Mutex::new(HashMap::new()),
+            gate: std::sync::RwLock::new(()),
         }
+    }
+
+    /// Run `f` with every text index's files at rest: no apply, merge or
+    /// removal runs until it returns. Each apply commits tantivy and then its
+    /// `IndexApplied` while holding the gate, so the files match the store
+    /// at any commit taken inside `f`.
+    pub fn paused<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _gate = self
+            .gate
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        f()
+    }
+
+    /// Whether the files of text index `id` are gone (a restore from a base
+    /// that did not carry them, or a deleted directory): its documents must
+    /// be rebuilt. Always `false` for an in-memory store.
+    #[must_use]
+    pub fn lost(&self, tenant: TenantId, id: u32) -> bool {
+        self.dir(tenant, id)
+            .is_some_and(|dir| !dir.join("meta.json").exists())
+    }
+
+    /// Create an empty text index `id` (its files included), so that
+    /// [`Self::lost`] holds no more once the index rebuilds.
+    ///
+    /// # Errors
+    /// Returns an error if the index cannot be created.
+    pub fn create_empty(&self, tenant: TenantId, id: u32) -> Result<(), String> {
+        let _gate = self.gate.read().map_err(|_| "text index gate poisoned")?;
+        if let Some(dir) = self.dir(tenant, id) {
+            // Leftover files without a `meta.json` are no index.
+            if dir.exists() {
+                std::fs::remove_dir_all(&dir).map_err(err)?;
+            }
+        }
+        self.open
+            .lock()
+            .map_err(|_| "text index cache poisoned")?
+            .remove(&(tenant, id));
+        self.open_index(tenant, id).map(drop)
     }
 
     /// Directory of one text index, for persistent stores.
@@ -241,6 +287,7 @@ impl TextIndexes {
     /// # Errors
     /// Returns an error if the directory cannot be removed.
     pub fn remove(&self, tenant: TenantId, id: u32) -> Result<(), String> {
+        let _gate = self.gate.read().map_err(|_| "text index gate poisoned")?;
         self.open
             .lock()
             .map_err(|_| "text index cache poisoned")?
@@ -256,6 +303,7 @@ impl TextIndexes {
     /// # Errors
     /// Returns an error if the tenant's directory cannot be removed.
     pub fn remove_tenant(&self, tenant: TenantId) -> Result<(), String> {
+        let _gate = self.gate.read().map_err(|_| "text index gate poisoned")?;
         self.open
             .lock()
             .map_err(|_| "text index cache poisoned")?
@@ -305,6 +353,8 @@ impl TextIndexes {
         settle_merges: bool,
     ) -> Result<usize, String> {
         let tenant = lmpg.tenant;
+        // Held through the tantivy commit and `IndexApplied` (see `paused`).
+        let _gate = self.gate.read().map_err(|_| "text index gate poisoned")?;
         let opened = self.open_index(tenant, index)?;
         let _single = opened.apply.lock().map_err(|_| "text applier poisoned")?;
         let snap = lmpg.store.read_view().map_err(err)?;

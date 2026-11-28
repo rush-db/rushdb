@@ -83,6 +83,15 @@ pub(crate) fn expand(
             kind,
         } => define(t, name, label, property, *kind, txn),
         Mutation::IndexBackfill { id, through } => backfill(t, ci, *id, *through, txn),
+        Mutation::RebuildIndex { id } => {
+            let mut def = def_by_id(txn, t, *id)?;
+            if !def.kind.applied() || matches!(def.state, IndexState::Dropping { .. }) {
+                return Err(builder(format!("index {} cannot be rebuilt", def.name)));
+            }
+            def.state = IndexState::Building { cursor: 0 };
+            txn.put(k::index_def_key(t, *id), encode_def(&def));
+            Ok(())
+        }
         Mutation::DropIndex { name } => {
             let id = id_by_name(txn, t, name)?
                 .ok_or_else(|| builder(format!("index {name} does not exist")))?;
@@ -873,6 +882,17 @@ pub enum IndexStep {
 }
 
 impl crate::Lmpg {
+    /// Build index `id` again from its first record (its documents outside
+    /// the store are gone): it is `Building` until the builder has covered
+    /// every record again.
+    ///
+    /// # Errors
+    /// Returns [`crate::LmpgError`] when the index is not one with documents
+    /// outside the store, is being dropped, or the commit fails.
+    pub fn rebuild_index(&self, id: u32) -> crate::LmpgResult<()> {
+        self.index_commit(Mutation::RebuildIndex { id })
+    }
+
     fn index_commit(&self, mutation: Mutation) -> crate::LmpgResult<()> {
         let tenant = self.tenant;
         crate::run_mutation(self, None, move |ci, _txn| {

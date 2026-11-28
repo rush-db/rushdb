@@ -241,8 +241,9 @@ impl Node {
 
     /// Offline physical base backup into `out_dir`: the caller owns the
     /// store exclusively (no server running). Opening the store replays the
-    /// WAL into the store file, so the copy holds every commit even after an
-    /// unclean stop.
+    /// WAL, and a checkpoint writes every replayed commit into the store
+    /// file before the copy, so the copy holds every commit even after an
+    /// unclean stop (the WAL itself is not part of the base).
     ///
     /// # Errors
     /// Returns a message when the node has no data directory, or the copy or
@@ -254,8 +255,12 @@ impl Node {
         let Some(data_dir) = self.data_dir.clone() else {
             return Err("base backup requires a data directory".into());
         };
-        let ci = self.committed_version();
-        let manifest = crate::archive::backup_base(&data_dir, out_dir, ci)?;
+        // A commit replayed from the WAL at open may not be in the store
+        // file yet; the base would claim it without holding it.
+        self.checkpoint()?;
+        let manifest = self.text.paused(|| {
+            crate::archive::backup_base(&data_dir, out_dir, self.committed_version())
+        })?;
         // The base artifact is fully published before acknowledging its
         // coverage. Persisting this marker earlier would create a new commit
         // and could make the copied store no longer match the advertised
@@ -285,7 +290,11 @@ impl Node {
         let Some(data_dir) = self.data_dir.clone() else {
             return Err("online base backup requires a data directory".into());
         };
-        let manifest = crate::archive::backup_base_online(&self.store, &data_dir, out_dir)?;
+        // The text indexes are copied with the store files, while no applier
+        // is between its tantivy commit and its `IndexApplied`.
+        let manifest = self.text.paused(|| {
+            crate::archive::backup_base_online(&self.store, &data_dir, out_dir)
+        })?;
         // Registered once the copy is published. While the copy ran,
         // publication (and so every checkpoint and WAL truncation) waited.
         self.acknowledge_retention_consumer("backup", manifest.commit_index)

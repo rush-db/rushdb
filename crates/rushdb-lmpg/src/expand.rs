@@ -542,6 +542,7 @@ pub fn expand_commit(ci: u64, batch: &CommitBatch, txn: &mut Txn) -> Result<(), 
                 }
             }
             Mutation::DefineIndex { .. }
+            | Mutation::RebuildIndex { .. }
             | Mutation::IndexBackfill { .. }
             | Mutation::DropIndex { .. }
             | Mutation::IndexDrop { .. }

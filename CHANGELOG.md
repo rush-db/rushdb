@@ -14,9 +14,10 @@ in [`docs/manual/operations/upgrading-from-2x.md`](docs/manual/operations/upgrad
   new WAL records are written in framing 3. Earlier WAL records and logs in
   command format 1 are still read. A store opened by 3.0.16, its WAL, and a
   base backup taken by 3.0.16 are refused by earlier releases: take a base
-  backup before upgrading if you may need to roll back, and roll back by
-  restoring it with the earlier binary. Followers must run 3.0.16 before
-  their leader does.
+  backup before upgrading if you may need to roll back (with 3.0.15, after
+  starting and stopping the server cleanly), and roll back by restoring it
+  with the earlier binary, then dropping and declaring the text indexes
+  again. Followers must run 3.0.16 before their leader does.
   - The WAL logs each vector once: a vector the commit's operations already
     store is left out of the logged command and put back from them when the
     record is read, so a vector load writes about half as much WAL.
@@ -27,6 +28,20 @@ in [`docs/manual/operations/upgrading-from-2x.md`](docs/manual/operations/upgrad
     a restart and on a follower that takes over, and an online compaction
     is no longer given up when an abort or a sweep lands. The commit index
     can therefore advance by more than a client's own commits.
+
+### Fixed
+
+- **A base backup did not include the text indexes** (since 3.0.0). After
+  a restore, text search answered nothing and never recovered. A base now
+  carries them, and a text index whose files are missing (a base taken
+  before 3.0.16) rebuilds on its own at the first start, reporting
+  `building` until it is done.
+- **An offline base backup taken right after an unclean stop could miss
+  the newest commits** (since 3.0.0) while naming them in its manifest. The
+  backup now writes every commit replayed from the WAL into the store file
+  before copying it.
+- **The retry-receipt sweep reached one shard only** with the experimental
+  `shard-count` above 1; receipts on the other shards were never removed.
 
 ## 3.0.15 — 2026-11-24
 

@@ -1625,3 +1625,7 @@ pub(crate) mod node_read_tests;
 #[cfg(test)]
 #[path = "node/transaction_reaper_tests.rs"]
 mod transaction_reaper_tests;
+
+#[cfg(test)]
+#[path = "node/backup_tests.rs"]
+mod backup_tests;

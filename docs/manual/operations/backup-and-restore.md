@@ -88,9 +88,10 @@ curl -s -X POST -H "Authorization: Bearer $RUSHDB_TOKEN" \
 {"commitIndex":182344,"files":3}
 ```
 
-The store files are copied while quiescent at a durable commit: reads
-continue, and commits wait until the copy finishes (roughly the time to copy
-the store files). A target that already exists is refused with 409.
+The store files and the text indexes are copied while quiescent at a
+durable commit: reads continue, and commits and text index updates wait
+until the copy finishes (roughly the time to copy the store files and the
+`text/` directory). A target that already exists is refused with 409.
 
 Or take it offline: stop the server, run the backup with the same data
 directory and archive settings, and start the server again:
@@ -109,9 +110,14 @@ backup-base: 3 file(s) at commit index 182344 -> `/srv/rushdb-backups/base-2026-
 
 - The target directory must not exist. The backup is staged in a temporary
   directory and renamed into place only when complete.
-- It contains `base/` (the store files, layout manifest, and `config.yml`)
-  and `manifest.json` (format version, commit index, and each file's size
-  and CRC32).
+- It contains `base/` (the store files, layout manifest, `config.yml`, and
+  the text indexes under `text/`) and `manifest.json` (format version,
+  commit index, and each file's size and CRC32).
+- A base taken before 3.0.16 has no `text/`. Restored on 3.0.16, each text
+  index that held documents rebuilds on its own at the first start: it
+  reports `building` until every record is indexed again, then answers as
+  before. Restored on 3.0.15 or earlier, drop and declare the text indexes
+  again; until then they answer nothing.
 - Passing `--wal-archive-dir` registers the base in the archive's
   `bases.json`, which archive retention needs to keep the right segments.
 - Taking a base registers a `backup` retention consumer at its commit index,
@@ -119,8 +125,11 @@ backup-base: 3 file(s) at commit index 182344 -> `/srv/rushdb-backups/base-2026-
   (`retention-consumer-lease-seconds`, default 24 h) expires, within the
   hard caps.
 
-Opening the store replays the WAL into the store file, so an offline base
-holds every commit even after an unclean stop.
+Opening the store replays the WAL, and the backup writes every replayed
+commit into the store file before copying it, so an offline base holds
+every commit even after an unclean stop. (Before 3.0.16 it could miss the
+newest ones: with an earlier release, start and stop the server cleanly
+before an offline backup.)
 
 ### 3. Verify a base backup
 

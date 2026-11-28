@@ -2009,8 +2009,7 @@ impl Store {
         }
         self.next_commit_index
             .store(commit_index + 1, Ordering::SeqCst);
-        let shard =
-            resources::physical_shard_for(Some(&batch.tenant), self.resource_config.shard_count);
+        let shard = self.commit_shard(batch);
         self.enqueue_and_publish(commit_index, shard, ops, command_payload)?;
         Ok(commit_index)
     }

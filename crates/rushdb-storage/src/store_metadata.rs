@@ -38,7 +38,7 @@ impl Store {
         payload: Option<&[u8]>,
     ) -> Result<(), StorageError> {
         if batch.is_store_metadata() {
-            return Self::expand_store_metadata(batch, txn);
+            return self.expand_store_metadata(batch, txn);
         }
         let expander = self.health.guard(self.expander.read())?.clone();
         let Some(expand) = expander.as_ref() else {
@@ -51,7 +51,11 @@ impl Store {
 
     /// The rows of a batch of store metadata. They depend only on the
     /// batch and the state `txn` reads, never on this node's clock.
-    fn expand_store_metadata(batch: &CommitBatch, txn: &mut Txn<'_>) -> Result<(), StorageError> {
+    fn expand_store_metadata(
+        &self,
+        batch: &CommitBatch,
+        txn: &mut Txn<'_>,
+    ) -> Result<(), StorageError> {
         if batch.command_version < STORE_METADATA_COMMAND_VERSION {
             return Err(StorageError::UnsupportedCommandVersion(
                 batch.command_version,
@@ -72,13 +76,10 @@ impl Store {
                 Mutation::SweepReceipts {
                     cutoff_ms,
                     max_keys,
+                    shard,
                 } => {
-                    let end = receipt::expiry_key(*cutoff_ms, Uuid::nil());
                     let limit = usize::try_from(*max_keys).unwrap_or(usize::MAX);
-                    for key in txn.keys_prefix_limited(receipt::RECEIPT_EXP_PREFIX, limit)? {
-                        if key >= end {
-                            break;
-                        }
+                    for key in self.expired_receipt_rows(*shard, *cutoff_ms, limit)? {
                         let (created_ms, commit_key) = receipt::expiry_commit_key(&key)?;
                         let receipt_key = receipt::receipt_key(commit_key);
                         // A commit key reused after expiry has a newer
@@ -100,6 +101,51 @@ impl Store {
             }
         }
         Ok(())
+    }
+
+    /// The expiry index rows of physical shard `shard` created before
+    /// `cutoff_ms`, oldest first, at most `limit`. Receipts live in the shard
+    /// of the commit that wrote them, and a sweep's purge applies to its own
+    /// shard only, so each shard is swept by a commit of its own. A receipt
+    /// still in the pending overlay was created after any cutoff, so the
+    /// shard's published state is enough.
+    pub(crate) fn expired_receipt_rows(
+        &self,
+        shard: u32,
+        cutoff_ms: u64,
+        limit: usize,
+    ) -> Result<Vec<Vec<u8>>, StorageError> {
+        let Some(backend) = self.backend(shard as usize) else {
+            return Ok(Vec::new());
+        };
+        let view = self.shard_read_view(shard as usize, backend.as_ref())?;
+        let rows = view
+            .current_range(
+                receipt::RECEIPT_EXP_PREFIX,
+                &receipt::expiry_key(cutoff_ms, Uuid::nil()),
+                crate::ReadLimits::default(),
+                crate::ScanProjection::Keys,
+            )?
+            .take(limit)
+            .map(|row| row.map(|(key, _)| key))
+            .collect();
+        rows
+    }
+
+    /// The physical shard a commit of `batch` belongs to: a receipt sweep
+    /// belongs to the shard it sweeps, any other commit to its tenant's.
+    pub(crate) fn commit_shard(&self, batch: &CommitBatch) -> usize {
+        batch
+            .mutations
+            .iter()
+            .find_map(|mutation| match mutation {
+                Mutation::SweepReceipts { shard, .. } => Some(*shard as usize),
+                _ => None,
+            })
+            .filter(|shard| *shard < self.resource_config.shard_count)
+            .unwrap_or_else(|| {
+                resources::physical_shard_for(Some(&batch.tenant), self.resource_config.shard_count)
+            })
     }
 
     /// Commit `mutations` (store metadata) as one commit at the next commit
@@ -160,8 +206,7 @@ impl Store {
         let journal = wal_journal::encode(&batch, &ops);
         // Admission is held, so no other local writer moved the counter.
         self.next_commit_index.store(ci + 1, Ordering::SeqCst);
-        let shard =
-            resources::physical_shard_for(Some(&batch.tenant), self.resource_config.shard_count);
+        let shard = self.commit_shard(&batch);
         self.enqueue_and_publish_prepared(ci, shard, ops, journal, None, Some(admission), None)
     }
 

@@ -769,7 +769,9 @@ fn sort_key(m: &Mutation) -> String {
         Mutation::DefineIndex { name, .. } | Mutation::DropIndex { name } => {
             format!("z|index|{name}")
         }
-        Mutation::IndexBackfill { id, .. } | Mutation::IndexDrop { id, .. } => {
+        Mutation::IndexBackfill { id, .. }
+        | Mutation::IndexDrop { id, .. }
+        | Mutation::RebuildIndex { id } => {
             format!("z|index|{id:010}")
         }
         Mutation::IndexApplied { index, .. } => format!("z|index-applied|{index:010}"),

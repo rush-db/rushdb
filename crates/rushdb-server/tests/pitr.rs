@@ -367,3 +367,72 @@ fn operators_can_take_a_base_backup_of_a_running_server() {
     drop(restored_node);
     let _ = std::fs::remove_dir_all(root);
 }
+
+fn execute(node: &Node, operation: serde_json::Value) -> serde_json::Value {
+    let request: rushdb_protocol::RequestEnvelope =
+        serde_json::from_value(json!({ "protocolVersion": 1, "operation": operation })).unwrap();
+    let response = rushdb_server::protocol::ProtocolExecutor::new(node, None)
+        .execute(request)
+        .unwrap();
+    serde_json::to_value(response).unwrap()["response"].clone()
+}
+
+fn text_hits(node: &Node) -> serde_json::Value {
+    execute(
+        node,
+        json!({"kind": "query", "query": {"kind": "text", "index": "docs", "query": "quick", "limit": 100}}),
+    )["total"]
+        .clone()
+}
+
+/// A base backup carries the text indexes, so a restored store answers text
+/// search as its source did; one whose text files are gone (a base taken
+/// before 3.0.16) rebuilds them.
+#[test]
+fn a_restored_base_answers_text_search_and_a_lost_text_index_rebuilds() {
+    let root = rushdb_storage::TempPath::dir("pitr-text");
+    let data = root.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let node = Node::bootstrap(&mut config(&data)).unwrap();
+    execute(
+        &node,
+        json!({"kind": "index", "index": {"kind": "create", "definition":
+            {"name": "docs", "label": "Doc", "property": "*", "kind": "text",
+             "consistency": "immediate"}}}),
+    );
+    for n in 0..5 {
+        node.scope()
+            .create_record("Doc", &json!({ "body": format!("quick note {n}") }), &[], &json!({}))
+            .unwrap();
+    }
+    while node.step_index_builds(std::time::Duration::from_secs(5)) > 0 {}
+    assert_eq!(text_hits(&node), json!(5));
+    let base = root.join("base");
+    let manifest = node.backup_base_online(&base).unwrap();
+    assert!(
+        manifest.files.iter().any(|file| file.name.starts_with("text/")),
+        "the base carries the text index: {:?}",
+        manifest.files.iter().map(|file| &file.name).collect::<Vec<_>>()
+    );
+    assert_eq!(archive::verify_base(&base).unwrap(), manifest.commit_index);
+    drop(node);
+
+    let restored = root.join("restored");
+    archive::restore_base_into(&base, &restored).unwrap();
+    let restored_node = Node::bootstrap(&mut config(&restored)).unwrap();
+    assert_eq!(text_hits(&restored_node), json!(5), "answers without a rebuild");
+    drop(restored_node);
+
+    let lost = root.join("lost");
+    archive::restore_base_into(&base, &lost).unwrap();
+    std::fs::remove_dir_all(lost.join("text")).unwrap();
+    let lost_node = Node::bootstrap(&mut config(&lost)).unwrap();
+    let before = lost_node.committed_version();
+    while lost_node.step_index_builds(std::time::Duration::from_secs(5)) > 0 {}
+    assert!(lost_node.committed_version() > before, "the index was rebuilt");
+    assert_eq!(text_hits(&lost_node), json!(5), "the rebuilt index answers");
+    // Rebuilt once: its files are back, so the builder has nothing to do.
+    assert_eq!(lost_node.step_index_builds(std::time::Duration::from_secs(5)), 0);
+    drop(lost_node);
+    std::fs::remove_dir_all(root).ok();
+}

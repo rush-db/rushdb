@@ -12,7 +12,8 @@ use crate::occurrence::{EmbeddingBinding, EmbeddingSpaceInfo, OccurrenceRow};
 ///
 /// 2 adds the store-metadata mutations ([`Mutation::RecordAbortedOutcome`],
 /// [`Mutation::SweepReceipts`]): from 3.0.16 an aborted outcome and a
-/// receipt sweep are commits of their own, replicated like any other.
+/// receipt sweep are commits of their own, replicated like any other. It
+/// also adds [`Mutation::RebuildIndex`].
 pub const COMMAND_VERSION: u32 = 2;
 
 /// Oldest command format the expander still accepts: logs written before
@@ -395,15 +396,25 @@ pub enum Mutation {
         created_ms: u64,
     },
     /// Store metadata (command format 2): remove up to `max_keys` receipts
-    /// created before `cutoff_ms`, oldest first, with their expiry index
-    /// rows. Each node removes the receipts it holds, so the op-sets of
-    /// nodes whose receipt clocks differ may differ too. Written by the store
-    /// itself, in a batch of store metadata only.
+    /// of physical shard `shard` created before `cutoff_ms`, oldest first,
+    /// with their expiry index rows; the commit belongs to that shard. Each
+    /// node removes the receipts it holds, so the op-sets of nodes whose
+    /// receipt clocks differ may differ too. Written by the store itself, in
+    /// a batch of store metadata only.
     SweepReceipts {
         /// Receipts created strictly before this time (unix ms) go.
         cutoff_ms: u64,
         /// Largest number of expiry index rows removed by this commit.
         max_keys: u64,
+        /// The physical shard whose receipts go (0 with one shard).
+        shard: u32,
+    },
+    /// (Command format 2.) Build index `id` again from its first record:
+    /// the documents it keeps outside the store (a text index's files) are
+    /// gone, as after a restore from a base that did not carry them.
+    RebuildIndex {
+        /// Index id.
+        id: u32,
     },
 }
 
