@@ -1065,8 +1065,8 @@ impl Store {
         {
             hook();
         }
-        // One writer-admission protocol for the whole commit: discovery,
-        // validation, expansion, CI reservation, publication and ack. Without
+        // One writer-admission protocol from discovery to enqueue: discovery,
+        // validation, expansion, CI reservation and enqueue. Without
         // it, two transactions can validate against the same published
         // watermark and both reserve, missing interleaved write/read conflicts
         // (a lost update). A replicator owns ordering, so admission is skipped
@@ -1289,12 +1289,12 @@ impl Store {
         self.observe_phase(CommitPhase::TxExpand, expand_started);
         let command_payload = crate::wal_journal::encode(&batch, &ops);
         self.reject_oversized_commit(&ops, command_payload.len())?;
-        // Expansion succeeded: reserve the slot. Admission is held until this
-        // function returns, so the prospective `ci` is still current.
+        // Expansion succeeded: reserve the slot under admission, which the
+        // enqueue then releases before the durable wait, as `commit_sharded`.
         self.next_commit_index.store(ci + 1, Ordering::SeqCst);
         let shard =
             resources::physical_shard_for(Some(&batch.tenant), self.resource_config.shard_count);
-        self.enqueue_and_publish(ci, shard, ops, command_payload)?;
+        self.enqueue_and_publish_prepared(ci, shard, ops, command_payload, None, admission, None)?;
         Ok(ci)
     }
 }
