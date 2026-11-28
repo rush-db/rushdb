@@ -78,6 +78,9 @@ and durability, with one one-way storage change.
 - **`vector-graph-scalar`** (`i8` or `f16`, default `i8`): the scalar new
   ANN segments are built with. A segment keeps the scalar it was built
   with, so changing it affects new segments only.
+- **`annLifecycle.graphScalars`** in a vector index's stats: its resident
+  graph segments counted by scalar, such as `{"f16": 2, "i8": 5}`, or null
+  while the index is not resident.
 - **`derive-ahead`** (`on`/`off`, default `off`): a commit waiting behind
   another commit's publication derives its own derived rows meanwhile.
 
@@ -96,6 +99,20 @@ and durability, with one one-way storage change.
 
 ### Fixed
 
+- **Light tenants' requests queued behind a bulk load.** A write held its
+  scheduler worker and its phase-memory token, and a transaction also held
+  writer admission, while it waited for its commit to become durable, so a
+  bulk load's waiting writes filled the pool and other tenants' requests
+  waited behind them. A waiting write now lends its worker slot to the
+  next queued request (a spare thread is started when none is free, and
+  retires after ten idle seconds), a transaction releases admission when
+  its commit is enqueued, as a single write already did, and a request's
+  phase-memory token is returned when its commit starts the durable wait.
+  A commit expanded behind other tenants' staged commits no longer derives
+  those tenants' rows. In a local measurement with a bulk load beside
+  light tenants, the light requests' 99th percentile fell by about a
+  quarter and their median by more than half, and the load did not slow
+  down.
 - **A follower could silently miss records of its leader** (since 3.0.0).
   A follower's own background work (the text and structural index
   appliers, the index builder, embedding-slot reclamation and retention
