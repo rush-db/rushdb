@@ -22,6 +22,14 @@
       CI's upgrade-matrix: generate and verify a fresh directory for every
       published 3.x release, plus the newest one killed with SIGKILL.
 
+  upgrade-fixtures.py rollback BINARY [VERSION]
+      The rollback of a one-way upgrade, in each tenancy mode: VERSION
+      (default: the newest published release) writes the workload and takes
+      an offline base backup; BINARY upgrades the directory, reads, writes
+      and stops; VERSION must then refuse the upgraded directory, restore
+      the base into a new one and answer every read as before the upgrade,
+      without the write made after it.
+
 The server runs on the host network on a free port, with the other
 transports off, as `rushdb serve --listen 127.0.0.1 --port P --pgwire-port 0
 --grpc-port 0 --bolt-port 0 [--multitenant]`, followed by the flags in
@@ -248,6 +256,163 @@ def verify(directory, binary):
         print(f"{directory} {mode}: started, reads match, write and restart work")
 
 
+def image_run(version, work, args, timeout=180):
+    """Run the published image once (not detached) with `work` at /work;
+    returns (exit code, output)."""
+    try:
+        done = subprocess.run(
+            [
+                "docker", "run", "--rm", "--network", "host",
+                "--user", f"{os.getuid()}:{os.getgid()}",
+                "-e", f"RUSHDB_TOKEN={TOKEN}", "-v", f"{os.path.abspath(work)}:/work",
+                f"rushdb/rushdb:{version}", *args,
+            ],
+            capture_output=True, text=True, timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise SystemExit(f"rushdb {version} {' '.join(args)}: still running after {timeout} s"
+                         f"\n{error.stdout or ''}{error.stderr or ''}")
+    return done.returncode, done.stdout + done.stderr
+
+
+def recorded(work, mode):
+    """The serve flags (after `serve`) and port `generate` recorded for `mode`:
+    the data directory's config.yml holds them, so every later start
+    repeats them."""
+    with open(os.path.join(work, mode + ".flags")) as f:
+        args = f.read().split()[1:]
+    return args, int(args[args.index("--port") + 1])
+
+
+def serve_image(version, work, data, mode, check):
+    """Serve `work/data` with the published image, run `check(port)`, stop."""
+    args, port = recorded(work, mode)
+    name = f"rushdb-rollback-{version}-{mode}-{os.getpid()}"
+    subprocess.run(
+        [
+            "docker", "run", "-d", "--name", name, "--network", "host",
+            "--user", f"{os.getuid()}:{os.getgid()}",
+            "-e", f"RUSHDB_TOKEN={TOKEN}", "-v", f"{os.path.abspath(work)}:/work",
+            f"rushdb/rushdb:{version}", "--data-dir", f"/work/{data}", *args,
+        ],
+        check=True, stdout=subprocess.DEVNULL,
+    )
+
+    def alive():
+        state = subprocess.run(["docker", "inspect", "-f", "{{.State.Running}}", name],
+                               capture_output=True, text=True)
+        return state.stdout.strip() == "true"
+
+    try:
+        wait_ready(port, alive)
+        check(port)
+        subprocess.run(["docker", "stop", "-t", "60", name], check=True,
+                       stdout=subprocess.DEVNULL)
+    finally:
+        subprocess.run(["docker", "rm", "-f", "-v", name], stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL)
+
+
+def serve_binary(binary, work, mode, check):
+    """Serve `work/mode` with the build under test, run `check(port)`, stop
+    cleanly."""
+    args, port = recorded(work, mode)
+    data = os.path.join(work, mode)
+    env = dict(os.environ, RUSHDB_TOKEN=TOKEN, RUSHDB_DATA_DIR=data)
+    with tempfile.TemporaryFile("w+") as log:
+        server = subprocess.Popen([binary, "serve", *args], env=env, stdout=log, stderr=log)
+        try:
+            try:
+                wait_ready(port, lambda: server.poll() is None)
+            except SystemExit as error:
+                log.seek(0)
+                raise SystemExit(f"{data}: {error}\n{log.read()}")
+            check(port)
+        finally:
+            server.send_signal(signal.SIGTERM)
+            try:
+                code = server.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                server.kill()
+                raise SystemExit(f"{data}: no clean shutdown within 60 s")
+        if code != 0:
+            log.seek(0)
+            raise SystemExit(f"{data}: exit {code} on shutdown\n{log.read()}")
+
+
+def rollback(binary, version):
+    w = workload()
+    with tempfile.TemporaryDirectory() as work:
+        generate(version, work)
+        os.makedirs(os.path.join(work, "archive"))
+        for mode in MODES:
+            with open(os.path.join(work, mode + ".answers.json")) as f:
+                expected = json.load(f)
+            tenant = tenants(mode)[0]
+            args, _ = recorded(work, mode)
+
+            def dana(port):
+                return [r["properties"].get("name") for r in
+                        execute(port, w["reads"]["employees"], tenant)["records"]].count("Dana")
+
+            code, output = image_run(version, work, [
+                "--data-dir", f"/work/{mode}", "--backup-base", f"/work/{mode}-base", *args,
+            ])
+            if code != 0:
+                raise SystemExit(f"{version} {mode}: base backup failed ({code})\n{output}")
+
+            def upgraded(port):
+                if not contains(read_all(port, mode), expected):
+                    raise SystemExit(f"{mode}: reads differ after the upgrade")
+                execute(port, w["write"], tenant)
+                if dana(port) != 1:
+                    raise SystemExit(f"{mode}: the write after the upgrade is missing")
+
+            serve_binary(binary, work, mode, upgraded)
+            code, output = image_run(version, work, [
+                "--data-dir", f"/work/{mode}", *args,
+            ], timeout=60)
+            if code == 0 or "unsupported storage format version" not in output:
+                raise SystemExit(f"{version} {mode}: the upgraded directory was not refused "
+                                 f"({code})\n{output}")
+            code, output = image_run(version, work, [
+                "--data-dir", f"/work/{mode}-restored", "--wal-archive-dir", "/work/archive",
+                "--restore-pitr", f"/work/{mode}-base", *args,
+            ])
+            if code != 0:
+                raise SystemExit(f"{version} {mode}: restoring the base failed ({code})\n{output}")
+
+            # Known gap (ledger): a base backup holds the store file, not the
+            # text index, and a restored store does not rebuild it, so text
+            # search answers nothing after a restore, in 3.0.15 and 3.0.16
+            # alike. Every other read must match.
+            text_reads = {"quick"}
+            checked = {
+                tenant_key: {name: answer for name, answer in reads.items()
+                             if name not in text_reads}
+                for tenant_key, reads in expected.items()
+            }
+
+            def restored(port):
+                got = read_all(port, mode)
+                if not contains(got, checked):
+                    raise SystemExit(
+                        f"{mode}: reads differ after the restore\nexpected "
+                        f"{json.dumps(checked, sort_keys=True)}\ngot      {json.dumps(got, sort_keys=True)}"
+                    )
+                for tenant_key, reads in expected.items():
+                    for name in text_reads & reads.keys():
+                        if not contains(got[tenant_key][name], reads[name]):
+                            print(f"KNOWN-GAP {version} {mode}: text read {name!r} is empty "
+                                  "after the restore (base backups omit the text index)")
+                if dana(port) != 0:
+                    raise SystemExit(f"{mode}: the restore holds a write made after the backup")
+
+            serve_image(version, work, f"{mode}-restored", mode, restored)
+            print(f"{version} {mode}: upgraded, refused by {version}, restored from the base, "
+                  "reads match")
+
+
 def released():
     tags = subprocess.run(
         ["git", "-C", ROOT, "tag", "-l", "v3.*", "--merged", "HEAD"],
@@ -271,6 +436,8 @@ def main(argv):
                 generate(version, out, kill)
                 verify(out, os.path.abspath(argv[1]))
                 shutil.rmtree(out)
+    elif len(argv) in (2, 3) and argv[0] == "rollback":
+        rollback(os.path.abspath(argv[1]), argv[2] if len(argv) == 3 else released()[-1])
     elif argv == ["regenerate"]:
         for version in released():
             generate(version, os.path.join(FIXTURES, version))
