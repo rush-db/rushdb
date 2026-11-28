@@ -45,10 +45,13 @@ pub fn decode(bytes: &[u8]) -> Result<CommitBatch, CommandCodecError> {
     if !rest.is_empty() {
         return Err(CommandCodecError(format!("{} trailing bytes", rest.len())));
     }
-    if batch.command_version != crate::command::COMMAND_VERSION {
+    // Logs written by earlier releases still decode: a WAL a 3.0.15 store
+    // left behind replays on its first start here.
+    if !crate::command::command_version_supported(batch.command_version) {
         return Err(CommandCodecError(format!(
-            "command version {} (expected {})",
+            "command version {} (expected {}..={})",
             batch.command_version,
+            crate::command::OLDEST_COMMAND_VERSION,
             crate::command::COMMAND_VERSION
         )));
     }
@@ -172,9 +175,28 @@ mod tests {
     #[test]
     fn foreign_command_version_is_rejected() {
         let mut rng = Rng(7);
-        let mut stale = batch(&mut rng);
-        stale.command_version -= 1;
-        assert!(decode(&encode(&stale)).is_err());
+        let mut foreign = batch(&mut rng);
+        for version in [
+            crate::command::OLDEST_COMMAND_VERSION - 1,
+            crate::command::COMMAND_VERSION + 1,
+        ] {
+            foreign.command_version = version;
+            assert!(decode(&encode(&foreign)).is_err(), "version {version}");
+        }
+    }
+
+    #[test]
+    fn an_earlier_command_version_still_decodes() {
+        let mut rng = Rng(7);
+        let mut earlier = batch(&mut rng);
+        for version in crate::command::OLDEST_COMMAND_VERSION..crate::command::COMMAND_VERSION {
+            earlier.command_version = version;
+            assert_eq!(
+                decode(&encode(&earlier)).unwrap(),
+                earlier,
+                "version {version}"
+            );
+        }
     }
 
     #[test]
