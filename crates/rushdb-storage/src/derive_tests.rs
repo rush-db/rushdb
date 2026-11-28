@@ -355,18 +355,38 @@ fn a_derivation_ahead_whose_range_the_window_evicted_is_stale() {
 /// presence row while the group has a key (`presence/<group>`), and a
 /// refcount per distinct value (`dict/<group>/<value>`), each row dropped
 /// when it reaches zero: the shapes of the engine's derived families.
+/// Count, dictionary and presence families per tenant and group, keyed
+/// tenant first (`t1/base/a/000001` derives `t1/count/a`, `t1/dict/a/v1`
+/// and `t1/presence/a`), so each tenant is a derive scope.
 struct FamiliesDeriver;
 
+const FAMILIES: [&[u8]; 3] = [b"count/", b"dict/", b"presence/"];
+
+/// The tenant prefix of a families key (`t1/`).
+fn family_scope(key: &[u8]) -> Option<&[u8]> {
+    if key.first() != Some(&b't') {
+        return None;
+    }
+    let slash = key.iter().position(|byte| *byte == b'/')?;
+    Some(&key[..=slash])
+}
+
+/// The scope and group of a base key.
+fn family_group(key: &[u8]) -> Option<(&[u8], &[u8])> {
+    let scope = family_scope(key)?;
+    let rest = key[scope.len()..].strip_prefix(b"base/")?;
+    let end = rest.iter().position(|byte| *byte == b'/')?;
+    Some((scope, &rest[..end]))
+}
+
 fn family_rows(key: &[u8], value: Option<&[u8]>) -> Vec<Vec<u8>> {
-    let Some(group) = group_of(key) else {
+    let Some((scope, group)) = family_group(key) else {
         return Vec::new();
     };
     let mut rows = Vec::new();
-    if value.is_some() {
-        rows.push([b"count/", group].concat());
-    }
     if let Some(value) = value {
-        rows.push([b"dict/", group, b"/", value].concat());
+        rows.push([scope, b"count/", group].concat());
+        rows.push([scope, b"dict/", group, b"/", value].concat());
     }
     rows
 }
@@ -385,7 +405,7 @@ impl Deriver for FamiliesDeriver {
                 Op::Put(key, value) | Op::Set(key, value) => (key, Some(value.clone())),
                 Op::Del(key) | Op::Purge(key) => (key, None),
             };
-            if group_of(key).is_none() {
+            if family_group(key).is_none() {
                 continue;
             }
             let old = match seen.get(key) {
@@ -408,8 +428,9 @@ impl Deriver for FamiliesDeriver {
         let mut out = Vec::new();
         for (row, delta) in deltas.into_iter().filter(|(_, delta)| *delta != 0) {
             let now = read(&row)? + delta;
-            if let Some(group) = row.strip_prefix(b"count/") {
-                let presence = [b"presence/", group].concat();
+            let scope = family_scope(&row).unwrap_or_default();
+            if let Some(group) = row[scope.len()..].strip_prefix(b"count/") {
+                let presence = [scope, b"presence/", group].concat();
                 out.push(if now > 0 {
                     Op::Put(presence, vec![1])
                 } else {
@@ -426,15 +447,27 @@ impl Deriver for FamiliesDeriver {
     }
 
     fn is_derived_key(&self, key: &[u8]) -> bool {
-        [b"count/".as_slice(), b"dict/", b"presence/"]
-            .iter()
-            .any(|family| key.starts_with(family))
+        family_scope(key).is_some_and(|scope| {
+            FAMILIES
+                .iter()
+                .any(|family| key[scope.len()..].starts_with(family))
+        })
     }
 
     fn prefix_reaches_derived(&self, prefix: &[u8]) -> bool {
-        [b"count/".as_slice(), b"dict/", b"presence/"]
-            .iter()
-            .any(|family| family.starts_with(prefix) || prefix.starts_with(family))
+        match family_scope(prefix) {
+            Some(scope) => {
+                let rest = &prefix[scope.len()..];
+                FAMILIES
+                    .iter()
+                    .any(|family| family.starts_with(rest) || rest.starts_with(family))
+            }
+            None => prefix.is_empty() || prefix[0] == b't',
+        }
+    }
+
+    fn derive_scope<'k>(&self, key: &'k [u8]) -> Option<&'k [u8]> {
+        family_scope(key)
     }
 }
 
@@ -461,25 +494,65 @@ fn valued_batch(commit_key: Uuid, tenant: TenantId, ops: &[(Vec<u8>, Option<u8>)
 }
 
 /// Every derived key the families workload can write.
-fn family_keys(groups: &[&str]) -> Vec<Vec<u8>> {
+fn family_keys(groups: &[(&str, &str)]) -> Vec<Vec<u8>> {
     let mut keys = Vec::new();
-    for group in groups {
-        keys.push(format!("count/{group}").into_bytes());
-        keys.push(format!("presence/{group}").into_bytes());
+    for (tenant, group) in groups {
+        keys.push(format!("{tenant}/count/{group}").into_bytes());
+        keys.push(format!("{tenant}/presence/{group}").into_bytes());
         for value in 0..4u8 {
-            keys.push(format!("dict/{group}/v{value}").into_bytes());
+            keys.push(format!("{tenant}/dict/{group}/v{value}").into_bytes());
         }
     }
     keys
 }
 
+fn family_key(tenant: &str, group: &str, id: usize) -> Vec<u8> {
+    format!("{tenant}/base/{group}/{id:06}").into_bytes()
+}
+
+/// One random commit of the families workload: mostly one tenant's group,
+/// sometimes two tenants at once (several derive scopes in one commit) or
+/// only store-wide keys (none).
+fn family_writes(
+    groups: &[(&str, &str)],
+    next: &mut impl FnMut(u64) -> u64,
+) -> (TenantId, Vec<(Vec<u8>, Option<u8>)>) {
+    let write = |key: Vec<u8>, next: &mut dyn FnMut(u64) -> u64| {
+        let value = (next(4) > 0).then(|| u8::try_from(next(4)).unwrap());
+        (key, value)
+    };
+    let kind = next(10);
+    if kind == 0 {
+        let key = format!("sys/receipt/{:06}", next(5)).into_bytes();
+        return (TenantId::from_ordinal(0), vec![write(key, next)]);
+    }
+    let group = usize::try_from(next(4)).unwrap();
+    let (tenant, name) = groups[group];
+    let mut writes: Vec<_> = (0..=next(6))
+        .map(|_| {
+            let id = usize::try_from(next(5)).unwrap();
+            write(family_key(tenant, name, id), next)
+        })
+        .collect();
+    if kind == 1 {
+        let (other, other_name) = groups[(group + 2) % groups.len()];
+        let id = usize::try_from(next(5)).unwrap();
+        writes.push(write(family_key(other, other_name, id), next));
+    }
+    let ordinal = tenant[1..].parse().unwrap();
+    (TenantId::from_ordinal(ordinal), writes)
+}
+
 /// The in-flight overlay keeps each commit's derived rows on its layer and
-/// reuses them across commands and bases. Under random commits of several
-/// tenants (new and repeated values, retypes, deletes, keys reappearing)
-/// every derived read through a fresh layered overlay must equal both the
+/// reuses them across commands and bases, deriving for a read under one
+/// tenant only the commits writing under that tenant. Under random commits
+/// of several tenants (new and repeated values, retypes, deletes, keys
+/// reappearing, commits writing two tenants or only store-wide keys) every
+/// derived read through a fresh layered overlay must equal both the
 /// derivation of all staged writes at once and the published state, for
-/// point reads and for ranges that span derived and base prefixes, with
-/// the layers shared between overlays at different bases.
+/// point reads and for ranges inside one tenant and across tenants and
+/// base prefixes, with the layers shared between overlays at different
+/// bases.
 #[test]
 fn layered_overlay_derives_each_commit_once_and_matches_the_published_state() {
     let dir = durable_dir("families");
@@ -491,25 +564,17 @@ fn layered_overlay_derives_each_commit_once_and_matches_the_published_state() {
     .unwrap();
     store.set_expander(put_expander());
     store.set_receipt_clock(Arc::new(|| 1_000));
-    let groups = ["t1-a", "t1-b", "t2-a", "t3-a"];
-    let tenant_of = |group: usize| TenantId::from_ordinal([1, 1, 2, 3][group]);
+    let groups = [("t1", "a"), ("t1", "b"), ("t2", "a"), ("t3", "a")];
     let derived_keys = family_keys(&groups);
 
     let mut state = 0x2545_F491_4F6C_DD1D_u64;
     let mut next = |bound: u64| xorshift_u64(&mut state) % bound;
-    let first = commit(&store, &[base_key("t1-a", 0)], &[]);
+    let first = commit(&store, &[family_key("t1", "a", 0)], &[]);
     let mut layers: Vec<Arc<overlay_view::CommitLayer>> = Vec::new();
-    for step in 0..120 {
-        let group = usize::try_from(next(4)).unwrap();
-        let writes: Vec<(Vec<u8>, Option<u8>)> = (0..=next(6))
-            .map(|_| {
-                let key = base_key(groups[group], usize::try_from(next(5)).unwrap());
-                let value = (next(4) > 0).then(|| u8::try_from(next(4)).unwrap());
-                (key, value)
-            })
-            .collect();
+    for step in 0..160 {
+        let (tenant, writes) = family_writes(&groups, &mut next);
         let commit_key = Uuid::new_v4();
-        let batch = valued_batch(commit_key, tenant_of(group), &writes);
+        let batch = valued_batch(commit_key, tenant, &writes);
         let ci = match store
             .commit(commit_key, |_, _| Ok((batch.clone(), ())))
             .expect("commit")
@@ -576,10 +641,12 @@ fn assert_same_derived_reads(
     derived_keys: &[Vec<u8>],
     context: &str,
 ) {
-    let ranges: [(&[u8], &[u8]); 4] = [
-        (b"base/", b"presence0"),
-        (b"count/", b"count0"),
-        (b"dict/t1-a/", b"dict/t2-a0"),
+    let ranges: [(&[u8], &[u8]); 6] = [
+        (b"t1/", b"t10"),
+        (b"t1/count/", b"t1/count0"),
+        (b"t1/dict/a/", b"t1/dict/b0"),
+        (b"t2/base/", b"t2/presence0"),
+        (b"t1/", b"t30"),
         (b"", b""),
     ];
     for key in derived_keys {
@@ -612,8 +679,8 @@ fn assert_same_derived_reads(
         }
     }
     assert_eq!(
-        layered.range_prefix(b"presence/").unwrap(),
-        published.range_prefix(b"presence/").unwrap(),
+        layered.range_prefix(b"t1/presence/").unwrap(),
+        published.range_prefix(b"t1/presence/").unwrap(),
         "{context}: presence prefix"
     );
 }

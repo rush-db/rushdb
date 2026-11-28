@@ -515,6 +515,11 @@ impl Deriver for LmpgDeriver {
         k::parse_tenant(key).is_some() && is_derived_family(key.get(TENANT_PREFIX_LEN).copied())
     }
 
+    /// A tenant's derived rows come from its own records and rows only.
+    fn derive_scope<'k>(&self, key: &'k [u8]) -> Option<&'k [u8]> {
+        k::parse_tenant(key).map(|_| &key[..TENANT_PREFIX_LEN])
+    }
+
     fn prefix_reaches_derived(&self, prefix: &[u8]) -> bool {
         match prefix.first() {
             None => true,

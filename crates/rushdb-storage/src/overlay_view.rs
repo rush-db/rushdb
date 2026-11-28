@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 use std::sync::Arc;
 
-use crate::derive::Layered;
+use crate::derive::DeriveRead;
 use crate::{Op, ReadCancellation, ReadView, ScanBounds, ScanProjection, StorageError};
 
 /// Derived rows by key (`None` = tombstone).
@@ -64,6 +64,20 @@ pub(crate) struct CommitLayer {
     /// [`OverlayView::layer_rows`]), so the rows are shared; a failed
     /// derivation is not kept.
     derived: std::sync::OnceLock<Arc<Rows>>,
+    /// The derive scopes this commit writes under, once an overlay asked.
+    scope: std::sync::OnceLock<LayerScope>,
+}
+
+/// The derive scopes ([`crate::derive::Deriver::derive_scope`]) a commit
+/// writes under.
+#[derive(Debug, PartialEq, Eq)]
+enum LayerScope {
+    /// None: it derives no rows.
+    Unscoped,
+    /// One.
+    One(Vec<u8>),
+    /// More than one.
+    Many,
 }
 
 impl CommitLayer {
@@ -83,6 +97,7 @@ impl CommitLayer {
             ops,
             order,
             derived: std::sync::OnceLock::new(),
+            scope: std::sync::OnceLock::new(),
         }
     }
 
@@ -116,6 +131,29 @@ impl CommitLayer {
             .binary_search_by(|at| op_entry(&self.ops[*at]).0.cmp(key))
             .ok()
             .map(|at| op_entry(&self.ops[self.order[at]]).1)
+    }
+
+    /// The derive scopes this commit writes under. A scope is a prefix of
+    /// the keys under it, so in key order they are contiguous: the first
+    /// and the last scoped key decide.
+    fn scope(&self, deriver: &dyn crate::derive::Deriver) -> &LayerScope {
+        self.scope.get_or_init(|| {
+            let scope = |at: usize| deriver.derive_scope(self.entry(at).0);
+            let first = (0..self.len()).find_map(scope);
+            let last = (0..self.len()).rev().find_map(scope);
+            match (first, last) {
+                (Some(first), Some(last)) if first == last => LayerScope::One(first.to_vec()),
+                (None, _) | (_, None) => LayerScope::Unscoped,
+                _ => LayerScope::Many,
+            }
+        })
+    }
+
+    /// Whether this commit writes a key starting with `prefix`.
+    fn writes_under(&self, prefix: &[u8]) -> bool {
+        self.range(Bound::Included(prefix), Bound::Unbounded)
+            .next()
+            .is_some_and(|(key, _)| key.starts_with(prefix))
     }
 
     /// Written keys in key order.
@@ -175,6 +213,99 @@ impl Derived {
     }
 }
 
+/// The state before a layer: the base, then each older layer's writes and
+/// derived rows, oldest first. Read through the layers, so deriving a new
+/// commit costs its own reads, not a copy of every pending commit's writes.
+struct Below<'a> {
+    base: &'a ReadView,
+    layers: &'a [&'a CommitLayer],
+    /// The derived rows of `layers`, one map each.
+    rows: &'a [Arc<Rows>],
+}
+
+impl Below<'_> {
+    /// `key`'s value in the newest layer that writes or derives it.
+    #[expect(
+        clippy::option_option,
+        reason = "not staged and staged as a tombstone are different answers"
+    )]
+    fn staged(&self, key: &[u8]) -> Option<Option<&[u8]>> {
+        self.layers
+            .iter()
+            .zip(self.rows)
+            .rev()
+            .find_map(|(layer, rows)| {
+                rows.get(key)
+                    .map(Option::as_deref)
+                    .or_else(|| layer.get(key))
+            })
+    }
+
+    /// `merged` (base rows) with every layer's writes, then its derived rows,
+    /// applied oldest first in `[start, end)`; tombstones remove rows.
+    fn overlay(
+        &self,
+        mut merged: BTreeMap<Vec<u8>, Vec<u8>>,
+        start: &[u8],
+        end: Bound<&[u8]>,
+    ) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let start = Bound::Included(start);
+        for (layer, rows) in self.layers.iter().zip(self.rows) {
+            let derived = rows
+                .range::<[u8], _>((start, end))
+                .map(|(key, value)| (key.as_slice(), value.as_deref()));
+            for (key, value) in layer.range(start, end).chain(derived) {
+                match value {
+                    Some(value) => {
+                        merged.insert(key.to_vec(), value.to_vec());
+                    }
+                    None => {
+                        merged.remove(key);
+                    }
+                }
+            }
+        }
+        merged.into_iter().collect()
+    }
+}
+
+impl DeriveRead for Below<'_> {
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
+        match self.staged(key) {
+            Some(value) => Ok(value.map(<[u8]>::to_vec)),
+            None => self.base.get(key),
+        }
+    }
+
+    fn value_len(&self, key: &[u8]) -> Result<Option<usize>, StorageError> {
+        match self.staged(key) {
+            Some(value) => Ok(value.map(<[u8]>::len)),
+            None => self.base.value_len(key),
+        }
+    }
+
+    fn range_prefix(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StorageError> {
+        let merged = self.base.range_prefix(prefix)?.into_iter().collect();
+        let upper = crate::prefix_range(prefix).1;
+        let end = if upper.is_empty() {
+            Bound::Unbounded
+        } else {
+            Bound::Excluded(upper.as_slice())
+        };
+        Ok(self.overlay(merged, prefix, end))
+    }
+
+    fn range(&self, start: &[u8], end: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StorageError> {
+        let merged = self.base.range(start, end)?.into_iter().collect();
+        let end = if end.is_empty() {
+            Bound::Unbounded
+        } else {
+            Bound::Excluded(end)
+        };
+        Ok(self.overlay(merged, start, end))
+    }
+}
+
 /// A pinned base snapshot plus uncommitted key overlays.
 ///
 /// `Clone` is cheap for the base and the commit layers (`Arc`) and copies
@@ -190,6 +321,9 @@ pub struct OverlayView {
     // read of a derived key and reset by every write, so a transaction's own
     // writes are visible to derived reads (T-5b for aggregates, DC12).
     derived: std::sync::OnceLock<Result<Arc<Derived>, StorageError>>,
+    /// Derived rows of the layers writing under one derive scope, by scope
+    /// ([`Self::scoped_rows`]); the layers are immutable, so never reset.
+    scoped: Arc<std::sync::Mutex<BTreeMap<Vec<u8>, Arc<Derived>>>>,
 }
 
 impl std::fmt::Debug for OverlayView {
@@ -217,6 +351,7 @@ impl OverlayView {
             layers: Vec::new(),
             buffer,
             derived: std::sync::OnceLock::new(),
+            scoped: Arc::default(),
         }
     }
 
@@ -303,6 +438,57 @@ impl OverlayView {
             .clone()
     }
 
+    /// Derived rows for a read under `prefix`: [`Self::scoped_rows`] when
+    /// they apply, else every staged write's ([`Self::derived_rows`]).
+    fn derived_rows_under(&self, prefix: &[u8]) -> Result<Arc<Derived>, StorageError> {
+        match self.scoped_rows(prefix)? {
+            Some(rows) => Ok(rows),
+            None => self.derived_rows(),
+        }
+    }
+
+    /// The derived rows of only the layers writing under `prefix`'s derive
+    /// scope, when the deriver scopes it, the layers chain and each of those
+    /// layers writes under that scope alone: by the scope contract no other
+    /// layer derives a row there or changes what those layers derive, so a
+    /// light commit never derives another tenant's bulk commit. `None` when
+    /// that does not hold.
+    fn scoped_rows(&self, prefix: &[u8]) -> Result<Option<Arc<Derived>>, StorageError> {
+        let Some(deriver) = self.base.deriver() else {
+            return Ok(None);
+        };
+        let Some(scope) = deriver.derive_scope(prefix) else {
+            return Ok(None);
+        };
+        if self.derived.get().is_some() {
+            return Ok(None);
+        }
+        let Some(layers) = self.chained_layers() else {
+            return Ok(None);
+        };
+        let mut scoped = self
+            .scoped
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(rows) = scoped.get(scope) {
+            return Ok(Some(Arc::clone(rows)));
+        }
+        let under: Vec<&CommitLayer> = layers
+            .into_iter()
+            .filter(|layer| layer.writes_under(scope))
+            .collect();
+        let alone = LayerScope::One(scope.to_vec());
+        if under
+            .iter()
+            .any(|layer| *layer.scope(deriver.as_ref()) != alone)
+        {
+            return Ok(None);
+        }
+        let rows = Arc::new(self.layer_rows(deriver.as_ref(), &under)?);
+        scoped.insert(scope.to_vec(), Arc::clone(&rows));
+        Ok(Some(rows))
+    }
+
     /// The layers the base does not include yet, when they are the commits
     /// right after it with no gap and nothing else is staged: then the state
     /// before each of them is the base plus the ones before it, whatever the
@@ -328,36 +514,26 @@ impl OverlayView {
 
     /// Each layer's derived rows, deriving (and keeping) the ones no overlay
     /// derived yet, each against the base plus the older layers' writes and
-    /// derived rows, as the publisher folds them.
+    /// derived rows ([`Below`]), as the publisher folds them.
     fn layer_rows(
         &self,
         deriver: &dyn crate::derive::Deriver,
         layers: &[&CommitLayer],
     ) -> Result<Derived, StorageError> {
-        let last_missing = layers
-            .iter()
-            .rposition(|layer| layer.derived.get().is_none());
-        let mut before: BTreeMap<&[u8], Option<&[u8]>> = BTreeMap::new();
-        let mut out = Vec::with_capacity(layers.len());
+        let mut out: Vec<Arc<Rows>> = Vec::with_capacity(layers.len());
         for (at, layer) in layers.iter().enumerate() {
             let rows = if let Some(rows) = layer.derived.get() {
-                rows
+                Arc::clone(rows)
             } else {
-                let read = Layered {
-                    base: &*self.base,
-                    buffer: &before,
+                let read = Below {
+                    base: &self.base,
+                    layers: &layers[..at],
+                    rows: &out,
                 };
                 let rows = Arc::new(rows_of(deriver.derive(layer.ci, &layer.ops, &read)?));
-                layer.derived.get_or_init(|| rows)
+                Arc::clone(layer.derived.get_or_init(|| rows))
             };
-            if last_missing.is_some_and(|last| at < last) {
-                crate::derive::fold(&mut before, layer.ops.iter());
-                before.extend(
-                    rows.iter()
-                        .map(|(key, value)| (key.as_slice(), value.as_deref())),
-                );
-            }
-            out.push(Arc::clone(rows));
+            out.push(rows);
         }
         Ok(Derived(out))
     }
@@ -444,7 +620,7 @@ impl OverlayView {
                 .deriver()
                 .is_some_and(|deriver| deriver.is_derived_key(key))
         {
-            if let Some(value) = self.derived_rows()?.get(key) {
+            if let Some(value) = self.derived_rows_under(key)?.get(key) {
                 return Ok(f(value));
             }
         }
@@ -465,7 +641,7 @@ impl OverlayView {
             Bound::Excluded(upper.as_slice())
         };
         let derived = if self.reaches_derived(prefix) {
-            Some(self.derived_rows()?)
+            Some(self.derived_rows_under(prefix)?)
         } else {
             None
         };
@@ -564,7 +740,7 @@ impl OverlayView {
             .take_while(|(a, b)| a == b)
             .count();
         let derived = if self.reaches_derived(&start[..common]) {
-            Some(self.derived_rows()?)
+            Some(self.derived_rows_under(&start[..common])?)
         } else {
             None
         };

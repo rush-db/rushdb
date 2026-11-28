@@ -89,6 +89,19 @@ pub trait Deriver: Send + Sync {
     /// Whether a scan of `prefix` can reach derived keys.
     fn prefix_reaches_derived(&self, prefix: &[u8]) -> bool;
 
+    /// The scope of the derived rows under `key`: a prefix of `key`, or
+    /// `None` (the default) when derivation is not scoped there.
+    ///
+    /// Contract, for every prefix `P` this returns: the rows
+    /// [`Self::derive`] returns under `P`, and every read it makes for them,
+    /// depend only on the commit's base ops under `P` and the state under
+    /// `P`; a derived key is always under some scope, so base ops outside
+    /// every scope derive no rows. An overlay then derives, for a read under
+    /// `P`, only the in-flight commits that write under `P`.
+    fn derive_scope<'k>(&self, _key: &'k [u8]) -> Option<&'k [u8]> {
+        None
+    }
+
     /// The part of [`Self::derive`] that can run ahead of publication,
     /// against a snapshot older than the state the commit applies to (W3),
     /// or `None` when the commit must derive at publication only.
