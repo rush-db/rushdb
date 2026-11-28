@@ -553,7 +553,7 @@ impl Store {
         self.derive_ahead(ci, &ahead_ops, &ahead);
         drop(ahead_ops);
 
-        crate::waiting::during(|| loop {
+        crate::waiting::durable(|| loop {
             // Try to become the publisher — only until this commit is
             // published; later commits belong to their own committers.
             if let Ok(guard) = self.publish_lock.try_lock() {

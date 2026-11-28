@@ -69,6 +69,44 @@ pub fn during<R>(wait: impl FnOnce() -> R) -> R {
     wait()
 }
 
+/// What a request needs only until its commit waits to become durable,
+/// such as a write's phase token: its memory is spent planning and
+/// expanding, not waiting or answering.
+pub type UntilDurable = Arc<Mutex<Option<Box<dyn std::any::Any + Send>>>>;
+
+thread_local! {
+    static UNTIL_DURABLE: RefCell<Option<UntilDurable>> = const { RefCell::new(None) };
+}
+
+/// Release `slot`'s content when the calling thread's next commit starts
+/// waiting to become durable ([`durable`]), replacing any slot held before.
+pub fn hold_until_durable(slot: &UntilDurable) {
+    UNTIL_DURABLE.with(|held| *held.borrow_mut() = Some(Arc::clone(slot)));
+}
+
+/// Stop releasing `slot` at a durable wait: its holder is done with it.
+pub fn forget_until_durable(slot: &UntilDurable) {
+    UNTIL_DURABLE.with(|held| {
+        let mut held = held.borrow_mut();
+        if held.as_ref().is_some_and(|mine| Arc::ptr_eq(mine, slot)) {
+            *held = None;
+        }
+    });
+}
+
+/// [`during`] for a commit's durable wait, first releasing what the thread
+/// holds until then ([`hold_until_durable`]).
+pub(crate) fn durable<R>(wait: impl FnOnce() -> R) -> R {
+    if let Some(slot) = UNTIL_DURABLE.with(|held| held.borrow_mut().take()) {
+        let content = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        drop(content);
+    }
+    during(wait)
+}
+
 /// Lock `mutex`, as a wait.
 ///
 /// # Errors
@@ -105,6 +143,25 @@ mod tests {
         fn exit(&self) {
             self.exited.fetch_add(1, Ordering::SeqCst);
         }
+    }
+
+    #[test]
+    fn a_durable_wait_releases_what_the_thread_holds_until_then() {
+        let slot: UntilDurable = Arc::new(Mutex::new(Some(Box::new(7u8))));
+        hold_until_durable(&slot);
+        during(|| ());
+        assert!(slot.lock().unwrap().is_some(), "a plain wait keeps it");
+        durable(|| ());
+        assert!(
+            slot.lock().unwrap().is_none(),
+            "the durable wait releases it"
+        );
+        // A forgotten slot is kept.
+        let kept: UntilDurable = Arc::new(Mutex::new(Some(Box::new(8u8))));
+        hold_until_durable(&kept);
+        forget_until_durable(&kept);
+        durable(|| ());
+        assert!(kept.lock().unwrap().is_some());
     }
 
     #[test]
