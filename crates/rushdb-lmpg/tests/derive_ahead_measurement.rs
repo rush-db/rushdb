@@ -6,14 +6,18 @@
 //! and `DERIVE_AHEAD_WRITERS` (default 8), `DERIVE_AHEAD_BATCHES` (per
 //! writer, default 100), `DERIVE_AHEAD_ROWS` (records per batch, default
 //! 500) and `DERIVE_AHEAD_SHAPE` (`flat`: five scalar fields; `nested`: a
-//! record with two related child records, default `flat`).
+//! record with two related child records, default `flat`). Each run also
+//! prints where commits spent their time, per commit phase: writers wait in
+//! `admission_wait` and `durable`, the publisher works in the others.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
 use rushdb_lmpg::plan::FieldChange;
 use rushdb_lmpg::{BatchOp, Lmpg};
 use rushdb_storage::resources::StorageResources;
+use rushdb_storage::CommitPhase;
 use rushdb_types::ids::TenantId;
 use serde_json::json;
 
@@ -79,6 +83,62 @@ fn batch(eng: &Lmpg, writer: usize, at: usize, rows: usize, nested: bool) -> rus
     batch
 }
 
+/// Seconds and observations per commit phase, as the store reports them.
+#[derive(Default)]
+struct PhaseClock {
+    nanos: [AtomicU64; CommitPhase::ALL.len()],
+    counts: [AtomicU64; CommitPhase::ALL.len()],
+    /// Time writers spent inside `run_batch`, end to end.
+    commit_calls: AtomicU64,
+}
+
+impl PhaseClock {
+    fn observe(&self, phase: CommitPhase, seconds: f64) {
+        let Some(at) = CommitPhase::ALL.iter().position(|known| *known == phase) else {
+            return;
+        };
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "a phase lasts far less than 584 years"
+        )]
+        let nanos = (seconds * 1e9) as u64;
+        self.nanos[at].fetch_add(nanos, Ordering::Relaxed);
+        self.counts[at].fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn commit_call(&self, took: std::time::Duration) {
+        let nanos = u64::try_from(took.as_nanos()).unwrap_or(u64::MAX);
+        self.commit_calls.fetch_add(nanos, Ordering::Relaxed);
+    }
+
+    /// One line per phase seen: total seconds, share of the writers' time
+    /// (`writers × wall`) and mean milliseconds per observation.
+    #[expect(clippy::cast_precision_loss, reason = "nanosecond totals for printing")]
+    fn print(&self, writers: usize, wall: f64) {
+        let budget = writers as f64 * wall;
+        let calls = self.commit_calls.load(Ordering::Relaxed) as f64 / 1e9;
+        println!(
+            "  {:<16} {calls:>8.3} s  {:>5.1}% of writer time",
+            "run_batch",
+            100.0 * calls / budget,
+        );
+        for (at, phase) in CommitPhase::ALL.iter().enumerate() {
+            let count = self.counts[at].load(Ordering::Relaxed);
+            if count == 0 {
+                continue;
+            }
+            let seconds = self.nanos[at].load(Ordering::Relaxed) as f64 / 1e9;
+            println!(
+                "  {:<16} {seconds:>8.3} s  {:>5.1}% of writer time  {:>8.3} ms mean  n {count}",
+                phase.label(),
+                100.0 * seconds / budget,
+                1e3 * seconds / count as f64,
+            );
+        }
+    }
+}
+
 /// Records per second and the publisher's use of derivations ahead.
 #[expect(clippy::cast_precision_loss, reason = "a rate for printing")]
 fn run(ahead: bool, writers: usize, batches: usize, rows: usize, nested: bool) -> f64 {
@@ -94,15 +154,23 @@ fn run(ahead: bool, writers: usize, batches: usize, rows: usize, nested: bool) -
         )
         .unwrap(),
     );
+    let clock = Arc::new(PhaseClock::default());
+    let observed = Arc::clone(&clock);
+    store.set_commit_observer(Arc::new(move |phase, seconds| {
+        observed.observe(phase, seconds);
+    }));
     let eng = Arc::new(Lmpg::new(Arc::clone(&store), TenantId::from_ordinal(9)));
     let started = Instant::now();
     let threads: Vec<_> = (0..writers)
         .map(|writer| {
             let eng = Arc::clone(&eng);
+            let clock = Arc::clone(&clock);
             std::thread::spawn(move || {
                 for at in 0..batches {
-                    eng.run_batch(batch(&eng, writer, at, rows, nested))
-                        .unwrap();
+                    let tx = batch(&eng, writer, at, rows, nested);
+                    let called = Instant::now();
+                    eng.run_batch(tx).unwrap();
+                    clock.commit_call(called.elapsed());
                 }
             })
         })
@@ -122,6 +190,7 @@ fn run(ahead: bool, writers: usize, batches: usize, rows: usize, nested: bool) -
         counts.stale,
         counts.late
     );
+    clock.print(writers, took);
     drop(eng);
     drop(store);
     std::fs::remove_dir_all(dir).unwrap();
