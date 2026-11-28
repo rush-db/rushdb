@@ -223,7 +223,9 @@ impl Store {
     {
         self.check_health()?;
         let tenant_lock = self.tenant_lock(routed_tenant)?;
+        let lock_started = std::time::Instant::now();
         let shard_guard = self.health.guard(tenant_lock.lock())?;
+        self.observe_phase(CommitPhase::TenantLockWait, lock_started);
         // Replication re-enters through apply_replicated_batch; do not hold
         // this mutex across the replication call. Local writes hold it through
         // planning + expansion + enqueue, then release it before the durability
