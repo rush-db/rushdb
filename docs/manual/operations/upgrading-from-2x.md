@@ -83,8 +83,11 @@ Treat the move as an application migration, in three tracks:
   migrates the earlier 3.x formats it knows at its first start, once: 3.0.14
   (format 7) rewrites the datetimes of a 3.0.13 or earlier store from epoch
   milliseconds to microsecond instants, and a start interrupted part way
-  finishes at the next one. Once migrated, a store is refused by earlier
-  releases, so take the base backup before upgrading if you may roll back.
+  finishes at the next one. 3.0.16 (format 8) changes only the WAL record
+  format and rewrites nothing: a format 7 store is recorded as format 8 when
+  it opens. Once migrated, a store is refused by earlier releases, so take
+  the base backup before upgrading if you may roll back; rolling back means
+  restoring that backup with the earlier binary.
   A store in a format the binary does not know is refused at startup with
   `unsupported storage format version N; this build uses version M`. In
   that case, use the **old** binary to write a graph snapshot (`--export`),

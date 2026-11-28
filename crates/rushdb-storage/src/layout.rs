@@ -21,10 +21,17 @@ const MAGIC: &str = "RUSHDB_LAYOUT";
 /// distinct counts are exact without a scan; a v5 store lacks those rows.
 /// v7 (3.0.14): a datetime is stored as microseconds and its UTC offset,
 /// no longer as epoch milliseconds. A v6 store opens (its datetimes still
-/// decode) and the server's data migration rewrites them, then records v7
+/// decode) and the server's data migration rewrites them, then records the current version
 /// ([`complete_format_upgrade`]); a release before 3.0.14 refuses a v7
 /// store rather than misread its datetimes.
-const FORMAT_VERSION: u32 = 7;
+/// v8 (3.0.16): the WAL's command journal leaves out vectors its op-set
+/// stores (WAL framing v3, [`crate::wal_journal`]). Nothing in the files is
+/// rewritten: a v7 store is recorded as v8 when it opens, before it writes
+/// a v3 record, so a release before 3.0.16 refuses it rather than read
+/// records it cannot decode.
+const FORMAT_VERSION: u32 = 8;
+/// The format before the WAL journal change, upgraded in place on open.
+const PRE_JOURNAL_FORMAT_VERSION: u32 = 7;
 /// The format version a store may still be in, waiting for its data
 /// migration to the current one.
 const MIGRATING_FORMAT_VERSION: u32 = 6;
@@ -115,7 +122,13 @@ pub(crate) fn validate_layout(
     if value.magic != MAGIC {
         return Err("unsupported storage layout manifest".into());
     }
-    if value.format_version != FORMAT_VERSION && value.format_version != MIGRATING_FORMAT_VERSION {
+    if ![
+        FORMAT_VERSION,
+        PRE_JOURNAL_FORMAT_VERSION,
+        MIGRATING_FORMAT_VERSION,
+    ]
+    .contains(&value.format_version)
+    {
         return Err(format!(
             "unsupported storage format version {}; this build uses version {FORMAT_VERSION} \
              (stores written by older builds must be recreated or restored from a logical export)",
@@ -143,6 +156,9 @@ pub(crate) fn validate_layout(
         if !shard_path(path, shard).is_file() {
             return Err(format!("storage layout is missing shard {shard}"));
         }
+    }
+    if value.format_version == PRE_JOURNAL_FORMAT_VERSION {
+        complete_format_upgrade(path)?;
     }
     Ok(Some(LayoutInfo {
         database_id: value.database_id,
@@ -290,7 +306,7 @@ mod tests {
     }
 
     #[test]
-    fn a_v6_store_opens_migrating_and_its_upgrade_records_v7() {
+    fn a_v6_store_opens_migrating_and_its_upgrade_records_the_current_format() {
         let root = crate::TempPath::dir("layout");
         let path = root.join("marked.redb");
         std::fs::create_dir_all(&root).unwrap();
@@ -307,6 +323,36 @@ mod tests {
         let info = validate_layout(&path, 1).unwrap().unwrap();
         assert!(!info.migrating);
         assert_eq!(info.database_id, id);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn a_v7_store_is_recorded_as_v8_when_it_opens_and_a_newer_one_is_refused() {
+        let root = crate::TempPath::dir("layout");
+        let path = root.join("journal.redb");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(&path, []).unwrap();
+        let id = create_manifest(&path, 1).unwrap();
+        let manifest = manifest_path(&path);
+        let set_version = |version: u32| {
+            let mut value: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+            value["format_version"] = serde_json::json!(version);
+            std::fs::write(&manifest, serde_json::to_vec(&value).unwrap()).unwrap();
+        };
+        let version = || -> u64 {
+            let value: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+            value["format_version"].as_u64().unwrap()
+        };
+        set_version(7);
+        let info = validate_layout(&path, 1).unwrap().unwrap();
+        assert!(!info.migrating, "v7 to v8 rewrites no data");
+        assert_eq!((info.database_id, version()), (id, 8));
+        set_version(9);
+        assert!(validate_layout(&path, 1)
+            .unwrap_err()
+            .contains("unsupported storage format version 9"));
         std::fs::remove_dir_all(root).ok();
     }
 

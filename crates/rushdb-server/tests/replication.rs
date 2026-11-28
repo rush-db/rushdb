@@ -419,3 +419,145 @@ fn a_restored_base_backup_lets_a_follower_attach_mid_stream() {
 
     std::fs::remove_dir_all(&root).ok();
 }
+
+fn wal_bytes(node: &Node) -> u64 {
+    node.metrics_render()
+        .lines()
+        .find_map(|line| line.strip_prefix("rushdb_storage_wal_bytes_total "))
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .expect("rushdb_storage_wal_bytes_total")
+}
+
+fn exact_neighbours(node: &Node, vector: &[f32]) -> Vec<serde_json::Value> {
+    use rushdb_protocol::{
+        Operation, Query, RequestContext, RequestEnvelope, Response, VectorQuery, VectorSearchMode,
+    };
+    let response = rushdb_server::protocol::ProtocolExecutor::new(node, None)
+        .execute(RequestEnvelope {
+            protocol_version: 1,
+            request_id: None,
+            context: RequestContext::default(),
+            operation: Operation::Query {
+                query: Query::Vector {
+                    query: VectorQuery {
+                        labels: vec!["Doc".into()],
+                        property: "embedding".into(),
+                        vector: vector.to_vec(),
+                        similarity: "cosine".into(),
+                        index: Some("emb".into()),
+                        predicate: json!({}),
+                        offset: 0,
+                        limit: 40,
+                        mode: Some(VectorSearchMode::Exact),
+                        ef: None,
+                        score_threshold: None,
+                    },
+                },
+            },
+        })
+        .unwrap();
+    let Response::Records { records, .. } = response.response else {
+        panic!("expected records")
+    };
+    records
+}
+
+/// W4: the leader's WAL keeps each vector once (the op-set's row, not the
+/// command journal too), and a follower, which replays the journal, still
+/// gets every vector bit for bit.
+#[test]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "small indices mapped into f32 vector components"
+)]
+fn a_vector_load_logs_each_vector_once_and_replicates_it_exactly() {
+    use rushdb_protocol::{VectorIndexDefinition, VectorItem};
+    const TOKEN: &str = "shared-replication-test-token";
+    const DIMS: usize = 256;
+    const DOCS: usize = 40;
+    let root = rushdb_storage::TempPath::dir("replication-vectors");
+    let leader_dir = root.join("leader");
+    let follower_dir = root.join("follower");
+    std::fs::create_dir_all(&leader_dir).unwrap();
+    std::fs::create_dir_all(&follower_dir).unwrap();
+
+    let leader = Arc::new(Node::bootstrap(&mut config(&leader_dir, TOKEN)).unwrap());
+    leader
+        .scope()
+        .create_vector_index(&VectorIndexDefinition {
+            name: Some("emb".into()),
+            label: "Doc".into(),
+            property: "embedding".into(),
+            dimensions: u32::try_from(DIMS).unwrap(),
+            similarity: "cosine".into(),
+            model: None,
+            owner: None,
+        })
+        .unwrap();
+    let vector = |doc: usize| -> Vec<f32> {
+        (0..DIMS)
+            .map(|d| match (doc + d) % 7 {
+                0 => -0.0,
+                1 => f32::MIN_POSITIVE,
+                _ => ((doc * DIMS + d) as f32 * 0.618_034).sin(),
+            })
+            .collect()
+    };
+    let ids: Vec<String> = (0..DOCS)
+        .map(|doc| {
+            leader
+                .scope()
+                .create_record("Doc", &json!({ "n": doc }), &[], &json!({}))
+                .unwrap()["id"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    let before = wal_bytes(&leader);
+    let items: Vec<VectorItem> = ids
+        .iter()
+        .enumerate()
+        .map(|(doc, id)| VectorItem {
+            record_id: id.clone(),
+            vector: vector(doc),
+            source_hash: None,
+            index_generation: None,
+        })
+        .collect();
+    leader.scope().upsert_vector_index("emb", &items).unwrap();
+    let logged = wal_bytes(&leader) - before;
+    let vector_bytes = (DOCS * DIMS * 4) as u64;
+    assert!(
+        logged < vector_bytes * 3 / 2,
+        "{logged} WAL bytes for {vector_bytes} bytes of vectors: logged twice"
+    );
+
+    let (mut leader_router, leader_port) =
+        http::bind_router(config(&leader_dir, TOKEN), Arc::clone(&leader)).unwrap();
+    let _leader_thread = std::thread::spawn(move || {
+        let _ = leader_router.serve_forever();
+    });
+    let mut follower_cfg = config(&follower_dir, TOKEN);
+    follower_cfg.resources.replica_of = Some(format!("http://127.0.0.1:{leader_port}"));
+    follower_cfg.resources.replica_id = "f-vectors".into();
+    let follower = Arc::new(Node::bootstrap(&mut follower_cfg).unwrap());
+    let (mut follower_router, _) = http::bind_router(follower_cfg, Arc::clone(&follower)).unwrap();
+    let _follower_thread = std::thread::spawn(move || {
+        let _ = follower_router.serve_forever();
+    });
+    wait_for_commit(
+        &follower,
+        leader.committed_version(),
+        std::time::Instant::now() + Duration::from_secs(20),
+    );
+    // Exact scores against every document, compared as serialized: equal
+    // only when the follower's vectors are the leader's to the bit.
+    for doc in [0, 7, DOCS - 1] {
+        let probe = vector(doc);
+        let on_leader = exact_neighbours(&leader, &probe);
+        assert_eq!(on_leader.len(), DOCS);
+        assert_eq!(on_leader, exact_neighbours(&follower, &probe), "doc {doc}");
+    }
+    std::fs::remove_dir_all(&root).ok();
+}

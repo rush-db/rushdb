@@ -432,25 +432,25 @@ impl Store {
             Ok((ops, expand_deps.into_inner()))
         };
 
-        // Computed once, up front, so the size check and the WAL/outcome writers never re-serialize it.
-        let command_payload = rushdb_types::command_codec::encode(&batch);
-
         // Reserve the slot with a CAS loop: expansion runs *before* reservation so a failed
         // expansion consumes no commit index (the log stays dense); if another admission
         // reserved in between, re-read and re-expand at the new value — never `fetch_add` a
         // slot before expansion, which would leak a hole on a failed retry. The size check
         // runs inside the loop, before reservation.
         let expand_started = std::time::Instant::now();
-        let (ci, ops, expand_deps) = loop {
+        let (ci, ops, expand_deps, command_payload) = loop {
             let ci = self.next_commit_index.load(Ordering::SeqCst);
             let (ops, deps) = expand_at(ci)?;
-            self.reject_oversized_commit(&ops, command_payload.len())?;
+            // The WAL's command journal, computed once for the size check
+            // and the WAL writer.
+            let journal = crate::wal_journal::encode(&batch, &ops);
+            self.reject_oversized_commit(&ops, journal.len())?;
             if self
                 .next_commit_index
                 .compare_exchange(ci, ci + 1, Ordering::SeqCst, Ordering::SeqCst)
                 .is_ok()
             {
-                break (ci, ops, deps);
+                break (ci, ops, deps, journal);
             }
         };
         self.observe_phase(CommitPhase::Expand, expand_started);
@@ -742,9 +742,6 @@ impl Store {
             self.published.load(Ordering::SeqCst) + 1
         };
 
-        // Feeds the WAL's embedded command on a durable store, or
-        // the in-memory command-journal row otherwise (no WAL to derive it from).
-        let command_payload = rushdb_types::command_codec::encode(&batch);
         let payload_bytes =
             serde_json::to_vec(&payload).map_err(|_| StorageError::OutcomePayload)?;
         let expand_at = |ci: u64| -> Result<Vec<Op>, StorageError> {
@@ -767,6 +764,7 @@ impl Store {
         // reserve with a plain store; the previous CAS/`fetch_add` fallback
         // could leak a reserved index when the re-expansion failed.
         let ops = Arc::new(expand_at(ci)?);
+        let command_payload = crate::wal_journal::encode(&batch, &ops);
         self.reject_oversized_commit(&ops, command_payload.len())?;
         admission.record(ci, &ops);
         self.next_commit_index.store(ci + 1, Ordering::SeqCst);
@@ -1235,9 +1233,6 @@ impl Store {
             };
         }
 
-        // Feeds the WAL's embedded command on a durable store, or
-        // the in-memory command-journal row otherwise (no WAL to derive it from).
-        let command_payload = rushdb_types::command_codec::encode(&batch);
         let expand_started = std::time::Instant::now();
         let ops = {
             // Expand against current state (committed plus pending), as an
@@ -1279,8 +1274,10 @@ impl Store {
                 return Err(StorageError::CorruptLog);
             };
             expand(ci, &batch, &mut wtxn).map_err(StorageError::Builder)?;
+            // An in-memory store has no WAL, so it keeps the command-journal row.
             if !self.is_durable() {
-                wtxn.put(log_key(ci), wal::encode_wal_record(0, ci, &command_payload));
+                let command = rushdb_types::command_codec::encode(&batch);
+                wtxn.put(log_key(ci), wal::encode_wal_record(0, ci, &command));
             }
             // Interactive transactions return no stored response body.
             self.put_receipt(&mut wtxn, commit_key, OutcomeStatus::Committed, ci, None);
@@ -1289,6 +1286,7 @@ impl Store {
         };
 
         self.observe_phase(CommitPhase::TxExpand, expand_started);
+        let command_payload = crate::wal_journal::encode(&batch, &ops);
         self.reject_oversized_commit(&ops, command_payload.len())?;
         // Expansion succeeded: reserve the slot. Admission is held until this
         // function returns, so the prospective `ci` is still current.

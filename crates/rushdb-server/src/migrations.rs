@@ -784,7 +784,7 @@ mod tests {
         };
         let node = Node::bootstrap(&mut config).unwrap();
         assert_eq!(observed(&node), before);
-        assert_eq!(format_version(&dir), 7);
+        assert_eq!(format_version(&dir), 8);
         // A later start neither migrates nor commits.
         let version = node.store().committed_version();
         drop(node);
@@ -833,6 +833,6 @@ mod tests {
         };
         let node = Node::bootstrap(&mut config).unwrap();
         assert_eq!(observed(&node), before);
-        assert_eq!(format_version(&dir), 7);
+        assert_eq!(format_version(&dir), 8);
     }
 }

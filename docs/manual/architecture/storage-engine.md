@@ -93,6 +93,15 @@ consumers:
 - Streaming replication ships the command batch, which a follower
   re-expands deterministically ([replication](replication.md)).
 
+From framing version 3 (3.0.16) the command is not stored whole: a vector
+the operations already write, byte for byte, is left out of it and put back
+from that operation whenever the record is read. Every reader (recovery,
+export, replication, point-in-time restore) still sees the batch as it was
+committed, and a vector load logs each vector once instead of twice. A
+release reads records and segments of its own framing version and of
+version 2; it never appends to a segment of an older version, and a release
+before 3.0.16 refuses a version 3 segment by its header.
+
 Derived rows (counters, presence, value dictionary, declared-index entries)
 are **never** logged; they are recomputed from the base operations at apply
 time on every node and on every replay ([derived state](derived-state.md)).

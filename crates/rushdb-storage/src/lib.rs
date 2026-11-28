@@ -57,6 +57,7 @@ mod usage;
 pub use temp_path::TempPath;
 pub use usage::is_usage_bytes_key;
 pub mod wal;
+mod wal_journal;
 mod wal_replay;
 use backend::StorageBackend;
 pub use derive::{ahead::AheadCounts, DeriveRead, Deriver, Prepared};
@@ -1952,7 +1953,8 @@ impl Store {
                     }
                 }
             }
-            prepared.push((ci, ops, rushdb_types::command_codec::encode(batch)));
+            let journal = wal_journal::encode(batch, &ops);
+            prepared.push((ci, ops, journal));
         }
         for (ci, ops, command_payload) in prepared {
             // Apply through the backend: one write path for memory and
@@ -2070,7 +2072,7 @@ impl Store {
         // deliberately: this is a config-mismatch to fix, not a case to
         // paper over. Chaining itself doesn't need this check to write a
         // large commit correctly; it's policy consistency, not correctness.
-        let command_payload = rushdb_types::command_codec::encode(batch);
+        let command_payload = wal_journal::encode(batch, &ops);
         let expanded_bytes = wal::op_set_encoded_len(&ops).saturating_add(command_payload.len());
         if expanded_bytes > self.resource_config.max_expanded_commit_bytes {
             return Err(StorageError::ResourceExhausted(format!(
