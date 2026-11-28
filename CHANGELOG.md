@@ -48,7 +48,8 @@ and durability, with one one-way storage change.
   at every `ef` from 16 to 256 on 100,000 text embeddings of 1,536
   dimensions, with half the graph memory and a walk about 28% faster at
   `ef` 128. Segments built earlier keep opening as 16-bit graphs, and an
-  index holding both answers from both.
+  index holding both answers from both. `vector-graph-scalar` (`i8`, the
+  default, or `f16`) chooses the scalar of new segments.
 - **`/ready` reports a background job that keeps failing**, with 503 and
   the jobs' names, once one has failed for its limit (a minute by
   default) while it keeps retrying. History GC and the WAL archiver are
@@ -74,6 +75,9 @@ and durability, with one one-way storage change.
   measuring only the vectors the predicate admits, seeded from 256 admitted
   vectors across the index, instead of scoring every match exactly. See the
   vector search guide for its recall and the correlated-filter caveat.
+- **`vector-graph-scalar`** (`i8` or `f16`, default `i8`): the scalar new
+  ANN segments are built with. A segment keeps the scalar it was built
+  with, so changing it affects new segments only.
 - **`derive-ahead`** (`on`/`off`, default `off`): a commit waiting behind
   another commit's publication derives its own derived rows meanwhile.
 
