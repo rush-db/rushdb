@@ -6,6 +6,9 @@ in [`docs/manual/operations/upgrading-from-2x.md`](docs/manual/operations/upgrad
 
 ## 3.0.16 — unreleased
 
+A release for write concurrency, filtered vector search, traversals
+and durability, with one one-way storage change.
+
 ### Changed
 
 - **Breaking: the store format is version 8, the WAL framing version 3 and
@@ -28,6 +31,64 @@ in [`docs/manual/operations/upgrading-from-2x.md`](docs/manual/operations/upgrad
     a restart and on a follower that takes over, and an online compaction
     is no longer given up when an abort or a sweep lands. The commit index
     can therefore advance by more than a client's own commits.
+- **A SQL DML statement conflicts only with writes to what it read.** It
+  used to be refused with `write_conflict` whenever anything in the tenant
+  changed after its snapshot. Its read set is now every key it read and
+  every range it scanned, index rows included (so a row inserted into its
+  predicate still conflicts); a statement whose shape is not recognized
+  still conflicts with any write to its label or tenant.
+- **A write conflict says what happened and to retry**:
+  `serializable_conflict: another write changed data this request read
+  after it started (commit N); nothing was written, retry the request`, and
+  the same for `transaction_conflict`. The token still leads the message,
+  and the `write_conflict` code, SQLSTATE 40001 and `retryable` are
+  unchanged.
+- **New ANN segments are 8-bit graphs.** With a wider walk (at least 16
+  and a quarter over `ef`), they kept at least the 16-bit graph's recall
+  at every `ef` from 16 to 256 on 100,000 text embeddings of 1,536
+  dimensions, with half the graph memory and a walk about 28% faster at
+  `ef` 128. Segments built earlier keep opening as 16-bit graphs, and an
+  index holding both answers from both.
+- **`/ready` reports a background job that keeps failing**, with 503 and
+  the jobs' names, once one has failed for its limit (a minute by
+  default) while it keeps retrying. History GC and the WAL archiver are
+  reported in metrics only and leave `/ready` as it is.
+
+### Added
+
+- **Background-job metrics**: `rushdb_job_steps_total`,
+  `rushdb_job_failures_total`, `rushdb_job_consecutive_failures`,
+  `rushdb_job_failing_seconds`, `rushdb_job_last_success_timestamp_seconds`
+  and `rushdb_job_last_step_seconds`, by job; the `background job step
+  failed; retrying` log line carries `failing_s`. The monitoring guide has
+  example alerts.
+- **Budget classes**: the managed memory budget is split into commit,
+  request and retained classes, and a commit or a request evicts cached
+  entries before it is refused. New metrics `rushdb_budget_class_bytes`,
+  `rushdb_budget_class_refused_total` and
+  `rushdb_budget_class_evicted_bytes_total`.
+- **`tenant_lock_wait`** in `rushdb_commit_phase_seconds`: how long a
+  commit queued behind other commits of its tenant.
+- **`vector-filtered-walk`** (`on`/`off`, default `off`): an `auto` search
+  whose `predicate` matches from 3% of the index walks the ANN graph
+  measuring only the vectors the predicate admits, seeded from 256 admitted
+  vectors across the index, instead of scoring every match exactly. See the
+  vector search guide for its recall and the correlated-filter caveat.
+- **`derive-ahead`** (`on`/`off`, default `off`): a commit waiting behind
+  another commit's publication derives its own derived rows meanwhile.
+
+### Performance
+
+- Concurrent writers of one tenant: a command behind in-flight commits
+  reuses their derived rows instead of deriving them again (about 13% more
+  records a second with eight writers in a local measurement).
+- Traversals keep a resident graph under steady relationship writes, and a
+  traversal's label check answers from resident label members.
+- Unindexed filters over resident columns are checked leaf by leaf, and
+  grouped aggregates over resident columns fold in runs.
+- `revalidateVectorIndex` reopens the persisted segments and indexes only
+  what changed, instead of rebuilding the index.
+- Vector and record answers copy less on their way out.
 
 ### Fixed
 
@@ -56,6 +117,16 @@ in [`docs/manual/operations/upgrading-from-2x.md`](docs/manual/operations/upgrad
   before copying it.
 - **The retry-receipt sweep reached one shard only** with the experimental
   `shard-count` above 1; receipts on the other shards were never removed.
+- **A typed traversal read from storage also took the edges of longer type
+  names** (`K` took `KL` and `KNOWS_X`), so its answer depended on whether
+  the graph was resident.
+- **A revalidated vector index lost its segment files** and rebuilt them
+  after the next restart.
+- **A cold `ann` search on a space whose ANN build the cache budget
+  refused** read every binding on every call; it now defers to the
+  background build and answers exactly.
+- **The release SBOMs listed every platform's crates**: each target's SBOM
+  now lists only the packages its binary ships.
 
 ## 3.0.15 — 2026-11-24
 
