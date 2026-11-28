@@ -217,6 +217,10 @@ pub enum StorageError {
     /// A log record carries a command version this build does not support.
     #[error("unsupported command version {0}")]
     UnsupportedCommandVersion(u32),
+    /// A follower commits only what it replicates from its leader: a local
+    /// commit would take the index of the leader's next record.
+    #[error("this node follows a leader and commits only the leader's records")]
+    Following,
     /// The stored outcome payload is missing or cannot be deserialized.
     #[error("committed outcome payload is unavailable or incompatible")]
     OutcomePayload,
@@ -652,6 +656,8 @@ pub struct Store {
     /// route through the leader instead of publishing locally; every node
     /// (including this one) applies the result via `apply_replicated_batch`.
     replicator: RwLock<Option<Arc<dyn Replicator>>>,
+    /// Set while the node follows a leader ([`Self::set_following`]).
+    following: AtomicBool,
     /// Resumable GC cursor: the last history key the background worker
     /// processed. `None` means no sweep is in progress.
     gc_cursor: Mutex<Option<Vec<u8>>>,
@@ -856,6 +862,7 @@ impl Store {
             durable: RwLock::new(memory_backends),
             log: Mutex::new(None),
             replicator: RwLock::new(None),
+            following: AtomicBool::new(false),
             gc_cursor: Mutex::new(None),
             data_path: Mutex::new(None),
             copy_on_write: Mutex::new(None),
@@ -1153,8 +1160,21 @@ impl Store {
     /// timeout. Waiting writers are admitted round robin across tenants and
     /// in arrival order within one ([`fair_gate`]). A bounded wait turns
     /// unbounded writer queueing into a retryable `resource exhausted`
-    /// instead of an unbounded stall (config #4).
+    /// instead of an unbounded stall (config #4). A follower's store admits
+    /// no local commit ([`Self::set_following`]).
     fn acquire_admission(
+        &self,
+        lane: fair_gate::Lane,
+    ) -> Result<std::sync::MutexGuard<'_, SequencerState>, StorageError> {
+        if self.is_following() {
+            return Err(StorageError::Following);
+        }
+        self.admit(lane)
+    }
+
+    /// [`Self::acquire_admission`] without the follower fence: the
+    /// replicated path's admission.
+    fn admit(
         &self,
         lane: fair_gate::Lane,
     ) -> Result<std::sync::MutexGuard<'_, SequencerState>, StorageError> {
@@ -1320,6 +1340,21 @@ impl Store {
     #[must_use]
     pub fn is_durable(&self) -> bool {
         self.health.cleanup(self.data_path.lock()).is_some()
+    }
+
+    /// Mark the store as a follower's (or not): while it is one, every local
+    /// commit is refused with [`StorageError::Following`] and only
+    /// [`Self::apply_replicated_batch`] commits. A follower's commit index is
+    /// its leader's LSN, so a commit of its own would take the index of the
+    /// leader's next record, which the follower would then never apply.
+    pub fn set_following(&self, following: bool) {
+        self.following.store(following, Ordering::SeqCst);
+    }
+
+    /// Whether the store is a follower's ([`Self::set_following`]).
+    #[must_use]
+    pub fn is_following(&self) -> bool {
+        self.following.load(Ordering::SeqCst)
     }
 
     /// Install a replication seam (e.g. an `OpenRaft` leader). When set, local
@@ -1945,8 +1980,9 @@ impl Store {
         payload: Option<&[u8]>,
     ) -> Result<u64, StorageError> {
         self.check_health()?;
-        // Replicated batches keep the leader's order: no tenant lanes.
-        let _admission = self.acquire_admission(None)?;
+        // Replicated batches keep the leader's order: no tenant lanes. The
+        // only commits a follower makes.
+        let _admission = self.admit(None)?;
         self.check_publisher()?;
         // A batch of store metadata has no commit key of its own: it is
         // applied every time it arrives, and writes no receipt.

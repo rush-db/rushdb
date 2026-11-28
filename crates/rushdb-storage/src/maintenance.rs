@@ -712,8 +712,9 @@ impl Store {
         // commit purges its own shard only: one commit per shard with
         // expired receipts, `max_keys` in all.
         let mut swept = 0;
-        for shard in 0..self.resource_config.shard_count {
-            let shard = u32::try_from(shard).expect("at most 256 shards");
+        // At most 256 shards (`StorageResources::validate`).
+        let shards = u32::try_from(self.resource_config.shard_count).unwrap_or(u32::MAX);
+        for shard in 0..shards {
             let rows = self
                 .expired_receipt_rows(shard, cutoff, max_keys - swept)?
                 .len();

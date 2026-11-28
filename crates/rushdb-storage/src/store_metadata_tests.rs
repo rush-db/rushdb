@@ -235,18 +235,19 @@ fn the_receipt_sweep_reaches_every_shard() {
     let clock = Arc::clone(&now);
     store.set_receipt_clock(Arc::new(move || clock.load(Ordering::SeqCst)));
     // Two tenants on different shards, three commits each, and an abort.
-    let tenants: Vec<TenantId> = (1..64)
-        .map(TenantId::from_ordinal)
-        .fold(Vec::new(), |mut picked, tenant| {
-            let shard = resources::physical_shard_for(Some(&tenant), 2);
-            if !picked
-                .iter()
-                .any(|other| resources::physical_shard_for(Some(other), 2) == shard)
-            {
-                picked.push(tenant);
-            }
-            picked
-        });
+    let tenants: Vec<TenantId> =
+        (1..64)
+            .map(TenantId::from_ordinal)
+            .fold(Vec::new(), |mut picked, tenant| {
+                let shard = resources::physical_shard_for(Some(&tenant), 2);
+                if !picked
+                    .iter()
+                    .any(|other| resources::physical_shard_for(Some(other), 2) == shard)
+                {
+                    picked.push(tenant);
+                }
+                picked
+            });
     assert_eq!(tenants.len(), 2);
     for (index, tenant) in tenants.iter().enumerate() {
         for n in 0..3 {
@@ -271,4 +272,39 @@ fn the_receipt_sweep_reaches_every_shard() {
     assert_eq!(store.sweep_receipts(100).unwrap(), 0);
     drop(store);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_followers_store_refuses_local_commits_and_applies_its_leaders() {
+    let (leader_dir, follower_dir) = (dir("fence-leader"), dir("fence-follower"));
+    let now = Arc::new(AtomicU64::new(1_000_000));
+    let leader = open(&leader_dir, &now);
+    let follower = open(&follower_dir, &now);
+    follower.set_following(true);
+    commit(&leader, Uuid::now_v7(), "a");
+    abort(&leader, Uuid::now_v7());
+    let key = Uuid::now_v7();
+    assert!(matches!(
+        follower.commit(key, |_, _| Ok((batch(key, "local", vec![]), String::new()))),
+        Err(StorageError::Following)
+    ));
+    assert!(matches!(
+        follower.record_aborted_outcome(Uuid::now_v7()),
+        Err(StorageError::Following)
+    ));
+    assert_eq!(follower.committed_version(), 0);
+    ship(&leader, &follower);
+    assert_eq!(follower.committed_version(), 2);
+    // Promoted: local commits again.
+    follower.set_following(false);
+    assert!(matches!(
+        commit(&follower, Uuid::now_v7(), "b"),
+        CommitOutcome::Committed {
+            commit_index: 3,
+            ..
+        }
+    ));
+    drop((leader, follower));
+    std::fs::remove_dir_all(leader_dir).unwrap();
+    std::fs::remove_dir_all(follower_dir).unwrap();
 }

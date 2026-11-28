@@ -373,8 +373,27 @@ impl TextIndexes {
         if owners.is_empty() {
             return Ok(0);
         }
+        Self::write_owners(&opened, def, &snap, tenant, &owners, settle_merges)?;
+        let applied = owners.len();
+        lmpg.index_applied(def.id, snap.commit_index(), owners)
+            .map_err(|e| e.to_string())?;
+        Ok(applied)
+    }
+
+    /// Write the current text of `owners` (at `snap`) into `opened`, as
+    /// index `def`: each owner's document is replaced, or removed when the
+    /// record is gone or not covered. Commits tantivy, then reloads the
+    /// reader.
+    fn write_owners(
+        opened: &OpenIndex,
+        def: &rushdb_types::index::IndexDef,
+        snap: &ReadView,
+        tenant: TenantId,
+        owners: &[u64],
+        settle_merges: bool,
+    ) -> Result<(), String> {
         let mut writer: tantivy::IndexWriter = opened.index.writer(15_000_000).map_err(err)?;
-        let mut session = rushdb_lmpg::reconstruct::ReconstructSession::new(&snap, tenant);
+        let mut session = rushdb_lmpg::reconstruct::ReconstructSession::new(snap, tenant);
         // An index on one property decodes that property alone; `*` needs
         // every string of the record.
         let selected: Option<HashSet<String>> = (def.property != TEXT_ALL_PROPERTIES).then(|| {
@@ -385,10 +404,10 @@ impl TextIndexes {
             .into_iter()
             .collect()
         });
-        for &owner in &owners {
+        for &owner in owners {
             writer.delete_term(tantivy::Term::from_field_u64(opened.owner_field, owner));
             let covered = def.state.covers(owner)
-                && rushdb_lmpg::reader::try_access::record_by_ord(&snap, tenant, owner)
+                && rushdb_lmpg::reader::try_access::record_by_ord(snap, tenant, owner)
                     .map_err(err)?
                     .is_some_and(|header| header.label == def.label);
             if !covered {
@@ -417,10 +436,40 @@ impl TextIndexes {
             writer.wait_merging_threads().map_err(err)?;
         }
         opened.reader.reload().map_err(err)?;
-        let applied = owners.len();
-        lmpg.index_applied(def.id, snap.commit_index(), owners)
-            .map_err(|e| e.to_string())?;
-        Ok(applied)
+        Ok(())
+    }
+
+    /// On a follower, which commits nothing of its own: write the owners an
+    /// `IndexApplied { index, owners }` of the leader names into this node's
+    /// text index `index`, before the batch carrying it is applied. Their
+    /// text is read at the follower's current state, which is the leader's
+    /// just before that commit: what the leader indexed, or newer, which is
+    /// pending again on both nodes. Writing again after a crash is harmless.
+    /// Not a text index, or one being dropped: nothing to do.
+    ///
+    /// # Errors
+    /// Returns an error if a read or the tantivy commit fails.
+    pub fn replay_applied(
+        &self,
+        lmpg: &rushdb_lmpg::Lmpg,
+        index: u32,
+        owners: &[u64],
+    ) -> Result<(), String> {
+        let tenant = lmpg.tenant;
+        let _gate = self.gate.read().map_err(|_| "text index gate poisoned")?;
+        let snap = lmpg.store.read_view().map_err(err)?;
+        let Some(def) = index::by_id(&snap, tenant, index)
+            .map_err(err)?
+            .filter(|def| {
+                matches!(def.kind, IndexKind::Text { .. })
+                    && !matches!(def.state, IndexState::Dropping { .. })
+            })
+        else {
+            return Ok(());
+        };
+        let opened = self.open_index(tenant, index)?;
+        let _single = opened.apply.lock().map_err(|_| "text applier poisoned")?;
+        Self::write_owners(&opened, &def, &snap, tenant, owners, false)
     }
 
     /// Apply the pending changes of every text index of `lmpg`'s tenant, a
@@ -497,7 +546,9 @@ impl TextIndexes {
                 state: def.state.label().to_owned(),
             });
         }
-        if consistency == TextConsistency::Immediate {
+        // A follower commits nothing of its own: it searches what its
+        // leader has applied, and reports the rest as pending.
+        if consistency == TextConsistency::Immediate && !lmpg.store.is_following() {
             let mut applied = 0;
             while applied < IMMEDIATE_APPLY_LIMIT {
                 let step = self.apply(&lmpg, def.id, APPLY_BATCH)?;

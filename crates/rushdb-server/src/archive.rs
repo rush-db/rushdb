@@ -511,7 +511,12 @@ fn copy_base_files(
             data_dir.display()
         ));
     }
-    copy_tree(&data_dir.join(TEXT_SUBDIR), base_dir, TEXT_SUBDIR, &mut files)?;
+    copy_tree(
+        &data_dir.join(TEXT_SUBDIR),
+        base_dir,
+        TEXT_SUBDIR,
+        &mut files,
+    )?;
     files.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(files)
 }

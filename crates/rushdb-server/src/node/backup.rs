@@ -258,9 +258,9 @@ impl Node {
         // A commit replayed from the WAL at open may not be in the store
         // file yet; the base would claim it without holding it.
         self.checkpoint()?;
-        let manifest = self.text.paused(|| {
-            crate::archive::backup_base(&data_dir, out_dir, self.committed_version())
-        })?;
+        let manifest = self
+            .text
+            .paused(|| crate::archive::backup_base(&data_dir, out_dir, self.committed_version()))?;
         // The base artifact is fully published before acknowledging its
         // coverage. Persisting this marker earlier would create a new commit
         // and could make the copied store no longer match the advertised
@@ -292,9 +292,9 @@ impl Node {
         };
         // The text indexes are copied with the store files, while no applier
         // is between its tantivy commit and its `IndexApplied`.
-        let manifest = self.text.paused(|| {
-            crate::archive::backup_base_online(&self.store, &data_dir, out_dir)
-        })?;
+        let manifest = self
+            .text
+            .paused(|| crate::archive::backup_base_online(&self.store, &data_dir, out_dir))?;
         // Registered once the copy is published. While the copy ran,
         // publication (and so every checkpoint and WAL truncation) waited.
         self.acknowledge_retention_consumer("backup", manifest.commit_index)

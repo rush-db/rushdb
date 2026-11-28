@@ -254,6 +254,15 @@ pub struct Node {
     /// Acknowledged floors for active transaction/replica/backup/index
     /// consumers. Slow consumers protect history from retention pruning.
     retention_consumers: std::sync::Mutex<crate::retention::RetentionConsumers>,
+    /// The registry as last persisted, and when (unix ms): a persist is a
+    /// commit, so it is skipped until the registry has moved enough
+    /// (`Node::persist_retention_consumers`).
+    retention_persisted: std::sync::Mutex<
+        Option<(
+            u64,
+            std::collections::BTreeMap<String, crate::retention::ConsumerLease>,
+        )>,
+    >,
     /// Suspect labels too large to re-derive while writes flow, already
     /// logged (SELF-HEAL).
     heal_deferred: std::sync::Mutex<std::collections::BTreeSet<(TenantId, String)>>,
@@ -507,6 +516,7 @@ impl Node {
 
     /// Called right before the task exits on a stop request; this allows writes, not `request_promotion`.
     pub(crate) fn finish_following(&self) {
+        self.store.set_following(false);
         self.following
             .store(false, std::sync::atomic::Ordering::Release);
     }
@@ -567,6 +577,9 @@ impl Node {
                 .map_err(|e| format!("create memory store: {e}"))?,
         });
         boot_phases.push(("storage", phase_started.elapsed()));
+        // A follower commits only its leader's records, from the first
+        // moment: any commit of its own would take one of their indexes.
+        store.set_following(cfg.resources.replica_of.is_some());
         match store.copy_on_write() {
             Some(rushdb_storage::CopyOnWrite::On { paths, reason }) => tracing::warn!(
                 ?paths,
@@ -670,6 +683,7 @@ impl Node {
             introspection_value_max_chars: cfg.resources.introspection_value_max_chars,
             heal_deferred: std::sync::Mutex::new(std::collections::BTreeSet::new()),
             heal_quiet: std::time::Duration::from_secs(cfg.resources.compact_quiesce_seconds),
+            retention_persisted: std::sync::Mutex::new(None),
             retention_consumers: std::sync::Mutex::new(
                 crate::retention::RetentionConsumers::with_lease(std::time::Duration::from_secs(
                     cfg.resources.retention_consumer_lease_seconds,
@@ -864,6 +878,11 @@ impl Node {
     /// `budget`. Tenants without text indexes cost one catalog read. Returns
     /// the owners applied.
     pub(crate) fn apply_text_indexes(&self, budget: std::time::Duration) -> usize {
+        // A follower commits only its leader's records; its text indexes
+        // follow the leader's `IndexApplied` (`replication::decode_and_apply`).
+        if self.is_following() {
+            return 0;
+        }
         let started = std::time::Instant::now();
         let tenants = match self.durable_tenants() {
             Ok(tenants) => tenants,
@@ -1625,6 +1644,10 @@ pub(crate) mod node_read_tests;
 #[cfg(test)]
 #[path = "node/transaction_reaper_tests.rs"]
 mod transaction_reaper_tests;
+
+#[cfg(test)]
+#[path = "node/follower_alignment_tests.rs"]
+mod follower_alignment_tests;
 
 #[cfg(test)]
 #[path = "node/backup_tests.rs"]

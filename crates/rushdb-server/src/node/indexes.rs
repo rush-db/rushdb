@@ -203,6 +203,10 @@ impl Node {
     /// time, until done or `budget` elapses. Returns the commits made.
     /// Public for tests that drive builds without the background worker.
     pub fn step_index_builds(&self, budget: Duration) -> usize {
+        // A follower commits only its leader's records (the leader's build steps arrive with them).
+        if self.is_following() {
+            return 0;
+        }
         let started = Instant::now();
         let tenants = match self.durable_tenants() {
             Ok(tenants) => tenants,
@@ -353,6 +357,10 @@ impl Node {
     /// without structural indexes cost one catalog read. Returns the records
     /// processed.
     pub(crate) fn apply_structural_indexes(&self, budget: Duration) -> usize {
+        // A follower commits only its leader's records (the leader's structural bindings arrive with them).
+        if self.is_following() {
+            return 0;
+        }
         let started = Instant::now();
         let tenants = match self.durable_tenants() {
             Ok(tenants) => tenants,

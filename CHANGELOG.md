@@ -31,6 +31,20 @@ in [`docs/manual/operations/upgrading-from-2x.md`](docs/manual/operations/upgrad
 
 ### Fixed
 
+- **A follower could silently miss records of its leader** (since 3.0.0).
+  A follower's own background work (the text and structural index
+  appliers, the index builder, embedding-slot reclamation and retention
+  bookkeeping) committed on the follower, and each such commit took the
+  index of the next leader record, which the follower then never applied.
+  A follower now commits nothing of its own, and keeps its text indexes
+  from the leader's. Followers that ran 3.0.15 or earlier may have missed
+  records: after upgrading, seed each one again from a fresh base backup
+  of the leader.
+- **An idle leader with followers committed and synced to disk
+  continuously** (since 3.0.0). Each follower poll recorded its position
+  as a commit, which the follower then polled for: hundreds of commits a
+  second with no writes. Positions are now recorded when they move far
+  enough or their lease needs renewing.
 - **A base backup did not include the text indexes** (since 3.0.0). After
   a restore, text search answered nothing and never recovered. A base now
   carries them, and a text index whose files are missing (a base taken

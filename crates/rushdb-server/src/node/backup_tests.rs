@@ -56,7 +56,11 @@ fn an_offline_base_holds_commits_not_yet_in_the_store_file() {
     let restored = root.join("restored");
     crate::archive::restore_base_into(&root.join("base"), &restored).unwrap();
     let restored_node = Node::bootstrap(&mut config(&restored)).unwrap();
-    assert_eq!(snapshot(&restored_node), expected, "the base holds every commit");
+    assert_eq!(
+        snapshot(&restored_node),
+        expected,
+        "the base holds every commit"
+    );
     drop(restored_node);
     std::fs::remove_dir_all(root).ok();
 }

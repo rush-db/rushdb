@@ -9,6 +9,13 @@ use rushdb_types::ids::TenantId;
 
 use super::Node;
 
+/// Commits a consumer's floor moves before the registry is persisted again
+/// for that alone (`Node::persist_retention_consumers`).
+const RETENTION_PERSIST_FLOOR_MARGIN: u64 = 100_000;
+
+/// How often the registry is persisted again when leases never expire.
+const RETENTION_PERSIST_IDLE_REFRESH_MS: u64 = 15 * 60 * 1000;
+
 impl Node {
     /// Register or advance a consumer's history acknowledgement floor.
     ///
@@ -194,6 +201,11 @@ impl Node {
                 "derived rows disagree with their base rows; the label is answered from base rows until repaired"
             );
         }
+        // A follower commits only its leader's records: its suspect labels
+        // stay answered from base rows until the leader's repair arrives.
+        if self.is_following() {
+            return;
+        }
         for (tenant, label) in health.suspects() {
             if self.store.maintenance_aborted() {
                 return;
@@ -260,15 +272,57 @@ impl Node {
     /// under the base tenant; the registry is not per request scope.
     pub(crate) const RETENTION_CONSUMERS_KEY: &'static str = "retention/consumers/state";
 
+    /// Persist the registry `floors`, when it has moved enough since the
+    /// last persist: a consumer came or went, a floor moved
+    /// [`RETENTION_PERSIST_FLOOR_MARGIN`] commits, or a quarter of the lease
+    /// passed. A persist is a commit, and each follower poll acknowledges,
+    /// so persisting every acknowledgement made an idle leader commit for
+    /// every poll, which the follower then polled for. What a restart reads
+    /// back is at most that stale: an older floor keeps more history, and a
+    /// lease restored older expires at most a quarter early. A follower
+    /// persists nothing: it commits only its leader's records.
     pub(crate) fn persist_retention_consumers(
         &self,
         floors: &std::collections::BTreeMap<String, crate::retention::ConsumerLease>,
     ) -> Result<(), String> {
+        if self.is_following() {
+            return Ok(());
+        }
+        let lease_ms = self
+            .retention_consumers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lease_ms();
+        let refresh_ms = if lease_ms == 0 {
+            RETENTION_PERSIST_IDLE_REFRESH_MS
+        } else {
+            lease_ms / 4
+        };
+        let now = crate::retention::unix_ms();
+        let mut persisted = self
+            .retention_persisted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let moved = match persisted.as_ref() {
+            None => true,
+            Some((at_ms, last)) => {
+                now.saturating_sub(*at_ms) >= refresh_ms
+                    || !last.keys().eq(floors.keys())
+                    || last.iter().zip(floors).any(|((_, before), (_, after))| {
+                        after.floor.saturating_sub(before.floor) >= RETENTION_PERSIST_FLOOR_MARGIN
+                    })
+            }
+        };
+        if !moved {
+            return Ok(());
+        }
         self.put_meta_blob_for(
             self.base_tenant,
             Self::RETENTION_CONSUMERS_KEY,
             &serde_json::json!(floors),
-        )
+        )?;
+        *persisted = Some((now, floors.clone()));
+        Ok(())
     }
 
     pub(crate) fn restore_retention_consumers(&self) -> Result<(), String> {
@@ -283,6 +337,11 @@ impl Node {
             std::collections::BTreeMap<String, crate::retention::ConsumerLease>,
         >(&raw)
         .map_err(|e| format!("corrupt retention consumer state: {e}"))?;
+        *self
+            .retention_persisted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some((crate::retention::unix_ms(), floors.clone()));
         self.retention_consumers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -312,6 +371,11 @@ impl Node {
         tenants: &[TenantId],
         through_ci: u64,
     ) -> Result<usize, String> {
+        // A follower commits only its leader's records; the leader's
+        // reclamation commits arrive with them.
+        if self.is_following() {
+            return Ok(0);
+        }
         let mut total = 0usize;
         for &tenant in tenants {
             let lmpg = rushdb_lmpg::Lmpg::new(Arc::clone(&self.store), tenant);
