@@ -49,6 +49,7 @@ mod receipt;
 mod redb_backend;
 pub mod resident;
 pub mod resources;
+mod store_metadata;
 use phase::PHASE_FLOOR_TOKENS;
 pub use phase::{PHASE_POOL_NAME, PHASE_TOKEN_BYTES};
 mod temp_path;
@@ -686,10 +687,6 @@ pub struct Store {
     /// purge frees pages without growing the file, so it triggers idle
     /// compaction on its own.
     purged_since_compaction: AtomicU64,
-    /// Writes that go to the backends without the WAL (receipt sweeps,
-    /// aborted-outcome markers): an online compaction's copy, which
-    /// catches up from the WAL, would miss one, so it is given up.
-    direct_writes: AtomicU64,
     /// No WAL segment past this commit index is reclaimed (`u64::MAX`:
     /// no floor): an online compaction catches its copy up from them.
     wal_floor: AtomicU64,
@@ -876,7 +873,6 @@ impl Store {
             last_compacted_file_bytes: AtomicU64::new(0),
             format_migrating: AtomicBool::new(false),
             purged_since_compaction: AtomicU64::new(0),
-            direct_writes: AtomicU64::new(0),
             wal_floor: AtomicU64::new(u64::MAX),
             wal_bytes_appended: AtomicU64::new(0),
             applied_bytes: AtomicU64::new(0),
@@ -1354,29 +1350,15 @@ impl Store {
 
     /// Durably record an aborted outcome under a commit key (used by
     /// rollback so a later commit attempt discovers `aborted`, never false
-    /// success). No data is published.
+    /// success). The outcome is a commit of its own; the aborted
+    /// transaction's writes are not published.
     ///
     /// # Errors
     /// Returns [`StorageError`] if the durable outcome write fails.
     ///
     /// Lock poisoning fences the store until reopen.
     pub fn record_aborted_outcome(&self, commit_key: Uuid) -> Result<(), StorageError> {
-        self.check_health()?;
-        let _admission = self.acquire_admission(None)?;
-        self.record_aborted_outcome_admitted(commit_key)
-    }
-
-    fn record_aborted_outcome_admitted(&self, commit_key: Uuid) -> Result<(), StorageError> {
-        self.check_health()?;
-        let _guard = self.health.guard(self.publish_lock.lock())?;
-        if self.lookup_outcome_checked(commit_key)?.is_some() {
-            return Ok(());
-        }
-        // An aborted tx consumes no commit index: the terminal aborted outcome
-        // is keyed by the commit key and does not occupy a sequence slot, so
-        // the contiguous publisher never has to fill a hole for it.
-        self.record_outcome_locked(commit_key, OutcomeStatus::Aborted, 0)?;
-        Ok(())
+        self.record_aborted_outcome_with(commit_key, None)
     }
 
     /// Fallible latest-state point probe. Multi-read consumers must instead
@@ -1777,28 +1759,6 @@ impl Store {
         self.retire_before(watermark)
     }
 
-    fn record_outcome_locked(
-        &self,
-        commit_key: Uuid,
-        status: OutcomeStatus,
-        ci: u64,
-    ) -> Result<(), StorageError> {
-        self.check_health()?;
-        let ops: Vec<Op> = receipt::rows(commit_key, status, ci, self.receipt_now(), None)
-            .into_iter()
-            .map(|(key, value)| Op::Put(key, value))
-            .collect();
-        // Aborted-outcome idempotency markers are local metadata, not part of
-        // the committed log sequence (they carry no commit index), so they are
-        // written to the materialization directly rather than the WAL. An
-        // expired receipt of the same key still in the gap would be written
-        // over this one, so it goes into the backend first.
-        if self.try_get(&receipt::receipt_key(commit_key))?.is_some() {
-            self.wait_materialized()?;
-        }
-        self.persist_ops_local(&ops, ci)
-    }
-
     /// Current time of the receipt clock (unix ms).
     fn receipt_now(&self) -> u64 {
         (self.health.cleanup(self.receipt_clock.read()).clone())()
@@ -1837,20 +1797,6 @@ impl Store {
             .idempotency_window_seconds
             .saturating_mul(1000);
         Ok((!receipt.expired(self.receipt_now(), window_ms)).then_some(receipt))
-    }
-
-    /// Apply an op-set to the materialization without a WAL record. Used only
-    /// for local idempotency metadata that is not part of the commit log.
-    fn persist_ops_local(&self, ops: &[Op], commit_index: u64) -> Result<(), StorageError> {
-        self.check_health()?;
-        self.check_publisher()?;
-        self.direct_writes.fetch_add(1, Ordering::SeqCst);
-        if let Some(backend) = self.primary_backend() {
-            backend
-                .apply(ops, commit_index)
-                .map_err(StorageError::Durability)?;
-        }
-        Ok(())
     }
 
     fn lookup_outcome_checked(
@@ -1899,7 +1845,6 @@ impl Store {
                 rushdb_types::command_codec::decode(raw).map_err(|_| StorageError::CorruptLog)
             })
             .collect::<Result<_, _>>()?;
-        let expander = self.health.guard(self.expander.read())?.clone();
         let mut prepared = Vec::with_capacity(entries.len());
         // Expansion of a later command may legitimately depend on canonical
         // state produced by an earlier command (for example, a text
@@ -1910,9 +1855,6 @@ impl Store {
 
         for (i, batch) in entries.iter().enumerate() {
             let ci = i as u64 + 1;
-            let Some(expand) = expander.as_ref() else {
-                return Err(StorageError::CorruptLog);
-            };
             let ops;
             {
                 // Full command replay still builds the reference state, so
@@ -1927,14 +1869,7 @@ impl Store {
                     undo: None,
                     deps: None,
                 };
-                expand(ci, batch, &mut txn).map_err(StorageError::Builder)?;
-                self.put_receipt(
-                    &mut txn,
-                    batch.commit_key,
-                    OutcomeStatus::Committed,
-                    ci,
-                    None,
-                );
+                self.expand_batch(ci, batch, &mut txn, None)?;
                 txn.set(LAST_APPLIED_KEY.to_vec(), wal::encode_last_applied(0, ci));
                 ops = txn.drain();
             }
@@ -2013,19 +1948,22 @@ impl Store {
         // Replicated batches keep the leader's order: no tenant lanes.
         let _admission = self.acquire_admission(None)?;
         self.check_publisher()?;
-        if let Some((OutcomeStatus::Committed, commit_index)) =
-            self.lookup_outcome_checked(batch.commit_key)?
-        {
-            return Ok(commit_index);
-        }
-
-        if matches!(
-            self.try_outcome_for(batch.commit_key)?,
-            Some(OutcomeKind::Aborted)
-        ) {
-            return Err(StorageError::Builder(
-                "commit key has a terminal aborted outcome".into(),
-            ));
+        // A batch of store metadata has no commit key of its own: it is
+        // applied every time it arrives, and writes no receipt.
+        if !batch.is_store_metadata() {
+            if let Some((OutcomeStatus::Committed, commit_index)) =
+                self.lookup_outcome_checked(batch.commit_key)?
+            {
+                return Ok(commit_index);
+            }
+            if matches!(
+                self.try_outcome_for(batch.commit_key)?,
+                Some(OutcomeKind::Aborted)
+            ) {
+                return Err(StorageError::Builder(
+                    "commit key has a terminal aborted outcome".into(),
+                ));
+            }
         }
         let commit_index = self.next_commit_index.load(Ordering::SeqCst);
         let ops = {
@@ -2042,18 +1980,7 @@ impl Store {
                 undo: None,
                 deps: None,
             };
-            let expander = self.health.guard(self.expander.read())?.clone();
-            let Some(expand) = expander.as_ref() else {
-                return Err(StorageError::CorruptLog);
-            };
-            expand(commit_index, batch, &mut txn).map_err(StorageError::Builder)?;
-            self.put_receipt(
-                &mut txn,
-                batch.commit_key,
-                OutcomeStatus::Committed,
-                commit_index,
-                payload,
-            );
+            self.expand_batch(commit_index, batch, &mut txn, payload)?;
             txn.set(
                 LAST_APPLIED_KEY.to_vec(),
                 wal::encode_last_applied(0, commit_index),

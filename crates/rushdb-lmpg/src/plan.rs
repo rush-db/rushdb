@@ -777,6 +777,9 @@ fn sort_key(m: &Mutation) -> String {
         Mutation::PutRawKey { key, .. } => format!("z|repair-put|{key:?}"),
         Mutation::RederiveLabel { label } => format!("z|rederive|{label}"),
         Mutation::MarkSuspect { label } => format!("z|suspect|{label}"),
+        Mutation::RecordAbortedOutcome { .. } | Mutation::SweepReceipts { .. } => {
+            "z|store-metadata".into()
+        }
     }
 }
 

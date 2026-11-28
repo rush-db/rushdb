@@ -634,10 +634,12 @@ pub fn read_manifest(base_dir: &Path) -> Result<BaseManifest, String> {
             manifest.format_version
         ));
     }
-    if manifest.command_version != BASE_COMMAND_VERSION {
+    // A base taken by an earlier release restores: its log replays here.
+    if !rushdb_types::command::command_version_supported(manifest.command_version) {
         return Err(format!(
-            "unsupported command format {} (expected {BASE_COMMAND_VERSION})",
-            manifest.command_version
+            "unsupported command format {} (expected {}..={BASE_COMMAND_VERSION})",
+            manifest.command_version,
+            rushdb_types::command::OLDEST_COMMAND_VERSION
         ));
     }
     if manifest.protocol_version != BASE_PROTOCOL_VERSION {

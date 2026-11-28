@@ -919,7 +919,7 @@ fn clear_intent_checks_version_and_alias_identity_before_publication() {
         let before = engine.store.committed_version();
         assert!(command(
             engine,
-            2,
+            rushdb_types::command::COMMAND_VERSION + 1,
             vec![Mutation::ClearEmbeddingSpace {
                 alias: "checked".into(),
                 space_id: space.space_id
@@ -942,7 +942,9 @@ fn clear_intent_checks_version_and_alias_identity_before_publication() {
         )
         .is_err());
         assert!(engine.clear_space("missing").is_err());
-        assert_eq!(engine.store.committed_version(), before);
+        // The refused expansions publish nothing; the refused plan's aborted
+        // outcome is a commit of its own.
+        assert_eq!(engine.store.committed_version(), before + 1);
         assert!(engine
             .store
             .try_get(b"clear-rollback-probe")

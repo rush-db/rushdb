@@ -64,11 +64,19 @@ never deleted.
 ### LSNs are commit indexes
 
 Each committed batch receives a **commit index**, and its WAL record's LSN
-is that commit index. Commit indexes are dense: a commit that aborts —
+is that commit index. Commit indexes are dense: an abort's own writes —
 failed precondition, conflict, expansion error, oversized write — never
-consumes an index, so the log has no holes. Recovery and replication rely
+consume an index, so the log has no holes. Recovery and replication rely
 on that density: a gap in the log is treated as corruption, not as
 something to skip.
+
+An abort's terminal outcome is recorded as its own commit, and so is each
+batch of the receipt sweep (see [Retry receipts](#retry-receipts)). These
+**store-metadata commits** take the next index like any other, reach the
+WAL, and replicate, so a follower stays aligned with its leader. No write
+goes to the store file around the WAL: recovery, the online compaction's
+catch-up, the archive and point-in-time restore see every one. A client
+can therefore see the commit index advance by more than its own commits.
 
 ### Record framing
 
@@ -273,13 +281,15 @@ receipt-exp/<created_ms><commit key>  → (expiry index)
 The receipt is written inside the same commit as the data it describes, so
 it is durable exactly when the commit is. Stored response payloads are
 zstd-compressed. A terminal abort (failed precondition, write conflict) is
-recorded too, so a retry returns the recorded rejection.
+recorded too, as a commit of its own, so a retry returns the recorded
+rejection, after a restart and on a follower that takes over as well.
 
 Receipts expire by **time**, not commit count: after
 `idempotency-window-seconds` (default 24 h) a receipt is treated as absent
 even before it is deleted, and a retry with that key executes as a new
 commit. The maintenance tick deletes expired receipts in bounded batches
-through the expiry index. Receipt storage therefore tracks the commit rate
+through the expiry index; each batch is a commit. A follower does not sweep:
+it applies the leader's sweep commits to its own receipts. Receipt storage therefore tracks the commit rate
 over the window, not the total commit count. See
 [transactions](../query/transactions.md) for the client-facing contract.
 

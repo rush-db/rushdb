@@ -12,7 +12,7 @@ use rushdb_query::SearchRequest;
 use rushdb_storage::Store;
 use rushdb_tx::{TxCoordinator, TxOutcome};
 use rushdb_types::{
-    command::{CommitBatch, IsolationMode, Mutation, COMMAND_VERSION},
+    command::{CommitBatch, IsolationMode, Mutation, COMMAND_VERSION, OLDEST_COMMAND_VERSION},
     ids::TenantId,
     keys::*,
 };
@@ -271,7 +271,7 @@ fn unsupported_global_policy_metadata_fails_closed_for_every_tenant() {
 fn new_policy_intent_rejects_old_versions_without_publishing() {
     on_backends(|store, tenant| {
         let lmpg = Lmpg::new(store.clone(), tenant);
-        for version in (0..COMMAND_VERSION).chain([COMMAND_VERSION + 1]) {
+        for version in (0..OLDEST_COMMAND_VERSION).chain([COMMAND_VERSION + 1]) {
             assert!(apply(
                 &store,
                 tenant,
@@ -380,7 +380,9 @@ fn policy_rotation_denies_existing_record_and_relationship_mutations() {
         assert!(lmpg.update_relationship_fields(rel, vec![]).is_err());
         assert!(lmpg.delete_relationship(rel).is_err());
         assert!(lmpg.create_relationship("SECRET", a, b, vec![]).is_err());
-        assert_eq!(store.committed_version(), ci);
+        // No data commit: only the denied writes' aborted outcomes, each a
+        // commit of its own.
+        assert_eq!(store.committed_version(), ci + 4);
     });
 }
 

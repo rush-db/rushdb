@@ -775,7 +775,8 @@ fn transaction_key_scans_skip_large_payloads_and_merge_binary_overlay() {
             matches!(&result, Ok(CommitOutcome::Conflicted(message)) if message == "inspection only"),
             "unexpected inspection outcome: {result:?}"
         );
-        assert_eq!(store.committed_version(), 1);
+        // The aborted outcome is a commit of its own.
+        assert_eq!(store.committed_version(), 2);
     });
 }
 
@@ -863,8 +864,8 @@ fn corrupt_outcome_is_an_error_not_an_idempotency_miss() {
     on_backends(|store| {
         let key = Uuid::new_v4();
         let ops = vec![Op::Put(crate::receipt::receipt_key(key), vec![9; 17])];
-        store.persist_ops_local(&ops, 1).unwrap();
-        store.persist_ops_local(&ops, 1).unwrap();
+        store.primary_backend().unwrap().apply(&ops, 1).unwrap();
+        store.primary_backend().unwrap().apply(&ops, 1).unwrap();
         assert!(matches!(
             store.commit::<(), _>(key, |_, _| panic!("corrupt outcome caused reexecution")),
             Err(StorageError::CorruptLog)

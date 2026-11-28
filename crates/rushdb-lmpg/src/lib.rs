@@ -1076,6 +1076,7 @@ fn sort_rank(m: &Mutation) -> (u8, u64) {
         | Mutation::DropIndex { .. }
         | Mutation::IndexDrop { .. }
         | Mutation::IndexApplied { .. } => (8, 9),
+        Mutation::RecordAbortedOutcome { .. } | Mutation::SweepReceipts { .. } => (8, 12),
     }
 }
 

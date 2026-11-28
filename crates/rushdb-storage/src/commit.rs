@@ -8,6 +8,7 @@ use super::{
     PendingCommit, PreparedCommand, RefCell, SequencerState, Serialize, StorageError, Store,
     TenantId, TxAccumulator, Txn, TxnBase, Uuid, LAST_APPLIED_KEY,
 };
+use rushdb_types::command::Mutation;
 
 /// Reason prefix of a [`CommitOutcome::Conflicted`] caused by a read
 /// dependency that a later commit wrote (first-committer-wins).
@@ -73,31 +74,20 @@ impl Store {
     /// # Errors
     /// Returns [`StorageError::CorruptLog`] when no expander is installed and
     /// [`StorageError::Builder`] when expansion fails.
-    fn expand_commit_ops(
+    pub(super) fn expand_commit_ops(
         &self,
         ci: u64,
         batch: &CommitBatch,
         payload_bytes: &[u8],
         mut txn: Txn<'_>,
     ) -> Result<Vec<Op>, StorageError> {
-        let expander = self.health.guard(self.expander.read())?.clone();
-        let Some(expand) = expander.as_ref() else {
-            return Err(StorageError::CorruptLog);
-        };
-        expand(ci, batch, &mut txn).map_err(StorageError::Builder)?;
+        self.expand_batch(ci, batch, &mut txn, Some(payload_bytes))?;
         // A durable store derives the journal from the WAL instead;
         // an in-memory store has no WAL, so it keeps this row (test-mode only).
         if !self.is_durable() {
             let command_payload = rushdb_types::command_codec::encode(batch);
             txn.put(log_key(ci), wal::encode_wal_record(0, ci, &command_payload));
         }
-        self.put_receipt(
-            &mut txn,
-            batch.commit_key,
-            OutcomeStatus::Committed,
-            ci,
-            Some(payload_bytes),
-        );
         txn.set(LAST_APPLIED_KEY.to_vec(), wal::encode_last_applied(0, ci));
         Ok(txn.drain())
     }
@@ -254,9 +244,10 @@ impl Store {
             };
         }
 
-        // Admission builds + validates against a stable read view. Aborts do
-        // NOT consume a commit-index slot, keeping the log dense and replay
-        // position-indexed. `ci` is only reserved after the build succeeds.
+        // Admission builds + validates against a stable read view. An abort's
+        // own writes never consume a commit-index slot, keeping the log dense
+        // and replay position-indexed; its terminal outcome is recorded as
+        // its own commit. `ci` is only reserved after the build succeeds.
         // Refresh the pending overlay, then plan and expand against it so the
         // command sees every lower-index commit whether or not it is published
         // yet (the property the shard lock used to guarantee). Phase A holds
@@ -277,7 +268,7 @@ impl Store {
         };
         let provisional = self.next_commit_index.load(Ordering::SeqCst);
         let build_deps = RefCell::new(DependencySet::default());
-        let (mut batch, payload) = {
+        let build_result = {
             // When an overlay is present it is authoritative, so the base reads
             // go through it and never touch the live map. Acquiring
             // `data.read()` here and then reading through the overlay would
@@ -307,19 +298,22 @@ impl Store {
             let build_started = std::time::Instant::now();
             let build_result = build(provisional, &mut txn);
             self.observe_phase(CommitPhase::Build, build_started);
-            match build_result {
-                Ok(outcome) => outcome,
-                Err(reason) => {
-                    drop(txn);
-                    if admission.is_some() {
-                        self.record_aborted_outcome_admitted(commit_key)?;
-                    } else {
-                        self.record_aborted_outcome(commit_key)?;
-                    }
-                    return Ok(CommitOutcome::Conflicted(reason));
-                }
+            build_result
+        };
+        // The data read guard is released: the aborted outcome is a commit,
+        // whose publication takes the data lock.
+        let (mut batch, payload) = match build_result {
+            Ok(outcome) => outcome,
+            Err(reason) => {
+                self.record_aborted_outcome_with(commit_key, admission)?;
+                return Ok(CommitOutcome::Conflicted(reason));
             }
         };
+        if batch.mutations.iter().any(Mutation::is_store_metadata) {
+            return Err(StorageError::Builder(
+                "store metadata mutations are written by the store itself".into(),
+            ));
+        }
         // The storage boundary owns idempotency. Planners cannot accidentally
         // emit a nil or mismatched key into the replicated command log.
         batch.commit_key = commit_key;
@@ -366,7 +360,7 @@ impl Store {
                 self.drain_and_publish();
             }
             if let Some(probe) = self.first_conflict_since(state, snapshot_ci, deps)? {
-                self.record_aborted_outcome_admitted(commit_key)?;
+                self.record_aborted_outcome_with(commit_key, admission)?;
                 return Ok(CommitOutcome::Conflicted(conflict_reason(
                     SERIALIZABLE_CONFLICT,
                     probe,
@@ -381,7 +375,7 @@ impl Store {
             if violated {
                 // Terminal and durable: a retry under the same commit key
                 // must discover `aborted`, never run again or report success.
-                self.record_aborted_outcome_admitted(commit_key)?;
+                self.record_aborted_outcome_with(commit_key, admission)?;
                 return Err(StorageError::Precondition {
                     path: rushdb_types::keys::describe_key(&pc.key),
                 });
@@ -691,7 +685,7 @@ impl Store {
                 Ok(outcome) => outcome,
                 Err(reason) => {
                     drop(txn);
-                    self.record_aborted_outcome_admitted(commit_key)?;
+                    self.record_aborted_outcome_with(commit_key, Some(admission))?;
                     return Ok(CommitOutcome::Conflicted(reason));
                 }
             }
@@ -702,7 +696,7 @@ impl Store {
         // Admission excludes concurrent logical writers through publication.
         // Select a tentative CI; reserve it only after successful expansion.
         let ci = {
-            let _guard = self.health.guard(self.publish_lock.lock())?;
+            let publish = self.health.guard(self.publish_lock.lock())?;
             // Publish any pending commits so the committed log is complete.
             self.drain_and_publish();
 
@@ -714,10 +708,11 @@ impl Store {
             // overlay too, so a dependency cannot be missed against an
             // unpublished writer.
             if let Some(probe) = self.first_conflict_since(&admission, snapshot_ci, &deps)? {
-                // An aborted tx consumes no commit index; the terminal aborted
-                // outcome is keyed by the commit key, so the contiguous
-                // publisher never has to fill a hole for it.
-                self.record_outcome_locked(commit_key, OutcomeStatus::Aborted, 0)?;
+                // An aborted tx's own writes consume no commit index; its
+                // terminal outcome is a commit of its own, published once the
+                // publish lock is released.
+                drop(publish);
+                self.record_aborted_outcome_with(commit_key, Some(admission))?;
                 return Ok(CommitOutcome::Conflicted(conflict_reason(
                     SERIALIZABLE_CONFLICT,
                     probe,
@@ -729,7 +724,8 @@ impl Store {
                 let violated =
                     exists != matches!(pc.kind, rushdb_types::command::PreconditionKind::Exists);
                 if violated {
-                    self.record_outcome_locked(commit_key, OutcomeStatus::Aborted, 0)?;
+                    drop(publish);
+                    self.record_aborted_outcome_with(commit_key, Some(admission))?;
                     return Err(StorageError::Precondition {
                         path: rushdb_types::keys::describe_key(&pc.key),
                     });
@@ -1116,12 +1112,12 @@ impl Store {
         // scoped to this block: `enqueue_and_publish` must be able to become
         // the publisher afterwards.
         let ci = {
-            let _guard = self.health.guard(self.publish_lock.lock())?;
+            let publish = self.health.guard(self.publish_lock.lock())?;
             self.drain_and_publish();
             // The slot is reserved only after every abort check passes. An
-            // aborted transaction must NOT consume a commit index: it records
-            // a terminal aborted outcome keyed by its commit key, and the
-            // contiguous publisher never has to fill a hole for it.
+            // aborted transaction's writes never take this slot: its terminal
+            // outcome, keyed by its commit key, is recorded as its own commit
+            // once the publish lock is released.
             let published = self.published.load(Ordering::SeqCst);
 
             // Authorization revalidation runs before the generic read/write
@@ -1134,7 +1130,8 @@ impl Store {
                 let read =
                     |key: &[u8]| -> Result<Option<Vec<u8>>, StorageError> { self.try_get(key) };
                 if let Err(reason) = revalidate(&read) {
-                    self.record_outcome_locked(commit_key, OutcomeStatus::Aborted, 0)?;
+                    drop(publish);
+                    self.record_aborted_outcome_with(commit_key, admission)?;
                     return Err(StorageError::Builder(reason));
                 }
             }
@@ -1164,7 +1161,8 @@ impl Store {
                 }
             }
             if let Some(probe) = conflicted {
-                self.record_outcome_locked(commit_key, OutcomeStatus::Aborted, 0)?;
+                drop(publish);
+                self.record_aborted_outcome_with(commit_key, admission)?;
                 return Err(StorageError::Builder(conflict_reason(
                     TRANSACTION_CONFLICT,
                     probe,
@@ -1194,7 +1192,8 @@ impl Store {
                 let violated =
                     exists != matches!(pc.kind, rushdb_types::command::PreconditionKind::Exists);
                 if violated {
-                    self.record_outcome_locked(commit_key, OutcomeStatus::Aborted, 0)?;
+                    drop(publish);
+                    self.record_aborted_outcome_with(commit_key, admission)?;
                     return Err(StorageError::Precondition {
                         path: rushdb_types::keys::describe_key(&pc.key),
                     });

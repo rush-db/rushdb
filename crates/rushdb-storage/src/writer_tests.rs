@@ -179,8 +179,9 @@ fn two_transactions_writing_one_key_cannot_both_commit() {
         second_outcome.is_err(),
         "second writer must observe the first commit as a conflict: {second_outcome:?}"
     );
-    assert_eq!(store.committed_version(), 1);
-    assert_eq!(store.next_commit_index.load(Ordering::SeqCst), 2);
+    // The first commit, then the second's aborted outcome: no hole.
+    assert_eq!(store.committed_version(), 2);
+    assert_eq!(store.next_commit_index.load(Ordering::SeqCst), 3);
 }
 
 #[test]
@@ -470,7 +471,8 @@ fn replicated_apply_cannot_overwrite_a_terminal_abort() {
         store.try_outcome_for(key).unwrap(),
         Some(OutcomeKind::Aborted)
     );
-    assert_eq!(store.committed_version(), 0);
+    // The outcome is a commit; the refused batch is not.
+    assert_eq!(store.committed_version(), 1);
 }
 
 #[test]
@@ -1111,5 +1113,9 @@ fn a_conflict_published_while_a_commit_scans_outside_the_gate_still_aborts_it() 
         matches!(&outcome, Err(StorageError::Builder(reason)) if reason.starts_with("transaction_conflict")),
         "{outcome:?}"
     );
-    assert_eq!(store.committed_version(), 1, "only the writer committed");
+    assert_eq!(
+        store.committed_version(),
+        2,
+        "only the writer's data and the reader's aborted outcome committed"
+    );
 }

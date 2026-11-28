@@ -4,6 +4,30 @@ This project follows [Semantic Versioning](https://semver.org/). Release notes
 describe observable engine and protocol changes; migration instructions belong
 in [`docs/manual/operations/upgrading-from-2x.md`](docs/manual/operations/upgrading-from-2x.md).
 
+## 3.0.16 — unreleased
+
+### Changed
+
+- **Breaking: the store format is version 8, the WAL framing version 3 and
+  the command format version 2.** One one-way change, made at the first
+  start and rewriting nothing: a format 7 store is recorded as format 8, and
+  new WAL records are written in framing 3. Earlier WAL records and logs in
+  command format 1 are still read. A store opened by 3.0.16, its WAL, and a
+  base backup taken by 3.0.16 are refused by earlier releases: take a base
+  backup before upgrading if you may need to roll back, and roll back by
+  restoring it with the earlier binary. Followers must run 3.0.16 before
+  their leader does.
+  - The WAL logs each vector once: a vector the commit's operations already
+    store is left out of the logged command and put back from them when the
+    record is read, so a vector load writes about half as much WAL.
+  - An aborted commit's outcome and each batch of the retry-receipt sweep
+    are commits of their own. An abort's own writes never consume an index;
+    its terminal outcome is recorded as its own commit, reaches the WAL and
+    replicates. A retry under an aborted commit key reports the abort after
+    a restart and on a follower that takes over, and an online compaction
+    is no longer given up when an abort or a sweep lands. The commit index
+    can therefore advance by more than a client's own commits.
+
 ## 3.0.15 — 2026-11-24
 
 A patch release for unique indexes.

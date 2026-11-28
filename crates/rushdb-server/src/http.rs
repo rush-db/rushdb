@@ -581,9 +581,14 @@ impl HistoryGc {
         // `self.max_keys_per_tick` until the backlog is gone or a fifth
         // of the tick period has passed (SOAK-1: a fixed batch per
         // tick fell behind sustained writes).
-        let swept = store.sweep_expired_receipts(self.max_keys_per_tick, self.sweep_budget())?;
-        if swept > 0 {
-            tracing::debug!(swept, "expired retry receipts removed");
+        // A sweep is a commit, so a follower leaves it to the leader,
+        // whose sweep commits it applies to its own receipts.
+        if !node.is_following() {
+            let swept =
+                store.sweep_expired_receipts(self.max_keys_per_tick, self.sweep_budget())?;
+            if swept > 0 {
+                tracing::debug!(swept, "expired retry receipts removed");
+            }
         }
         let step = node.observe_maintenance_step("receipts", step);
         // Reclaim embedding slots superseded below the history floor.
