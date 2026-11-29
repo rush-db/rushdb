@@ -51,9 +51,10 @@ sudo install -d -o rushdb -g rushdb -m 0750 /var/lib/rushdb
 ## Run in a container
 
 The `rushdb/rushdb` image (also `ghcr.io/rush-db/rushdb`) packages the
-release binary for `linux/amd64` and `linux/arm64` on a distroless base and
-runs as uid 65532. It sets `RUSHDB_LISTEN=0.0.0.0`, `RUSHDB_DATA_DIR=/data`
-and `RUSHDB_ALLOW_INSECURE_LISTEN=true`, exposes 3000 (HTTP) and 5432
+release binary for `linux/amd64` and `linux/arm64` on a distroless Debian 13
+base without OpenSSL (glibc and the C++ runtime only) and runs as uid 65532.
+It sets `RUSHDB_LISTEN=0.0.0.0`, `RUSHDB_DATA_DIR=/data` and
+`RUSHDB_ALLOW_INSECURE_LISTEN=true`, exposes 3000 (HTTP) and 5432
 (PostgreSQL wire), and checks health with `rushdb health`. The entrypoint is
 `rushdb serve`, so arguments after the image name are server options.
 

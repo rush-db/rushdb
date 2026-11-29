@@ -50,6 +50,14 @@ and durability, with one one-way storage change.
   `ef` 128. Segments built earlier keep opening as 16-bit graphs, and an
   index holding both answers from both. `vector-graph-scalar` (`i8`, the
   default, or `f16`) chooses the scalar of new segments.
+- **The container image runs on Debian 13, without OpenSSL.** Its base is
+  now distroless `base-nossl-debian13`, with the C++ runtime the server
+  links (`libstdc++6` and `libgcc-s1`) added from Debian 13 and recorded as
+  packages, instead of `cc-debian12`. The server never used OpenSSL (its
+  TLS is rustls), and every finding an image scanner reported for the
+  image was in its base: the new image carries no OpenSSL and far fewer
+  findings. The binary, and the image's user, volume, ports, environment,
+  health check and entrypoint, are unchanged.
 - **`/ready` reports a background job that keeps failing**, with 503 and
   the jobs' names, once one has failed for its limit (a minute by
   default) while it keeps retrying. History GC and the WAL archiver are

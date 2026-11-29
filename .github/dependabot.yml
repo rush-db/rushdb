@@ -6,3 +6,8 @@ updates:
   - package-ecosystem: github-actions
     directory: "/"
     schedule: { interval: weekly }
+  # The Dockerfile's base images are pinned by digest; this keeps the pins
+  # current with their tags.
+  - package-ecosystem: docker
+    directory: "/"
+    schedule: { interval: weekly }
