@@ -46,7 +46,7 @@ jobs:
       - name: Lockfile for this target
         run: python3 scripts/sbom-lockfile.py ${{ matrix.target }} "$RUNNER_TEMP/sbom"
       - name: Generate source dependency SBOM
-        uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           path: ${{ runner.temp }}/sbom
           format: spdx-json
