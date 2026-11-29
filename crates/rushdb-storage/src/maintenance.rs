@@ -2,7 +2,7 @@
 //! All fallible operations consult store health before accessing shared state.
 
 use super::{
-    receipt, wal, Op, Ordering, ReadLimits, ScanProjection, StorageError, StorageStatistics, Store,
+    wal, Op, Ordering, ReadLimits, ScanProjection, StorageError, StorageStatistics, Store,
     RETENTION_CURSOR_KEY,
 };
 
@@ -35,9 +35,8 @@ pub enum CompactOutcome {
     NotDurable,
     /// The store is shutting down: no compaction starts.
     ShuttingDown,
-    /// An online compaction gave its copy up: a write that bypasses the
-    /// WAL (a receipt sweep, an aborted outcome) landed while it copied.
-    /// The next try starts over.
+    /// An online compaction gave its copy up: the store began shutting
+    /// down while it copied. The next try starts over.
     Abandoned,
     /// The file is over the automatic compaction's size cap: rewriting it
     /// would hold every request for minutes. Compact it offline
@@ -55,7 +54,7 @@ pub enum CompactOutcome {
 pub enum OnlineCompaction {
     /// Every store file was rewritten; the commit index reached.
     Compacted(u64),
-    /// A copy was given up (a shutdown, or a write that bypasses the WAL).
+    /// A copy was given up (the store began shutting down).
     Abandoned,
     /// The store has no file that can be compacted online (in-memory).
     Unsupported,
@@ -74,9 +73,9 @@ impl Store {
     /// swapped in; the store file is then unchanged.
     pub fn compact_online(&self) -> Result<OnlineCompaction, StorageError> {
         self.check_health()?;
-        let direct = self.direct_writes.load(Ordering::SeqCst);
-        let abandon =
-            || self.maintenance_aborted() || self.direct_writes.load(Ordering::SeqCst) != direct;
+        // Every write reaches the WAL (store metadata too), so the catch-up
+        // sees all of them: only a shutdown gives a copy up.
+        let abandon = || self.maintenance_aborted();
         let mut catch_up = |backend: &dyn crate::StorageBackend, shard: u32, from: u64, to: u64| {
             self.replay_wal_into(backend, shard, from, to)
         };
@@ -153,6 +152,7 @@ impl Store {
                 }
                 None => Vec::new(),
             };
+            // one-write-path: the catch-up replays WAL records into the copy.
             backend
                 .apply_many(&[crate::backend::CommitOps {
                     ci: header.lsn,
@@ -352,6 +352,8 @@ impl Store {
         let Some(backend) = self.primary_backend() else {
             return Ok(());
         };
+        // one-write-path: a node-local counter. A compacted copy that misses
+        // an advance resumes from the older cursor and only counts again.
         backend
             .apply(
                 &[Op::Set(
@@ -663,8 +665,8 @@ impl Store {
 
     /// Delete expired retry receipts in batches of `batch` until none are
     /// left or `budget` has elapsed, so the sweep keeps up with any commit
-    /// rate instead of removing a fixed number per maintenance tick. The
-    /// publish lock is released between batches, so commits interleave.
+    /// rate instead of removing a fixed number per maintenance tick. Each
+    /// batch is a commit of its own, so other commits interleave.
     /// Returns the number of receipts removed.
     ///
     /// # Errors
@@ -706,47 +708,38 @@ impl Store {
             .idempotency_window_seconds
             .saturating_mul(1000);
         let cutoff = self.receipt_now().saturating_sub(window_ms);
-        let view = self.read_view()?;
-        let mut cursor = view.scan(
-            crate::read_view::ScanBounds {
-                start: std::ops::Bound::Included(receipt::RECEIPT_EXP_PREFIX.to_vec()),
-                // Everything created strictly before the cutoff.
-                end: std::ops::Bound::Excluded(receipt::expiry_key(cutoff, uuid::Uuid::nil())),
-            },
-            ScanProjection::Keys,
-        )?;
-        let batch = cursor.next_batch(max_keys, usize::MAX)?;
-        let mut ops = Vec::with_capacity(batch.rows.len() * 2);
-        for row in &batch.rows {
-            let (created_ms, commit_key) = receipt::expiry_commit_key(&row.key)?;
-            let receipt_key = receipt::receipt_key(commit_key);
-            // A commit key reused after expiry has a newer receipt; only the
-            // receipt this index row describes goes.
-            if let Some(raw) = view.get(&receipt_key)? {
-                if receipt::decode(&raw)?.created_ms == created_ms {
-                    ops.push(Op::Purge(receipt_key));
-                }
+        // Receipts live in the shard of the commit that wrote them, and a
+        // commit purges its own shard only: one commit per shard with
+        // expired receipts, `max_keys` in all.
+        let mut swept = 0;
+        // At most 256 shards (`StorageResources::validate`).
+        let shards = u32::try_from(self.resource_config.shard_count).unwrap_or(u32::MAX);
+        for shard in 0..shards {
+            let rows = self
+                .expired_receipt_rows(shard, cutoff, max_keys - swept)?
+                .len();
+            if rows == 0 {
+                continue;
             }
-            ops.push(Op::Purge(row.key.clone()));
-        }
-        drop(cursor);
-        drop(view);
-        if batch.rows.is_empty() {
-            return Ok(0);
-        }
-        // The purge goes straight to the backends, so every receipt the view
-        // saw must be there first: one still in the gap would be written
-        // back after its purge.
-        self.wait_materialized()?;
-        self.direct_writes.fetch_add(1, Ordering::SeqCst);
-        {
-            let _guard = self.health.guard(self.publish_lock.lock())?;
-            for backend in self.all_backends() {
-                backend.apply(&ops, 0).map_err(StorageError::Durability)?;
+            // The purge is a commit of its own, expanded against the
+            // pending overlay, so a receipt still in flight is seen and none
+            // is written back after it. A follower applies the same commit
+            // to its own receipts.
+            self.commit_store_metadata(
+                vec![rushdb_types::command::Mutation::SweepReceipts {
+                    cutoff_ms: cutoff,
+                    max_keys: rows as u64,
+                    shard,
+                }],
+                None,
+            )?;
+            swept += rows;
+            if swept == max_keys {
+                break;
             }
         }
         self.receipts_swept
-            .fetch_add(batch.rows.len() as u64, Ordering::Relaxed);
-        Ok(batch.rows.len())
+            .fetch_add(swept as u64, Ordering::Relaxed);
+        Ok(swept)
     }
 }

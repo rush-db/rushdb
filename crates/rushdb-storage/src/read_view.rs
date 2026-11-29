@@ -127,6 +127,9 @@ pub struct ReadView {
     // only narrows copying limits. This avoids reopening a later snapshot.
     parent: Option<Arc<ReadView>>,
     materialization_limit: usize,
+    // Where this view reports what it reads (SQL DML read sets). `None` on
+    // ordinary views; children inherit it.
+    recorder: Option<Arc<crate::ReadRecorder>>,
 }
 
 impl Store {
@@ -292,6 +295,7 @@ impl Store {
             cancellation,
             parent: None,
             materialization_limit: 64 * 1024 * 1024,
+            recorder: None,
         })
     }
 }
@@ -398,7 +402,49 @@ impl ReadView {
             cancellation: self.cancellation.clone(),
             parent: Some(self.clone()),
             materialization_limit: self.materialization_limit.min(bytes),
+            recorder: self.recorder.clone(),
         })
+    }
+
+    /// A child view over this exact pinned snapshot that reports every key
+    /// and range it reads to `recorder`, so a commit can be validated against
+    /// those reads alone. Resident layers miss on it (their answers are not
+    /// described as keys), so it reads storage.
+    #[must_use]
+    pub fn recording(self: &Arc<Self>, recorder: Arc<crate::ReadRecorder>) -> Arc<ReadView> {
+        Arc::new(ReadView {
+            health: Arc::clone(&self.health),
+            pins: self.pins.clone(),
+            cancellations: self.cancellations.clone(),
+            ci: self.ci,
+            deriver: self.deriver.clone(),
+            derived_health: Arc::clone(&self.derived_health),
+            residents: Arc::clone(&self.residents),
+            pin_generation: self.pin_generation,
+            native_current: self.native_current,
+            views: None,
+            backends: Vec::new(),
+            limits: self.limits,
+            cancellation: self.cancellation.clone(),
+            parent: Some(self.clone()),
+            materialization_limit: self.materialization_limit,
+            recorder: Some(recorder),
+        })
+    }
+
+    /// Whether this view reports its reads ([`Self::recording`]).
+    #[must_use]
+    pub fn records_reads(&self) -> bool {
+        self.recorder.is_some()
+    }
+
+    /// Note a read this view cannot describe as keys, such as a text index
+    /// search: a recording view's read set widens to its fallback prefix.
+    /// No effect on other views.
+    pub fn record_opaque_read(&self) {
+        if let Some(recorder) = &self.recorder {
+            recorder.widen();
+        }
     }
 
     /// Check cancellation between non-storage operations (for example,
@@ -523,6 +569,33 @@ impl ReadView {
         limits: ReadLimits,
         visit: impl FnOnce(Option<&[u8]>) -> R,
     ) -> Result<R, StorageError> {
+        if let Some(recorder) = &self.recorder {
+            recorder.point(key);
+        }
+        self.visit_unrecorded(key, projection, limits, visit)
+    }
+
+    /// Read one key that only shapes how a read is split, never which rows
+    /// it returns (an allocator watermark sizing a walk's parts): a recording
+    /// view does not record it, so a write that only moves it is no
+    /// conflict. The caller's recorded ranges must cover every row the
+    /// value could bound. Otherwise the same read as [`Self::get`].
+    ///
+    /// # Errors
+    /// The same as [`Self::get`].
+    pub fn get_statistic(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
+        self.visit_unrecorded(key, ScanProjection::KeyValue, self.limits, |value| {
+            value.map(<[u8]>::to_vec)
+        })
+    }
+
+    fn visit_unrecorded<R>(
+        &self,
+        key: &[u8],
+        projection: ScanProjection,
+        limits: ReadLimits,
+        visit: impl FnOnce(Option<&[u8]>) -> R,
+    ) -> Result<R, StorageError> {
         self.health.check()?;
         self.cancellation.check()?;
         limits.check_item(key.len(), 0)?;
@@ -565,6 +638,9 @@ impl ReadView {
     pub fn last_key(&self, bounds: ScanBounds) -> Result<Option<Vec<u8>>, StorageError> {
         if bounds.is_empty()? {
             return Ok(None);
+        }
+        if let Some(recorder) = &self.recorder {
+            recorder.scan(&bounds);
         }
         let mut upper = bounds.end;
         while let Some(key) = self.next_key(&bounds.start, &upper, ScanDirection::Reverse)? {
@@ -634,6 +710,9 @@ impl ReadView {
             }
         }
         let empty = bounds.is_empty()?;
+        if let (Some(recorder), false) = (&self.recorder, empty) {
+            recorder.scan(&bounds);
+        }
         Ok(ScanCursor {
             view: self,
             lower: bounds.start,

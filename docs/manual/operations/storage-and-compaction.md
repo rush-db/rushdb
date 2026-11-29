@@ -87,10 +87,10 @@ How the file is rewritten depends on its size:
   replaces the file under a short hold of the database (the last few
   commits are applied during it). `/ready` stays 200 throughout. The copy
   needs free disk for the live data; WAL segments are kept until it is in.
-  The start is logged (`online storage compaction started`). If a write
-  that does not go through the WAL lands meanwhile (a receipt sweep, the
-  outcome of an aborted commit) the copy is given up and the next interval
-  starts over. A copy left behind by a crash is removed at the next start.
+  The start is logged (`online storage compaction started`). Every write
+  goes through the WAL, receipt sweeps and aborted outcomes included, so
+  only a shutdown gives the copy up. A copy left behind by a crash is
+  removed at the next start.
 
 If a reader holds the store, the server retries for up to 2 s, then defers
 to the next interval. Outcomes are logged: `storage compaction complete`

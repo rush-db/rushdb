@@ -120,34 +120,45 @@ impl Partial {
         (columns, at): (&[Arc<Column>], usize),
         cache: &mut GroupCache,
     ) -> Result<usize, QueryError> {
-        let mut added = 0usize;
-        let position = match cache.find(&coded.key_slots, columns, at) {
-            Ok(position) => position,
-            Err(key) => {
-                self.scratch.clear();
-                for slot in &coded.key_slots {
-                    let cell = slot.and_then(|slot| columns[slot].cell(at));
-                    self.scratch.push(Key::of_group(cell.as_ref()));
-                }
-                let position = if let Some(position) = self.index.get(self.scratch.as_slice()) {
-                    *position
-                } else {
-                    if self.groups.len() >= MAX_AGGREGATE_BUCKETS {
-                        return Err(too_many_groups());
-                    }
-                    let group = Group::new(plan, self.scratch.clone());
-                    self.index.insert(self.scratch.clone(), self.groups.len());
-                    added = group.bytes();
-                    self.groups.push(group);
-                    self.groups.len() - 1
-                };
-                cache.insert(key, position);
-                position
-            }
-        };
+        let (position, added) = self.group_at((plan, coded), (columns, at), cache)?;
         let group = &mut self.groups[position];
-        added = added.saturating_add(apply_coded(group, plan, columns, at)?);
-        Ok(added)
+        Ok(added.saturating_add(apply_coded(group, plan, columns, at)?))
+    }
+
+    /// The group of member `at`, created (in first-appearance order) when
+    /// it is new, with the bytes a new group holds.
+    ///
+    /// # Errors
+    /// Returns the group cap.
+    pub(super) fn group_at(
+        &mut self,
+        (plan, coded): (&RowPlan<'_>, &CodedPlan),
+        (columns, at): (&[Arc<Column>], usize),
+        cache: &mut GroupCache,
+    ) -> Result<(usize, usize), QueryError> {
+        let key = match cache.find(&coded.key_slots, columns, at) {
+            Ok(position) => return Ok((position, 0)),
+            Err(key) => key,
+        };
+        self.scratch.clear();
+        for slot in &coded.key_slots {
+            let cell = slot.and_then(|slot| columns[slot].cell(at));
+            self.scratch.push(Key::of_group(cell.as_ref()));
+        }
+        let (position, added) = if let Some(position) = self.index.get(self.scratch.as_slice()) {
+            (*position, 0)
+        } else {
+            if self.groups.len() >= MAX_AGGREGATE_BUCKETS {
+                return Err(too_many_groups());
+            }
+            let group = Group::new(plan, self.scratch.clone());
+            self.index.insert(self.scratch.clone(), self.groups.len());
+            let added = group.bytes();
+            self.groups.push(group);
+            (self.groups.len() - 1, added)
+        };
+        cache.insert(key, position);
+        Ok((position, added))
     }
 }
 
@@ -204,7 +215,7 @@ fn apply_coded(
 
 /// `Cell::number` of member `at`'s cell, building the cell only for a value
 /// of another type.
-fn number_at(column: Option<&Column>, at: usize) -> Option<Result<f64, QueryError>> {
+pub(super) fn number_at(column: Option<&Column>, at: usize) -> Option<Result<f64, QueryError>> {
     let column = column?;
     match column.number(at) {
         Some(Number::Float(float)) => Some(Ok(float)),
@@ -218,7 +229,7 @@ impl Extreme {
     /// [`Extreme::offer`] of an integer or a float: the same first value and
     /// the same comparison (`Cell::ordered`, then the canonical order),
     /// without cloning cells to compare them. Numbers hold no heap bytes.
-    fn offer_number(&mut self, number: Number, is_min: bool) {
+    pub(super) fn offer_number(&mut self, number: Number, is_min: bool) {
         let cell = || match number {
             Number::Int(int) => Cell::Int(int),
             Number::Float(float) => Cell::Float(float),

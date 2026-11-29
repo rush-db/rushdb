@@ -366,8 +366,9 @@ pub fn prune_archive(
 }
 
 /// Take a physical base backup of `data_dir` into `out_dir`: copy every
-/// `rushdb*.redb` file and write a CRC manifest pinned at `commit_index`.
-/// Intended to run offline (`rushdb serve --backup-base`).
+/// store file, the layout manifest, `config.yml` and the text indexes
+/// (`text/`), and write a CRC manifest pinned at `commit_index`. Intended
+/// to run offline (`rushdb serve --backup-base`).
 ///
 /// # Errors
 /// Returns a message when the data directory has no store file, or a copy/CRC
@@ -387,37 +388,13 @@ pub fn backup_base(
     let staging = out_dir.with_extension(format!("backup-{}", uuid::Uuid::now_v7()));
     let base_dir = staging.join(BASE_SUBDIR);
     std::fs::create_dir_all(&base_dir).map_err(|e| format!("create base dir: {e}"))?;
-    let mut files = Vec::new();
-    let mut found = false;
-    for entry in std::fs::read_dir(data_dir).map_err(|e| format!("read data dir: {e}"))? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let name = entry.file_name().to_string_lossy().into_owned();
-        // The store file(s) plus `config.yml` (needed to bootstrap the restored
-        // directory; it holds no secrets).
-        let is_store = layout_shards.iter().any(|shard| shard == &name);
-        let is_layout = name.starts_with("rushdb") && name.ends_with(".layout.json");
-        let is_config = name == "config.yml";
-        if !is_store && !is_layout && !is_config {
-            continue;
+    let files = match copy_base_files(data_dir, &base_dir, &layout_shards) {
+        Ok(files) => files,
+        Err(error) => {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(error);
         }
-        found |= is_store;
-        let src = entry.path();
-        let dst = base_dir.join(&name);
-        copy_file_streaming(&src, &dst).map_err(|e| format!("copy {name}: {e}"))?;
-        let (bytes, checksum) = file_size_crc32(&dst)?;
-        files.push(BaseFile {
-            name,
-            bytes,
-            crc32: checksum,
-        });
-    }
-    if !found {
-        return Err(format!(
-            "no `rushdb*.redb` store file in `{}`",
-            data_dir.display()
-        ));
-    }
-    files.sort_by(|a, b| a.name.cmp(&b.name));
+    };
     let manifest = BaseManifest {
         format_version: BASE_FORMAT_VERSION,
         command_version: BASE_COMMAND_VERSION,
@@ -498,8 +475,10 @@ pub fn backup_base_online(
     Ok(manifest)
 }
 
-/// Copy the store file(s), layout manifests and `config.yml` of `data_dir`
-/// into `base_dir`, with their sizes and CRCs, sorted by name.
+/// Copy the store file(s), layout manifests, `config.yml` and the text
+/// indexes (`text/`, as relative `/` paths) of `data_dir` into `base_dir`,
+/// with their sizes and CRCs, sorted by name. The text indexes are part of
+/// the base because a restored store does not hold their documents.
 fn copy_base_files(
     data_dir: &Path,
     base_dir: &Path,
@@ -532,8 +511,67 @@ fn copy_base_files(
             data_dir.display()
         ));
     }
+    copy_tree(
+        &data_dir.join(TEXT_SUBDIR),
+        base_dir,
+        TEXT_SUBDIR,
+        &mut files,
+    )?;
     files.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(files)
+}
+
+/// The text indexes' directory in a data directory and in a base.
+const TEXT_SUBDIR: &str = "text";
+
+/// Copy every regular file under `src` into `base_dir/<prefix>/…`, recording
+/// each as `<prefix>/<relative path>`. A missing `src` copies nothing.
+fn copy_tree(
+    src: &Path,
+    base_dir: &Path,
+    prefix: &str,
+    files: &mut Vec<BaseFile>,
+) -> Result<(), String> {
+    let entries = match std::fs::read_dir(src) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("read {prefix}: {error}")),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let name = format!("{prefix}/{}", entry.file_name().to_string_lossy());
+        let kind = entry.file_type().map_err(|e| format!("stat {name}: {e}"))?;
+        if kind.is_dir() {
+            copy_tree(&entry.path(), base_dir, &name, files)?;
+        } else if kind.is_file() {
+            let dst = base_dir.join(&name);
+            if let Some(parent) = dst.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| format!("create {name}: {e}"))?;
+            }
+            copy_file_streaming(&entry.path(), &dst).map_err(|e| format!("copy {name}: {e}"))?;
+            let (bytes, checksum) = file_size_crc32(&dst)?;
+            files.push(BaseFile {
+                name,
+                bytes,
+                crc32: checksum,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// A base file name as a relative path inside the base: plain components
+/// only, so a manifest cannot name a file outside it.
+fn base_relative(name: &str) -> Result<&Path, String> {
+    let path = Path::new(name);
+    if name.is_empty()
+        || !path
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)))
+    {
+        return Err(format!("base file name `{name}` is not a relative path"));
+    }
+    Ok(path)
 }
 
 /// Validate the persisted layout manifest and return the exact physical files
@@ -634,10 +672,12 @@ pub fn read_manifest(base_dir: &Path) -> Result<BaseManifest, String> {
             manifest.format_version
         ));
     }
-    if manifest.command_version != BASE_COMMAND_VERSION {
+    // A base taken by an earlier release restores: its log replays here.
+    if !rushdb_types::command::command_version_supported(manifest.command_version) {
         return Err(format!(
-            "unsupported command format {} (expected {BASE_COMMAND_VERSION})",
-            manifest.command_version
+            "unsupported command format {} (expected {}..={BASE_COMMAND_VERSION})",
+            manifest.command_version,
+            rushdb_types::command::OLDEST_COMMAND_VERSION
         ));
     }
     if manifest.protocol_version != BASE_PROTOCOL_VERSION {
@@ -681,7 +721,7 @@ pub fn read_manifest(base_dir: &Path) -> Result<BaseManifest, String> {
 pub fn verify_base(base_dir: &Path) -> Result<u64, String> {
     let manifest = read_manifest(base_dir)?;
     for file in &manifest.files {
-        let path = base_dir.join(BASE_SUBDIR).join(&file.name);
+        let path = base_dir.join(BASE_SUBDIR).join(base_relative(&file.name)?);
         let (bytes, checksum) = file_size_crc32(&path)?;
         if bytes != file.bytes {
             return Err(format!(
@@ -714,8 +754,21 @@ pub fn restore_base_into(base_dir: &Path, data_dir: &Path) -> Result<u64, String
     let temporary = data_dir.with_extension(format!("restore-{}", uuid::Uuid::now_v7()));
     std::fs::create_dir_all(&temporary).map_err(|e| format!("create restore staging dir: {e}"))?;
     for file in &manifest.files {
-        let src = base_dir.join(BASE_SUBDIR).join(&file.name);
-        let dst = temporary.join(&file.name);
+        let relative = match base_relative(&file.name) {
+            Ok(relative) => relative,
+            Err(error) => {
+                let _ = std::fs::remove_dir_all(&temporary);
+                return Err(error);
+            }
+        };
+        let src = base_dir.join(BASE_SUBDIR).join(relative);
+        let dst = temporary.join(relative);
+        if let Some(parent) = dst.parent() {
+            if let Err(error) = std::fs::create_dir_all(parent) {
+                let _ = std::fs::remove_dir_all(&temporary);
+                return Err(format!("create {}: {error}", file.name));
+            }
+        }
         if let Err(error) = copy_file_streaming(&src, &dst) {
             let _ = std::fs::remove_dir_all(&temporary);
             return Err(format!("copy {}: {error}", file.name));

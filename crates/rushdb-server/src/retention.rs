@@ -267,6 +267,12 @@ impl RetentionConsumers {
         self.floors = floors;
     }
 
+    /// Lease length in milliseconds (`0`: claims never expire).
+    #[must_use]
+    pub fn lease_ms(&self) -> u64 {
+        self.lease_ms
+    }
+
     /// Copy the leases for durable persistence.
     #[must_use]
     pub fn snapshot(&self) -> std::collections::BTreeMap<String, ConsumerLease> {

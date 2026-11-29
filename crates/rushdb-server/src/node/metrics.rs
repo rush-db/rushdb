@@ -19,6 +19,9 @@ pub struct Metrics {
     budget_used: prometheus::IntGaugeVec,
     budget_peak: prometheus::IntGaugeVec,
     budget_limit: prometheus::IntGaugeVec,
+    budget_class_bytes: prometheus::IntGaugeVec,
+    budget_class_refused: prometheus::IntCounterVec,
+    budget_class_evicted: prometheus::IntCounterVec,
     rows: prometheus::IntCounterVec,
     records: prometheus::IntGaugeVec,
     bytes: prometheus::IntGaugeVec,
@@ -43,6 +46,14 @@ pub struct Metrics {
     phase_token_wait_seconds: prometheus::CounterVec,
     /// Where a request's time goes, by stage ([`crate::http`] names them).
     request_stages: prometheus::HistogramVec,
+    /// Background jobs ([`crate::jobs`]), by job: steps run, failed steps,
+    /// the current run of failures, the last success and step time.
+    job_steps: prometheus::IntCounterVec,
+    job_failures: prometheus::IntCounterVec,
+    job_consecutive_failures: prometheus::IntGaugeVec,
+    job_last_success: prometheus::GaugeVec,
+    job_last_step: prometheus::GaugeVec,
+    job_failing: prometheus::GaugeVec,
     storage_admission_wait_ms: prometheus::IntCounter,
     storage_checkpoints: prometheus::IntCounter,
     storage_checkpoint_wait_ms: prometheus::IntCounter,
@@ -347,6 +358,33 @@ impl Metrics {
             &["pool"],
         )
         .expect("valid Prometheus metric");
+        // Revamp 8: the managed budget by class. Retained bytes give way
+        // (evicted, least recently used first) before a commit or a
+        // request is refused.
+        let budget_class_bytes = prometheus::IntGaugeVec::new(
+            prometheus::Opts::new(
+                "rushdb_budget_class_bytes",
+                "Managed bytes by class (commit, request, retained): current (kind=used) and peak",
+            ),
+            &["class", "kind"],
+        )
+        .expect("valid Prometheus metric");
+        let budget_class_refused = prometheus::IntCounterVec::new(
+            prometheus::Opts::new(
+                "rushdb_budget_class_refused_total",
+                "Reservations of a class refused after retained bytes were evicted",
+            ),
+            &["class"],
+        )
+        .expect("valid Prometheus metric");
+        let budget_class_evicted = prometheus::IntCounterVec::new(
+            prometheus::Opts::new(
+                "rushdb_budget_class_evicted_bytes_total",
+                "Retained bytes evicted to make room for a class",
+            ),
+            &["class"],
+        )
+        .expect("valid Prometheus metric");
         // Pure usage metrics (3.0): rows returned per query, records stored,
         // approximate bytes stored, and commit latency — all as numbers.
         let rows = prometheus::IntCounterVec::new(
@@ -498,6 +536,53 @@ impl Metrics {
             )
             .buckets(BUCKETS.to_vec()),
             &["stage"],
+        )
+        .expect("valid Prometheus metric");
+        let job = |name: &str, help: &str| prometheus::Opts::new(name, help);
+        let job_steps = prometheus::IntCounterVec::new(
+            job("rushdb_job_steps_total", "Background job steps run, by job"),
+            &["job"],
+        )
+        .expect("valid Prometheus metric");
+        let job_failures = prometheus::IntCounterVec::new(
+            job(
+                "rushdb_job_failures_total",
+                "Background job steps that failed (and were retried), by job",
+            ),
+            &["job"],
+        )
+        .expect("valid Prometheus metric");
+        let job_consecutive_failures = prometheus::IntGaugeVec::new(
+            job(
+                "rushdb_job_consecutive_failures",
+                "Background job steps failed in a row since the last success, by job",
+            ),
+            &["job"],
+        )
+        .expect("valid Prometheus metric");
+        let job_last_success = prometheus::GaugeVec::new(
+            job(
+                "rushdb_job_last_success_timestamp_seconds",
+                "Unix time of a background job's last successful step (0: none yet), by job",
+            ),
+            &["job"],
+        )
+        .expect("valid Prometheus metric");
+        let job_last_step = prometheus::GaugeVec::new(
+            job(
+                "rushdb_job_last_step_seconds",
+                "Seconds a background job's last step took, by job",
+            ),
+            &["job"],
+        )
+        .expect("valid Prometheus metric");
+        let job_failing = prometheus::GaugeVec::new(
+            job(
+                "rushdb_job_failing_seconds",
+                "Seconds a background job has been failing without a success (0: its last \
+                 step succeeded), by job",
+            ),
+            &["job"],
         )
         .expect("valid Prometheus metric");
         let storage_admission_wait_ms = prometheus::IntCounter::new(
@@ -675,6 +760,9 @@ impl Metrics {
             Box::new(budget_used.clone()),
             Box::new(budget_peak.clone()),
             Box::new(budget_limit.clone()),
+            Box::new(budget_class_bytes.clone()),
+            Box::new(budget_class_refused.clone()),
+            Box::new(budget_class_evicted.clone()),
             Box::new(rows.clone()),
             Box::new(records.clone()),
             Box::new(bytes.clone()),
@@ -695,6 +783,12 @@ impl Metrics {
             Box::new(phase_token_waits.clone()),
             Box::new(phase_token_wait_seconds.clone()),
             Box::new(request_stages.clone()),
+            Box::new(job_steps.clone()),
+            Box::new(job_failures.clone()),
+            Box::new(job_consecutive_failures.clone()),
+            Box::new(job_last_success.clone()),
+            Box::new(job_last_step.clone()),
+            Box::new(job_failing.clone()),
             Box::new(storage_admission_wait_ms.clone()),
             Box::new(storage_checkpoints.clone()),
             Box::new(storage_checkpoint_wait_ms.clone()),
@@ -753,6 +847,9 @@ impl Metrics {
             budget_used,
             budget_peak,
             budget_limit,
+            budget_class_bytes,
+            budget_class_refused,
+            budget_class_evicted,
             rows,
             records,
             bytes,
@@ -773,6 +870,12 @@ impl Metrics {
             phase_token_waits,
             phase_token_wait_seconds,
             request_stages,
+            job_steps,
+            job_failures,
+            job_consecutive_failures,
+            job_last_success,
+            job_last_step,
+            job_failing,
             storage_admission_wait_ms,
             storage_checkpoints,
             storage_checkpoint_wait_ms,
@@ -848,6 +951,27 @@ impl Metrics {
         self.boot_phase.with_label_values(&[phase]).observe(seconds);
     }
 
+    /// Revamp 8: managed bytes, refusals and evictions by budget class.
+    fn observe_budget_classes(&self, managed: &rushdb_storage::resources::ByteBudget) {
+        for class in rushdb_storage::resources::BudgetClass::ALL {
+            let snap = managed.class_snapshot(class);
+            let label = class.as_str();
+            for (kind, bytes) in [("used", snap.used), ("peak", snap.peak)] {
+                self.budget_class_bytes
+                    .with_label_values(&[label, kind])
+                    .set(i64::try_from(bytes).unwrap_or(i64::MAX));
+            }
+            advance(
+                &self.budget_class_refused.with_label_values(&[label]),
+                i64::try_from(snap.refused).unwrap_or(i64::MAX),
+            );
+            advance(
+                &self.budget_class_evicted.with_label_values(&[label]),
+                i64::try_from(snap.evicted_for).unwrap_or(i64::MAX),
+            );
+        }
+    }
+
     #[expect(
         clippy::cast_possible_wrap,
         reason = "every value is clamped to i64::MAX (or saturating) before conversion; metrics and byte counts cannot exceed i64 in practice"
@@ -886,6 +1010,7 @@ impl Metrics {
                 .with_label_values(&[pool])
                 .set(snap.limit as i64);
         }
+        self.observe_budget_classes(&store.resource_budget());
         // Per-adapter attribution children, same gauge family. Each
         // is `None` iff its shared parent (cache/phase) is disabled.
         for (pool, budget) in [
@@ -997,6 +1122,38 @@ pub(super) fn disk_free_ok(_path: &std::path::Path, _threshold_percent: u8) -> O
 
 /// Advance a counter to a cumulative total read from the engine. Totals only
 /// grow; a smaller reading (never expected) leaves the counter unchanged.
+impl Metrics {
+    /// The background jobs' state, read at this scrape.
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a timestamp in milliseconds and a step time in microseconds fit f64 \
+                  exactly for centuries"
+    )]
+    pub(super) fn observe_jobs(&self, jobs: &[crate::jobs::JobSnapshot]) {
+        let total = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
+        for job in jobs {
+            let name = [job.name];
+            advance(&self.job_steps.with_label_values(&name), total(job.steps));
+            advance(
+                &self.job_failures.with_label_values(&name),
+                total(job.failures),
+            );
+            self.job_consecutive_failures
+                .with_label_values(&name)
+                .set(total(job.consecutive_failures));
+            self.job_last_success
+                .with_label_values(&name)
+                .set(job.last_success_ms as f64 / 1e3);
+            self.job_last_step
+                .with_label_values(&name)
+                .set(job.last_step_us as f64 / 1e6);
+            self.job_failing
+                .with_label_values(&name)
+                .set(job.failing_for.unwrap_or_default().as_secs_f64());
+        }
+    }
+}
+
 fn advance(counter: &prometheus::IntCounter, total: i64) {
     let total = u64::try_from(total).unwrap_or(0);
     let current = counter.get();

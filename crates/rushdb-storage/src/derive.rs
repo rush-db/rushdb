@@ -9,6 +9,8 @@
 //! PITR, replicas) all call [`Store::derive_ops`], so every node derives the
 //! same rows from the same base log.
 
+pub(crate) mod ahead;
+
 use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::sync::Arc;
@@ -86,7 +88,61 @@ pub trait Deriver: Send + Sync {
 
     /// Whether a scan of `prefix` can reach derived keys.
     fn prefix_reaches_derived(&self, prefix: &[u8]) -> bool;
+
+    /// The scope of the derived rows under `key`: a prefix of `key`, or
+    /// `None` (the default) when derivation is not scoped there.
+    ///
+    /// Contract, for every prefix `P` this returns: the rows
+    /// [`Self::derive`] returns under `P`, and every read it makes for them,
+    /// depend only on the commit's base ops under `P` and the state under
+    /// `P`; a derived key is always under some scope, so base ops outside
+    /// every scope derive no rows. An overlay then derives, for a read under
+    /// `P`, only the in-flight commits that write under `P`.
+    fn derive_scope<'k>(&self, _key: &'k [u8]) -> Option<&'k [u8]> {
+        None
+    }
+
+    /// The part of [`Self::derive`] that can run ahead of publication,
+    /// against a snapshot older than the state the commit applies to (W3),
+    /// or `None` when the commit must derive at publication only.
+    ///
+    /// Contract: for every state `after` in which each key `prepare` read
+    /// from `before` holds the same value,
+    /// `finish(prepare(ci, ops, before), ci, ops, after)` equals
+    /// `derive(ci, ops, after)`. Storage records what `prepare` reads and
+    /// checks it against the commits published in between, so `prepare`
+    /// must read only through `before`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] when a read fails; storage then derives the
+    /// commit at publication instead.
+    fn prepare(
+        &self,
+        _ci: u64,
+        _base_ops: &[Op],
+        _before: &dyn DeriveRead,
+    ) -> Result<Option<Prepared>, StorageError> {
+        Ok(None)
+    }
+
+    /// Complete a [`Self::prepare`] result against the state before the
+    /// commit.
+    ///
+    /// # Errors
+    /// As [`Self::derive`].
+    fn finish(
+        &self,
+        _prepared: Prepared,
+        ci: u64,
+        base_ops: &[Op],
+        before: &dyn DeriveRead,
+    ) -> Result<Vec<Op>, StorageError> {
+        self.derive(ci, base_ops, before)
+    }
 }
+
+/// A [`Deriver::prepare`] result, opaque to storage.
+pub type Prepared = Box<dyn std::any::Any + Send>;
 
 impl DeriveRead for crate::ReadView {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {

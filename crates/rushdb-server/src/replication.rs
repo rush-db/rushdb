@@ -221,6 +221,25 @@ fn decode_and_apply(node: &Node, record: &WalRecord) -> Result<(), String> {
         .map_err(|error| format!("decode WAL record: {error}"))?;
     let batch = rushdb_types::command_codec::decode(&raw)
         .map_err(|error| format!("deserialize CommitBatch: {error}"))?;
+    // The record must land at its own LSN: anything else means this node's
+    // log has left the leader's, and applying would hide it.
+    let next = node.committed_version() + 1;
+    if record.lsn != next {
+        return Err(format!(
+            "record {} arrived where this follower's next commit is {next}",
+            record.lsn
+        ));
+    }
+    // The follower's text indexes take the documents the leader's applier
+    // indexed, before the commit that marks them applied.
+    for mutation in &batch.mutations {
+        if let rushdb_types::command::Mutation::IndexApplied { index, owners, .. } = mutation {
+            let lmpg = rushdb_lmpg::Lmpg::new_with_authorizer(node.store(), batch.tenant, None);
+            node.text_indexes()
+                .replay_applied(&lmpg, *index, owners)
+                .map_err(|error| format!("text index {index}: {error}"))?;
+        }
+    }
     node.store()
         .apply_replicated_batch_with_payload(&batch, None)
         .map_err(|error| error.to_string())?;

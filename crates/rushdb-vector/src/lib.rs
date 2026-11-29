@@ -9,6 +9,7 @@
 pub mod ann;
 mod arena;
 mod exact;
+mod filtered_walk;
 pub mod kernel;
 pub mod search;
 pub mod structural;
@@ -16,6 +17,7 @@ pub mod structural;
 pub(crate) mod segment;
 
 pub use search::Candidates;
+pub use segment::GraphScalar;
 
 #[cfg(test)]
 mod pinned_tests;
@@ -105,7 +107,7 @@ pub struct VectorEngine {
     pub lmpg: Arc<rushdb_lmpg::Lmpg>,
     /// Storage handle shared with `lmpg`, retained for direct view access.
     pub store: Arc<rushdb_storage::Store>,
-    pub(crate) ann_cache: Mutex<HashMap<u64, Arc<ann::CachedAnn>>>,
+    pub(crate) ann_cache: Arc<ann::AnnCache>,
     /// Per-space gate: one ANN assembly per space at a time.
     pub(crate) ann_builds: Mutex<HashMap<u64, Arc<Mutex<()>>>>,
     /// Background ANN builds started for `auto` searches (see
@@ -119,6 +121,9 @@ pub struct VectorEngine {
     /// included in backup/restore, and tenant purge removes it wholesale
     /// alongside dropping this engine's cache.
     pub(crate) segments_dir: Option<std::path::PathBuf>,
+    /// The scalar new segments' graphs are built with
+    /// ([`Self::with_graph_scalar`]). Existing segments keep theirs.
+    pub(crate) graph_scalar: GraphScalar,
 }
 
 /// Errors surfaced by the vector projection engine.
@@ -328,13 +333,19 @@ impl VectorEngine {
     /// registration occurs here (single deterministic path).
     pub fn new(lmpg: Arc<rushdb_lmpg::Lmpg>) -> Self {
         let store = Arc::clone(&lmpg.store);
+        let ann_cache = Arc::new(ann::AnnCache::default());
+        if let Some(budget) = store.vector_cache_budget() {
+            let evictor: Arc<dyn rushdb_storage::resources::Evictor> = ann_cache.clone();
+            budget.register_evictor(Arc::downgrade(&evictor));
+        }
         VectorEngine {
             lmpg,
             store,
-            ann_cache: Mutex::new(HashMap::new()),
+            ann_cache,
             ann_builds: Mutex::new(HashMap::new()),
             ann_warmups: Mutex::new(HashMap::new()),
             segments_dir: None,
+            graph_scalar: segment::NEW_GRAPH_SCALAR,
         }
     }
 
@@ -350,6 +361,16 @@ impl VectorEngine {
     pub fn with_segments_dir(mut self, dir: std::path::PathBuf) -> Self {
         sweep_orphan_segments(&dir);
         self.segments_dir = Some(dir);
+        self
+    }
+
+    /// Configures the scalar new segments' graphs are built with (default
+    /// [`GraphScalar::I8`]). A segment opens and searches with
+    /// the scalar it was built with, so changing it leaves existing segments
+    /// as they are until a rebuild or merge replaces them.
+    #[must_use]
+    pub fn with_graph_scalar(mut self, scalar: GraphScalar) -> Self {
+        self.graph_scalar = scalar;
         self
     }
 

@@ -769,7 +769,9 @@ fn sort_key(m: &Mutation) -> String {
         Mutation::DefineIndex { name, .. } | Mutation::DropIndex { name } => {
             format!("z|index|{name}")
         }
-        Mutation::IndexBackfill { id, .. } | Mutation::IndexDrop { id, .. } => {
+        Mutation::IndexBackfill { id, .. }
+        | Mutation::IndexDrop { id, .. }
+        | Mutation::RebuildIndex { id } => {
             format!("z|index|{id:010}")
         }
         Mutation::IndexApplied { index, .. } => format!("z|index-applied|{index:010}"),
@@ -777,6 +779,9 @@ fn sort_key(m: &Mutation) -> String {
         Mutation::PutRawKey { key, .. } => format!("z|repair-put|{key:?}"),
         Mutation::RederiveLabel { label } => format!("z|rederive|{label}"),
         Mutation::MarkSuspect { label } => format!("z|suspect|{label}"),
+        Mutation::RecordAbortedOutcome { .. } | Mutation::SweepReceipts { .. } => {
+            "z|store-metadata".into()
+        }
     }
 }
 

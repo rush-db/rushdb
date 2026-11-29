@@ -398,11 +398,14 @@ that type's relationships in memory (a resident graph, budget
 `resources.graph-cache-bytes`, default 128 MiB). It builds one in the
 background once the adjacency rows traversals have read since the tenant's
 relationships last changed add up to the cost of building it, so a
-read-mostly graph pays at most twice the build, and a graph whose
-relationships change with every commit is never built. Commits that write
-no relationship, or that belong to another tenant, keep the graph; a commit
-that writes one of the tenant's relationships drops it. Results are always
-those of the reader's snapshot ([resident state](../architecture/resident-state.md)).
+read-mostly graph pays at most twice the build. Commits that write no
+relationship, or that belong to another tenant, keep the graph. After a
+commit that writes the tenant's relationships, later traversals use the
+graph plus the relationships created or deleted since, until those changes
+reach an eighth of the graph and it is rebuilt in the background. So a
+tenant that keeps writing relationships keeps a resident graph too. Results
+are always those of the reader's snapshot
+([resident state](../architecture/resident-state.md)).
 
 A path search that breadth-first distances cannot settle (a matching
 record closer than `min` hops, or the start record checked against

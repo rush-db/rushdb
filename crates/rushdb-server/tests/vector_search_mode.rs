@@ -208,6 +208,7 @@ fn report(mode: &str, ef: Option<usize>, fallback: Option<&str>, pool: u64) -> V
     VectorSearchReport {
         mode: mode.into(),
         ef,
+        walk: None,
         fallback: fallback.map(Into::into),
         pool,
     }
@@ -447,6 +448,84 @@ fn auto_routes_a_forced_ann_by_cost_with_the_default_setting() {
         report("exact", None, Some("smallCandidateSet"), 4)
     );
     assert_eq!(forced(1), report("ann", Some(2), None, 36));
+}
+
+/// With `resources.vector-filtered-walk`, a filter matching a middling
+/// share of the index walks the graph measuring only its matches
+/// (`walk: filtered`) where scoring it exactly costs at least twice the walk,
+/// and returns the exact page; a narrower one routes as without it.
+#[test]
+fn a_middling_filter_takes_the_filtered_walk_when_it_is_on() {
+    let mut cfg = ServerConfig::default();
+    cfg.resources.vector_filtered_walk = rushdb_server::resource_config::SwitchArg::On;
+    let n = Node::bootstrap(&mut cfg).unwrap();
+    index(&n, "docs", "DOC", "cosine");
+    // Tenant 0: 1% of the index, tenant 1: 9%, tenant 2: the rest.
+    bind_tenants(&n, "docs", "DOC", 1_000, |i| match (i % 100, i % 10) {
+        (0, _) => 0,
+        (_, 0) => 1,
+        _ => 2,
+    });
+    // A search setting `ef` is an `ann` one, so the graph is built for
+    // it (no `annWarming`). `ef` 2 for two hits: exact up to
+    // 2 × 16 × 2 = 64 owners.
+    let walked = |tenant: u64, mode: Option<VectorSearchMode>| {
+        let mut query = filtered("docs", "DOC", tenant, mode);
+        query.ef = Some(2);
+        query.limit = 2;
+        ranked(&n, &query).unwrap()
+    };
+    let (hits, middling) = walked(1, None);
+    assert_eq!(
+        middling,
+        VectorSearchReport {
+            walk: Some("filtered".into()),
+            ..report("ann", Some(2), None, 90)
+        }
+    );
+    let (oracle, _) = walked(1, Some(VectorSearchMode::Exact));
+    assert_eq!(hits, oracle);
+    assert_eq!(walked(2, None).1.walk.as_deref(), Some("filtered"));
+    // 1% of the index routes by the cost bound, as without the walk.
+    assert_eq!(
+        walked(0, None).1,
+        report("exact", None, Some("smallCandidateSet"), 10)
+    );
+}
+
+/// Either `resources.vector-graph-scalar` builds a graph that answers (the
+/// ANN page matches the exact one) and is reported in the index stats.
+#[test]
+fn either_graph_scalar_answers_ann_searches() {
+    use rushdb_server::resource_config::{ExactPool, GraphScalarArg};
+    for scalar in [GraphScalarArg::I8, GraphScalarArg::F16] {
+        let mut cfg = ServerConfig::default();
+        cfg.resources.vector_exact_max_pool = ExactPool::Fixed(EXACT_MAX_POOL);
+        cfg.resources.vector_graph_scalar = scalar;
+        let n = Node::bootstrap(&mut cfg).unwrap();
+        index(&n, "docs", "DOC", "cosine");
+        bind_tenants(&n, "docs", "DOC", 500, |_| 0);
+        let mut ann = query("docs", "DOC");
+        ann.ef = Some(32);
+        ann.limit = 5;
+        let (hits, report) = ranked(&n, &ann).unwrap();
+        assert_eq!(report.mode, "ann", "{scalar:?}");
+        let exact = VectorQuery {
+            mode: Some(VectorSearchMode::Exact),
+            ..ann
+        };
+        assert_eq!(hits, ranked(&n, &exact).unwrap().0, "{scalar:?}");
+        // The resident graph's segments report the scalar they were built with.
+        let stats = n.scope().vector_index_stats("docs").unwrap();
+        let name = if scalar == GraphScalarArg::I8 {
+            "i8"
+        } else {
+            "f16"
+        };
+        let scalars = stats["annLifecycle"]["graphScalars"].as_object().unwrap();
+        assert_eq!(scalars.keys().collect::<Vec<_>>(), [name], "{stats}");
+        assert!(scalars[name].as_u64().unwrap() >= 1);
+    }
 }
 
 #[test]

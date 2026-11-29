@@ -13,7 +13,9 @@ use std::collections::{BTreeSet, HashMap};
 
 use rushdb_types::occurrence::OccurrenceValue;
 
+mod batch;
 mod coded;
+pub(crate) use batch::{row_bound, BatchScratch};
 pub(crate) use coded::GroupCache;
 
 use crate::aggregate_catalog::too_many_groups;

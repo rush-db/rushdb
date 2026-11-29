@@ -164,10 +164,26 @@ impl LogStore {
             });
         }
 
-        // Reuse the last segment for appends when it still has room; otherwise
-        // the next append starts a fresh segment.
+        // A segment of an older framing version is never appended to: a
+        // release that reads only that version would take the newer records
+        // for a torn tail. One that holds no record yet is dropped, so the
+        // fresh segment can take its first LSN.
+        if let Some(last) = segments.last() {
+            if segment_version(&last.path)? != WAL_FORMAT_VERSION && last.last_lsn < last.first_lsn
+            {
+                std::fs::remove_file(&last.path)?;
+                sync_dir(dir)?;
+                segments.pop();
+            }
+        }
+
+        // Reuse the last segment for appends when it still has room and the
+        // current version; otherwise the next append starts a fresh segment.
         let active = match segments.last() {
-            Some(last) if last.bytes < segment_bytes => {
+            Some(last)
+                if last.bytes < segment_bytes
+                    && segment_version(&last.path)? == WAL_FORMAT_VERSION =>
+            {
                 let file = OpenOptions::new().append(true).open(&last.path)?;
                 Some(ActiveSegment {
                     file,
@@ -421,6 +437,19 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
 }
 
 /// Outcome of trying to fill a buffer from a reader.
+/// The framing version in the header of the segment at `path`.
+fn segment_version(path: &Path) -> Result<u32, LogError> {
+    let mut header = [0u8; LOG_SEGMENT_HEADER_LEN];
+    let mut file = File::open(path)?;
+    if !matches!(read_full(&mut file, &mut header)?, ReadFull::Full) {
+        return Err(LogError::Corrupt {
+            path: path.display().to_string(),
+            detail: "segment shorter than its header".into(),
+        });
+    }
+    Ok(u32::from_le_bytes(header[8..12].try_into().expect("slice")))
+}
+
 enum ReadFull {
     /// The buffer was filled.
     Full,
@@ -494,7 +523,7 @@ fn read_segment(
         return Err(corrupt("invalid segment magic".into()));
     }
     let version = u32::from_le_bytes(header[8..12].try_into().expect("slice"));
-    if version != WAL_FORMAT_VERSION {
+    if !crate::wal::wal_version_readable(version) {
         return Err(corrupt(format!("unsupported segment version {version}")));
     }
     let segment_shard = u32::from_le_bytes(header[12..16].try_into().expect("slice"));
@@ -642,6 +671,79 @@ mod tests {
         std::fs::write(fresh.join(format!("{:020}.seg", 1)), []).unwrap();
         let log = LogStore::open(&fresh, 0, 1 << 30).unwrap();
         assert_eq!(log.next_lsn(), 1);
+    }
+
+    /// `framed` as the previous framing version wrote it.
+    fn as_v2(mut framed: Vec<u8>) -> Vec<u8> {
+        framed[8..12].copy_from_slice(&2u32.to_le_bytes());
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(&framed[0..28]);
+        hasher.update(&framed[32..]);
+        framed[28..32].copy_from_slice(&hasher.finalize().to_le_bytes());
+        framed
+    }
+
+    fn header_version(path: &Path) -> u32 {
+        let bytes = std::fs::read(path).unwrap();
+        u32::from_le_bytes(bytes[8..12].try_into().unwrap())
+    }
+
+    #[test]
+    fn a_v2_segment_is_read_but_never_appended_to() {
+        let dir = temp_dir();
+        {
+            let mut log = LogStore::open(&dir, 0, 1 << 30).unwrap();
+            let (one, two) = (record(1, b"one"), record(2, b"two"));
+            log.append_batch(&[(1, as_v2(one.1)), (2, as_v2(two.1))])
+                .unwrap();
+            log.sync().unwrap();
+        }
+        let old = dir.join(segment_file_name(1));
+        let mut bytes = std::fs::read(&old).unwrap();
+        bytes[8..12].copy_from_slice(&2u32.to_le_bytes());
+        std::fs::write(&old, &bytes).unwrap();
+
+        let mut log = LogStore::open(&dir, 0, 1 << 30).unwrap();
+        assert_eq!(log.next_lsn(), 3);
+        assert_eq!(log.read_from(1).unwrap().len(), 2, "v2 records are read");
+        log.append_batch(&[record(3, b"three")]).unwrap();
+        log.sync().unwrap();
+        drop(log);
+        // A release that reads only v2 still finds a whole v2 segment, and
+        // refuses the v3 one by its header instead of truncating records.
+        assert_eq!(std::fs::read(&old).unwrap(), bytes);
+        assert_eq!(
+            header_version(&dir.join(segment_file_name(3))),
+            WAL_FORMAT_VERSION
+        );
+        let log = LogStore::open(&dir, 0, 1 << 30).unwrap();
+        assert_eq!(log.read_from(1).unwrap().len(), 3);
+
+        // A v2 segment holding no record yet gives way to a v3 one at its LSN.
+        let fresh = temp_dir();
+        drop(LogStore::open(&fresh, 0, 1 << 30).unwrap());
+        {
+            let mut log = LogStore::open(&fresh, 0, 1 << 30).unwrap();
+            log.create_active(1).unwrap();
+            log.sync().unwrap();
+        }
+        let only = fresh.join(segment_file_name(1));
+        let mut header = std::fs::read(&only).unwrap();
+        header[8..12].copy_from_slice(&2u32.to_le_bytes());
+        std::fs::write(&only, &header).unwrap();
+        let mut log = LogStore::open(&fresh, 0, 1 << 30).unwrap();
+        log.append_batch(&[record(1, b"one")]).unwrap();
+        log.sync().unwrap();
+        drop(log);
+        assert_eq!(header_version(&only), WAL_FORMAT_VERSION);
+        assert_eq!(
+            LogStore::open(&fresh, 0, 1 << 30)
+                .unwrap()
+                .read_from(1)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]

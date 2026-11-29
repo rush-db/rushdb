@@ -69,7 +69,7 @@ pub(crate) fn purge_batch_keys(
     reason = "one exhaustive match over Mutation variants is the single source of truth for key layout and must stay in one deterministic sequence"
 )]
 pub fn expand_commit(ci: u64, batch: &CommitBatch, txn: &mut Txn) -> Result<(), StorageError> {
-    if batch.command_version != rushdb_types::command::COMMAND_VERSION {
+    if !rushdb_types::command::command_version_supported(batch.command_version) {
         return Err(StorageError::UnsupportedCommandVersion(
             batch.command_version,
         ));
@@ -542,12 +542,20 @@ pub fn expand_commit(ci: u64, batch: &CommitBatch, txn: &mut Txn) -> Result<(), 
                 }
             }
             Mutation::DefineIndex { .. }
+            | Mutation::RebuildIndex { .. }
             | Mutation::IndexBackfill { .. }
             | Mutation::DropIndex { .. }
             | Mutation::IndexDrop { .. }
             | Mutation::IndexApplied { .. } => {
                 crate::index::expand(t, ci, m, txn)?;
                 unique.reset();
+            }
+            // The store writes these itself, in batches of store metadata
+            // only, which never reach the expander.
+            Mutation::RecordAbortedOutcome { .. } | Mutation::SweepReceipts { .. } => {
+                return Err(StorageError::Builder(
+                    "store metadata mutation in a data batch".into(),
+                ));
             }
             Mutation::RetireTenant => {
                 use rushdb_storage::tenant_dir::{self, TenantState};

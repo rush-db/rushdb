@@ -62,10 +62,11 @@ use rushdb_types::ids::TenantId;
 use rushdb_types::keys::emb_vector_key;
 use rushdb_types::occurrence::BindingStatus;
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
 
 use crate::search::{Candidates, FallbackReason, SearchPath};
+use crate::segment::GraphScalar;
 use crate::{ScoredSource, SourceRef, VectorEngine, VectorError};
 
 /// A rebuildable ANN projection of one Space's canonical vector segments.
@@ -120,6 +121,59 @@ type Assembled = (
     Option<rushdb_storage::resources::ByteReservation>,
 );
 
+/// One engine's cached ANN generations by space. Also the vector cache's
+/// [`Evictor`](rushdb_storage::resources::Evictor): when a commit or a
+/// request is short at the root, the least recently used generation no
+/// search holds is dropped (its segment files stay for the next miss to
+/// reopen).
+#[derive(Default)]
+pub(crate) struct AnnCache(Mutex<HashMap<u64, Arc<CachedAnn>>>);
+
+impl std::ops::Deref for AnnCache {
+    type Target = Mutex<HashMap<u64, Arc<CachedAnn>>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl AnnCache {
+    /// The idle generation used least recently, with its stamp.
+    fn oldest_idle(cache: &HashMap<u64, Arc<CachedAnn>>) -> Option<(u64, u64)> {
+        cache
+            .iter()
+            .filter(|(_, cached)| Arc::strong_count(cached) == 1)
+            .map(|(id, cached)| {
+                (
+                    cached.last_use.load(std::sync::atomic::Ordering::Relaxed),
+                    *id,
+                )
+            })
+            .min()
+    }
+}
+
+impl rushdb_storage::resources::Evictor for AnnCache {
+    fn oldest_use(&self) -> Option<u64> {
+        Self::oldest_idle(&*self.0.try_lock().ok()?).map(|(stamp, _)| stamp)
+    }
+
+    fn evict_oldest(&self) -> usize {
+        let Ok(mut cache) = self.0.try_lock() else {
+            return 0;
+        };
+        let Some((_, id)) = Self::oldest_idle(&cache) else {
+            return 0;
+        };
+        cache.remove(&id).map_or(0, |cached| {
+            cached
+                .reservation
+                .as_ref()
+                .map_or(0, rushdb_storage::resources::ByteReservation::bytes)
+        })
+    }
+}
+
 pub(crate) struct CachedAnn {
     /// The space version (commit that last changed its bindings) this
     /// generation reflects. Current iff it equals the version row at the
@@ -132,7 +186,31 @@ pub(crate) struct CachedAnn {
     /// Shared logical-cache reservation held for the lifetime of this cached
     /// generation. The estimate includes provider overhead headroom so a
     /// rebuild cannot allocate an unaccounted corpus-sized spike.
-    pub _reservation: Option<rushdb_storage::resources::ByteReservation>,
+    pub reservation: Option<rushdb_storage::resources::ByteReservation>,
+    /// Use-clock stamp of the last search that took this generation from
+    /// the cache: the least recently used one gives way first when a commit
+    /// or a request needs the room (revamp 8).
+    pub last_use: std::sync::atomic::AtomicU64,
+}
+
+impl CachedAnn {
+    /// A generation just admitted, stamped as used now.
+    pub(crate) fn new(
+        space_version: u64,
+        dims: usize,
+        generation: AnnGeneration,
+        backing: AnnBacking,
+        reservation: Option<rushdb_storage::resources::ByteReservation>,
+    ) -> Self {
+        Self {
+            space_version,
+            dims,
+            generation,
+            backing,
+            reservation,
+            last_use: std::sync::atomic::AtomicU64::new(rushdb_storage::resources::next_use()),
+        }
+    }
 }
 
 /// What actually answers a gather for one cached generation.
@@ -382,6 +460,16 @@ fn ann_source_key(source: SourceRef) -> (u8, u64, u64, u64) {
     )
 }
 
+/// The resident graph's frozen segments counted by the scalar they were
+/// built with (`{"i8": n, "f16": m}`; empty for the provider).
+fn graph_scalars(cached: &CachedAnn) -> BTreeMap<GraphScalar, usize> {
+    match &cached.backing {
+        AnnBacking::Segments(set) => set.scalar_counts(),
+        #[cfg(feature = "turbovec")]
+        AnnBacking::Provider(_) => BTreeMap::new(),
+    }
+}
+
 /// Whether a space of `dims` is served by the `turbovec` provider instead of
 /// segments (high-dimensional spaces, with the feature only).
 fn wants_provider(dims: usize) -> bool {
@@ -390,15 +478,15 @@ fn wants_provider(dims: usize) -> bool {
 
 /// Bytes a build of `n` vectors of `dims` holds before it is measured:
 /// the per-vector index footprint ([`crate::segment::build_bytes_per_vector`])
-/// for segments; the canonical f32 corpus plus graph headroom for the
-/// provider, which decodes the corpus whole.
-fn build_estimate(n: usize, dims: usize) -> usize {
+/// for segments of `scalar`; the canonical f32 corpus plus graph headroom
+/// for the provider, which decodes the corpus whole.
+fn build_estimate(n: usize, dims: usize, scalar: GraphScalar) -> usize {
     let per_vector = if wants_provider(dims) {
         dims.saturating_mul(std::mem::size_of::<f32>())
             .saturating_add(64)
             .saturating_mul(2)
     } else {
-        crate::segment::build_bytes_per_vector(u32::try_from(dims).unwrap_or(u32::MAX))
+        crate::segment::build_bytes_per_vector(u32::try_from(dims).unwrap_or(u32::MAX), scalar)
     };
     n.saturating_mul(per_vector)
 }
@@ -512,18 +600,20 @@ impl VectorEngine {
         let manifest_current = manifest
             .as_ref()
             .is_some_and(|manifest| manifest.input_fingerprint == current_fingerprint);
-        let provider_cached = self
+        let cached = self
             .ann_cache
             .lock()
             .map_err(|_| VectorError::Engine("ANN cache mutex poisoned".into()))?
             .get(&space.space_id)
-            .is_some_and(|cached| {
+            .filter(|cached| {
                 Self::generation_fingerprint(&cached.generation) == current_fingerprint
-            });
+            })
+            .cloned();
         Ok(serde_json::json!({
             "manifestState": if manifest_current { "current" } else { "rebuildRequired" },
-            "providerState": if provider_cached { "memoryCached" } else { "rebuildRequired" },
+            "providerState": if cached.is_some() { "memoryCached" } else { "rebuildRequired" },
             "manifest": manifest,
+            "graphScalars": cached.as_deref().map(graph_scalars),
         }))
     }
     pub(super) fn current_ann(
@@ -552,10 +642,38 @@ impl VectorEngine {
                 .map_err(|_| VectorError::Engine("ANN cache mutex poisoned".into()))?
                 .get(&space.space_id)
                 .filter(|cached| cached.space_version == version)
+                .inspect(|cached| {
+                    let now = rushdb_storage::resources::next_use();
+                    cached
+                        .last_use
+                        .store(now, std::sync::atomic::Ordering::Relaxed);
+                })
                 .cloned())
         };
         if let Some(cached) = cached(self)? {
             return Ok(Some(cached));
+        }
+        // A bounded search does not redo the background build's work: while
+        // that build runs, or after the budget refused this version, it
+        // would read every binding only to decline again.
+        if inline.is_some() {
+            let warmup = self
+                .ann_warmups
+                .lock()
+                .map_err(|_| VectorError::Engine("ANN warm-up state poisoned".into()))?
+                .get(&space.space_id)
+                .copied();
+            match warmup {
+                Some(crate::search::Warmup::Building) => return Ok(None),
+                Some(crate::search::Warmup::NotAdmitted { version: refused })
+                    if refused == version =>
+                {
+                    return Err(VectorError::AnnBudget(
+                        "the space's ANN graph does not fit the vector cache budget".into(),
+                    ));
+                }
+                _ => {}
+            }
         }
         // One assembly per space at a time: concurrent misses wait
         // for it instead of each decoding the corpus.
@@ -628,7 +746,7 @@ impl VectorEngine {
         #[cfg(feature = "turbovec")]
         if wants_provider(dims) {
             let mut reservation = budget
-                .try_reserve(build_estimate(bindings.len(), dims))
+                .try_reserve(build_estimate(bindings.len(), dims, self.graph_scalar))
                 .map_err(refuse)?;
             let vectors: Vec<Vec<f32>> = bindings
                 .iter()
@@ -665,7 +783,7 @@ impl VectorEngine {
             }
         }
         while !missing.is_empty() {
-            let fits = budget.available() / build_estimate(1, dims).max(1);
+            let fits = budget.available() / build_estimate(1, dims, self.graph_scalar).max(1);
             let chunk = fits.min(missing.len()).min(MAX_BUILD_CHUNK);
             if chunk < HOT_SEGMENT_FREEZE_THRESHOLD.min(missing.len()) {
                 return Err(VectorError::AnnBudget(format!(
@@ -674,7 +792,7 @@ impl VectorEngine {
                 )));
             }
             let rest = missing.split_off(chunk);
-            let estimate = build_estimate(missing.len(), dims);
+            let estimate = build_estimate(missing.len(), dims, self.graph_scalar);
             reservation
                 .resize(set.measured_bytes().saturating_add(estimate))
                 .map_err(refuse)?;
@@ -687,6 +805,7 @@ impl VectorEngine {
                     vector_at,
                     space.dims,
                     space.similarity,
+                    self.graph_scalar,
                     &path,
                 ),
                 None => crate::segment::FrozenSegment::build_in_memory(
@@ -694,6 +813,7 @@ impl VectorEngine {
                     vector_at,
                     space.dims,
                     space.similarity,
+                    self.graph_scalar,
                 ),
             }?;
             set.push(Arc::new(crate::segment::Segment::Frozen(frozen)));
@@ -746,13 +866,13 @@ impl VectorEngine {
         dims: usize,
         reservation: Option<rushdb_storage::resources::ByteReservation>,
     ) -> Result<Arc<CachedAnn>, VectorError> {
-        let cached = Arc::new(CachedAnn {
+        let cached = Arc::new(CachedAnn::new(
             space_version,
             dims,
             generation,
             backing,
-            _reservation: reservation,
-        });
+            reservation,
+        ));
         let mut cache = self
             .ann_cache
             .lock()
@@ -858,7 +978,7 @@ impl VectorEngine {
         // Backstop only: maintenance normally freezes at the threshold.
         if new_set.newest_hot_len() >= HOT_SEGMENT_BACKSTOP {
             let path = self.space_segment_path(space_id);
-            let _ = new_set.freeze_newest_hot(dims, similarity, path.as_deref());
+            let _ = new_set.freeze_newest_hot(dims, similarity, self.graph_scalar, path.as_deref());
         }
         let assignments = entries
             .iter()
@@ -880,13 +1000,13 @@ impl VectorEngine {
         };
         cache.insert(
             space_id,
-            Arc::new(CachedAnn {
-                space_version: commit_index,
-                dims: cached.dims,
+            Arc::new(CachedAnn::new(
+                commit_index,
+                cached.dims,
                 generation,
                 backing,
-                _reservation: reservation,
-            }),
+                reservation,
+            )),
         );
     }
 
@@ -958,13 +1078,13 @@ impl VectorEngine {
         };
         cache.insert(
             space_id,
-            Arc::new(CachedAnn {
-                space_version: commit_index,
-                dims: cached.dims,
+            Arc::new(CachedAnn::new(
+                commit_index,
+                cached.dims,
                 generation,
                 backing,
-                _reservation: reservation,
-            }),
+                reservation,
+            )),
         );
     }
 
@@ -1011,6 +1131,7 @@ impl VectorEngine {
                     HOT_SEGMENT_FREEZE_THRESHOLD,
                     dims,
                     similarity,
+                    self.graph_scalar,
                     self.space_segment_path(space_id).as_deref(),
                 )
                 .unwrap_or_else(|error| {
@@ -1023,7 +1144,7 @@ impl VectorEngine {
             let frozen = fork.fork();
             let mut merged = 0;
             let mergeable = self.store.vector_cache_budget().map_or(0, |budget| {
-                budget.available() / build_estimate(1, cached.dims).max(1)
+                budget.available() / build_estimate(1, cached.dims, self.graph_scalar).max(1)
             });
             let merge = (!self.store.maintenance_aborted())
                 .then(|| fork.merge_candidates(HOT_SEGMENT_FREEZE_THRESHOLD, mergeable));
@@ -1071,13 +1192,13 @@ impl VectorEngine {
                 frozen.supersede_absent_from(fork_set(&backing));
                 cache.insert(
                     space_id,
-                    Arc::new(CachedAnn {
-                        space_version: cached.space_version,
-                        dims: cached.dims,
-                        generation: cached.generation.clone(),
+                    Arc::new(CachedAnn::new(
+                        cached.space_version,
+                        cached.dims,
+                        cached.generation.clone(),
                         backing,
-                        _reservation: reservation,
-                    }),
+                        reservation,
+                    )),
                 );
                 changed += 1;
             } else {
@@ -1110,7 +1231,11 @@ impl VectorEngine {
         // segment is built (its retained size is charged with the set).
         let Some(_building) = self.store.vector_cache_budget().and_then(|budget| {
             budget
-                .try_reserve(build_estimate(entries.len(), dims as usize))
+                .try_reserve(build_estimate(
+                    entries.len(),
+                    dims as usize,
+                    self.graph_scalar,
+                ))
                 .ok()
         }) else {
             return Ok(false);
@@ -1129,12 +1254,21 @@ impl VectorEngine {
             )?
         };
         let merged = match self.space_segment_path(space_id) {
-            Some(path) => {
-                crate::segment::FrozenSegment::build(entries, vectors, dims, similarity, &path)
-            }
-            None => {
-                crate::segment::FrozenSegment::build_in_memory(entries, vectors, dims, similarity)
-            }
+            Some(path) => crate::segment::FrozenSegment::build(
+                entries,
+                vectors,
+                dims,
+                similarity,
+                self.graph_scalar,
+                &path,
+            ),
+            None => crate::segment::FrozenSegment::build_in_memory(
+                entries,
+                vectors,
+                dims,
+                similarity,
+                self.graph_scalar,
+            ),
         };
         drop(view);
         let Ok(merged) = merged else {
@@ -1150,6 +1284,28 @@ impl VectorEngine {
     /// Returns an error string when the snapshot, alias lookup, provider
     /// build, manifest commit, or ANN cache lock fails.
     pub fn build_ann(&self, space_alias: &str) -> Result<AnnGeneration, String> {
+        self.assemble_and_publish(space_alias, false)
+    }
+
+    /// Like [`Self::build_ann`], but reopens the space's persisted segments
+    /// first and builds only the bindings none of them covers: a segment
+    /// entry whose binding was retired, rebound or changed (slot and value
+    /// hash compared) is dropped from it, so the generation is the same as a
+    /// full rebuild's at the cost of the changed bindings alone. Used after
+    /// a revalidation, which retires stale bindings and changes little else.
+    ///
+    /// # Errors
+    ///
+    /// The same as [`Self::build_ann`].
+    pub fn refresh_ann(&self, space_alias: &str) -> Result<AnnGeneration, String> {
+        self.assemble_and_publish(space_alias, true)
+    }
+
+    fn assemble_and_publish(
+        &self,
+        space_alias: &str,
+        reopen: bool,
+    ) -> Result<AnnGeneration, String> {
         let snap = self.snapshot().map_err(|e| e.to_string())?;
         let space = self
             .lookup_space_in_view(&snap, space_alias)
@@ -1159,7 +1315,7 @@ impl VectorEngine {
         let (_, version) =
             space_version(&snap, self.tenant(), space.space_id).map_err(|e| e.to_string())?;
         let (generation, backing, reservation) = self
-            .assemble(&snap, &space, false, None)
+            .assemble(&snap, &space, reopen, None)
             .map_err(|error| match error {
                 VectorError::AnnBudget(reason) => format!("ANN build memory budget: {reason}"),
                 other => other.to_string(),
@@ -1197,17 +1353,20 @@ impl VectorEngine {
             .ann_cache
             .lock()
             .map_err(|_| "ANN cache mutex poisoned".to_string())?;
+        // A full build replaces the old generation's segment files; a
+        // refresh reopened them, so retiring them would delete what the new
+        // generation maps.
         replace_cached(
             &mut cache,
             space.space_id,
-            Arc::new(CachedAnn {
-                space_version: version,
-                dims: space.dims as usize,
-                generation: generation.clone(),
+            Arc::new(CachedAnn::new(
+                version,
+                space.dims as usize,
+                generation.clone(),
                 backing,
-                _reservation: reservation,
-            }),
-            true,
+                reservation,
+            )),
+            !reopen,
             ann_cache_cap(&self.store),
         );
         Ok(generation)
@@ -1259,14 +1418,23 @@ impl VectorEngine {
         candidates: Candidates<'_>,
     ) -> Result<Vec<ScoredSource>, VectorError> {
         Ok(self
-            .ann_in_view(snap, space, query, k, ef, candidates, None)?
+            .ann_in_view(
+                snap,
+                space,
+                query,
+                k,
+                ef,
+                candidates,
+                None,
+                crate::segment::GraphWalk::Usearch,
+            )?
             .0)
     }
 
     /// [`Self::search_ann_in_view`] keeping only hits scoring at least
     /// `min_score`, and reporting which path answered: ANN, or exact search
     /// after one of the fallbacks below.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub(crate) fn ann_in_view(
         &self,
         snap: &ReadView,
@@ -1276,6 +1444,7 @@ impl VectorEngine {
         ef: usize,
         candidates: Candidates<'_>,
         min_score: Option<f32>,
+        walk: crate::segment::GraphWalk,
     ) -> Result<(Vec<ScoredSource>, SearchPath), VectorError> {
         let exact =
             |reason: FallbackReason| -> Result<(Vec<ScoredSource>, SearchPath), VectorError> {
@@ -1347,11 +1516,15 @@ impl VectorEngine {
             };
 
         let (candidate_count, mut out) = match &cached.backing {
-            AnnBacking::Segments(set) => {
-                set.search(query, k, requested, space.similarity, candidates, |entry| {
-                    rerank(entry.source, entry.slot, entry.value_hash)
-                })?
-            }
+            AnnBacking::Segments(set) => set.search_walking(
+                query,
+                k,
+                requested,
+                space.similarity,
+                candidates,
+                walk,
+                |entry| rerank(entry.source, entry.slot, entry.value_hash),
+            )?,
             #[cfg(feature = "turbovec")]
             AnnBacking::Provider(provider) => {
                 // turbovec has no filtered search, so its gather is
@@ -1640,6 +1813,7 @@ mod tests {
                 |i: usize| Ok(&vectors[i]),
                 2,
                 rushdb_types::occurrence::Similarity::Cosine,
+                crate::segment::NEW_GRAPH_SCALAR,
             )
             .unwrap();
 
@@ -1718,10 +1892,14 @@ mod tests {
                 |i: usize| Ok(&vectors[i]),
                 dims32,
                 rushdb_types::occurrence::Similarity::Cosine,
+                crate::segment::NEW_GRAPH_SCALAR,
             )
             .unwrap();
             let real = built.measured_bytes();
-            let estimate = n * crate::segment::build_bytes_per_vector(dims32);
+            let estimate = n * crate::segment::build_bytes_per_vector(
+                dims32,
+                crate::segment::NEW_GRAPH_SCALAR,
+            );
             assert!(
                 real <= estimate,
                 "{n}x{dims}: built segment holds {real} B, estimate {estimate} B"
@@ -1760,6 +1938,7 @@ mod tests {
             |i: usize| Ok(&vectors[i]),
             u32::try_from(dims).unwrap(),
             rushdb_types::occurrence::Similarity::Cosine,
+            crate::segment::NEW_GRAPH_SCALAR,
         )
         .unwrap();
         let turbo = TurboProvider::build(&vectors).unwrap();

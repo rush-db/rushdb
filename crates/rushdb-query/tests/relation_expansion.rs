@@ -265,7 +265,9 @@ fn oracle_rounds(setup: fn() -> Lmpg) {
                     (
                         next(nodes),
                         next(nodes),
-                        if next(6) == 0 { "L" } else { "K" },
+                        // `KL` shares the traversed type's prefix: a
+                        // typed read must not take its edges for `K`'s.
+                        if next(6) == 0 { "KL" } else { "K" },
                     )
                 })
                 .collect(),
@@ -419,8 +421,18 @@ fn traversals_build_a_resident_graph_once_their_reads_pay_for_it() {
     }
 }
 
+/// Lookups of the graph layer answered from a base and a delta.
+fn based_lookups(lmpg: &Lmpg) -> u64 {
+    lmpg.store
+        .residents()
+        .snapshots()
+        .into_iter()
+        .find(|layer| layer.layer == "graph")
+        .map_or(0, |layer| layer.based)
+}
+
 #[test]
-fn a_resident_graph_answers_only_its_own_snapshot() {
+fn a_commit_after_a_resident_graph_is_answered_from_it_and_its_delta() {
     let lmpg = setup();
     let refs: Vec<RecordRef> = (0..50).map(|id| person(&lmpg, "P", id, "x")).collect();
     for i in 0..refs.len() - 1 {
@@ -434,7 +446,9 @@ fn a_resident_graph_answers_only_its_own_snapshot() {
     if resident {
         until_resident(&lmpg, &req);
     }
-    lmpg.create_relationship("K", refs[30], refs[10], vec![])
+    let based = based_lookups(&lmpg);
+    let added = lmpg
+        .create_relationship("K", refs[30], refs[10], vec![])
         .unwrap();
     let (found, reads) = adjacency_reads(&lmpg, &req);
     assert_eq!(
@@ -442,14 +456,18 @@ fn a_resident_graph_answers_only_its_own_snapshot() {
         BTreeSet::from([9, 30]),
         "the new relationship is seen"
     );
-    assert!(
-        reads > 0,
-        "a commit moved the reader past the resident graph"
-    );
     if resident {
-        until_resident(&lmpg, &req);
+        // The graph stays; the reader classifies the one row the commit
+        // wrote at its snapshot instead of reading every visited record.
+        assert!(reads <= 1, "{reads} adjacency rows read past the graph");
+        assert!(based_lookups(&lmpg) > based);
     }
-    assert_eq!(adjacency_reads(&lmpg, &req).0, BTreeSet::from([9, 30]));
+    // A delete is applied the same way.
+    lmpg.delete_relationship(added).unwrap();
+    assert_eq!(adjacency_reads(&lmpg, &req).0, BTreeSet::from([9]));
+    lmpg.create_relationship("K", refs[31], refs[10], vec![])
+        .unwrap();
+    assert_eq!(adjacency_reads(&lmpg, &req).0, BTreeSet::from([9, 31]));
     let pinned: BTreeSet<u64> = find_records_in_view(&lmpg, &req, &|| false, before)
         .unwrap()
         .records
@@ -460,5 +478,228 @@ fn a_resident_graph_answers_only_its_own_snapshot() {
         pinned,
         BTreeSet::from([9]),
         "the older snapshot keeps its answer"
+    );
+}
+
+/// The `label-members` layer's counters.
+fn label_members(lmpg: &Lmpg) -> rushdb_storage::resident::LayerSnapshot {
+    lmpg.store
+        .residents()
+        .snapshots()
+        .into_iter()
+        .find(|layer| layer.layer == "label-members")
+        .unwrap_or_default()
+}
+
+/// The same records and relationships on a store with resident layers
+/// (every hit rebuilt from storage and compared) and on one without any,
+/// so each traversal is checked against storage alone.
+struct Twins {
+    resident: Lmpg,
+    plain: Lmpg,
+    /// Per record: its handle in each store and its label, or `None` once
+    /// deleted.
+    records: Vec<Option<(RecordRef, RecordRef, &'static str)>>,
+    /// Live relationships: their handles and the records they join.
+    rels: Vec<(
+        rushdb_lmpg::RelationshipRef,
+        rushdb_lmpg::RelationshipRef,
+        usize,
+        usize,
+    )>,
+}
+
+impl Twins {
+    fn new() -> Self {
+        let open = |resident_caches| {
+            let store = Store::new_with_resources(StorageResources {
+                resident_caches,
+                resident_verify_rate: 1.0,
+                ..StorageResources::default()
+            })
+            .unwrap();
+            Lmpg::new(Arc::new(store), TenantId::from_ordinal(73))
+        };
+        Self {
+            resident: open(true),
+            plain: open(false),
+            records: Vec::new(),
+            rels: Vec::new(),
+        }
+    }
+
+    /// A record whose `node_id` is its index.
+    fn create(&mut self, label: &'static str) -> usize {
+        let id = self.records.len() as u64;
+        let resident = person(&self.resident, label, id, "x");
+        let plain = person(&self.plain, label, id, "x");
+        self.records.push(Some((resident, plain, label)));
+        self.records.len() - 1
+    }
+
+    fn link(&mut self, a: usize, b: usize) {
+        let (Some((ra, pa, _)), Some((rb, pb, _))) = (self.records[a], self.records[b]) else {
+            return;
+        };
+        let resident = self
+            .resident
+            .create_relationship("K", ra, rb, vec![])
+            .unwrap();
+        let plain = self.plain.create_relationship("K", pa, pb, vec![]).unwrap();
+        self.rels.push((resident, plain, a, b));
+    }
+
+    fn delete(&mut self, at: usize) {
+        let Some((resident, plain, _)) = self.records[at].take() else {
+            return;
+        };
+        self.resident.delete_record(resident).unwrap();
+        self.plain.delete_record(plain).unwrap();
+        self.rels.retain(|&(_, _, a, b)| a != at && b != at);
+    }
+
+    fn unlink(&mut self, at: usize) {
+        let (resident, plain, _, _) = self.rels.swap_remove(at);
+        self.resident.delete_relationship(resident).unwrap();
+        self.plain.delete_relationship(plain).unwrap();
+    }
+
+    /// Move a record to the other label.
+    fn retype(&mut self, at: usize) {
+        let Some((resident, plain, label)) = self.records[at] else {
+            return;
+        };
+        let other = if label == "P" { "Q" } else { "P" };
+        self.resident.retype_record(resident, label, other).unwrap();
+        self.plain.retype_record(plain, label, other).unwrap();
+        self.records[at] = Some((resident, plain, other));
+    }
+
+    fn live(&self) -> Vec<usize> {
+        (0..self.records.len())
+            .filter(|&at| self.records[at].is_some())
+            .collect()
+    }
+
+    /// Both stores answer `req` alike, the resident one `rounds` times,
+    /// waiting after each for the builds its reads paid for.
+    fn agree(&self, req: &SearchRequest, rounds: usize, context: &str) {
+        let want = node_ids(&self.plain, req);
+        for _ in 0..rounds.max(1) {
+            assert_eq!(node_ids(&self.resident, req), want, "{context}");
+            self.resident.store.residents().wait_idle();
+        }
+    }
+}
+
+fn gated_query(anchor: usize, label: &str, hops: u64) -> SearchRequest {
+    request(&json!({"labels": ["P"], "where": {label: {
+        "$relation": {"type": "K", "direction": "both", "hops": {"min": 1, "max": hops}},
+        "node_id": anchor
+    }}}))
+}
+
+/// Random records of `P` and `Q` with random `K` relationships.
+fn random_twins(next: &mut impl FnMut(usize) -> usize, records: usize) -> Twins {
+    let mut twins = Twins::new();
+    for at in 0..records {
+        twins.create(if at % 5 == 0 { "Q" } else { "P" });
+    }
+    for _ in 0..records * 3 {
+        let (a, b) = (next(records), next(records));
+        twins.link(a, b);
+    }
+    twins
+}
+
+fn xorshift(mut seed: u64) -> impl FnMut(usize) -> usize {
+    move |bound: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        usize::try_from(seed % bound as u64).unwrap()
+    }
+}
+
+#[test]
+fn label_gates_agree_with_storage_as_label_membership_changes() {
+    let mut next = xorshift(0x0DDB_A11C_0FFE_E123);
+    let mut twins = random_twins(&mut next, 80);
+    // Warm: traversals until the label members are resident.
+    for step in 0..40 {
+        let live = twins.live();
+        let anchor = live[next(live.len())];
+        let label = ["P", "Q"][step % 2];
+        twins.agree(&gated_query(anchor, label, 3), 3, &format!("warm {step}"));
+    }
+    let resident = rushdb_storage::resident::residents_enabled();
+    if resident {
+        assert!(label_members(&twins.resident).hits > 0, "never resident");
+    }
+    // Between traversals records join, leave and change labels, and
+    // relationships come and go.
+    for step in 0..80 {
+        let live = twins.live();
+        match next(5) {
+            0 => {
+                let new = twins.create(if next(3) == 0 { "Q" } else { "P" });
+                twins.link(new, live[next(live.len())]);
+            }
+            1 if live.len() > 10 => twins.delete(live[next(live.len())]),
+            2 if !twins.rels.is_empty() => twins.unlink(next(twins.rels.len())),
+            3 => twins.retype(live[next(live.len())]),
+            _ => {}
+        }
+        let live = twins.live();
+        for label in ["P", "Q"] {
+            let anchor = live[next(live.len())];
+            for hops in [2, 3] {
+                twins.agree(
+                    &gated_query(anchor, label, hops),
+                    2,
+                    &format!("step {step}: {label} from {anchor}, {hops} hops"),
+                );
+            }
+        }
+    }
+    let layer = label_members(&twins.resident);
+    assert_eq!(layer.verify_mismatch, 0, "{layer:?}");
+    if resident {
+        assert!(layer.verify > 0, "no hit was verified: {layer:?}");
+        assert!(layer.invalidations > 0, "no membership write dropped a set");
+    }
+}
+
+#[test]
+fn a_suspect_label_is_gated_by_record_headers() {
+    let mut next = xorshift(0x5EED_0F5A_59EC_7A11);
+    let twins = random_twins(&mut next, 40);
+    for step in 0..20 {
+        twins.agree(&gated_query(next(40), "P", 3), 3, &format!("warm {step}"));
+    }
+    if rushdb_storage::resident::residents_enabled() {
+        assert!(label_members(&twins.resident).hits > 0, "never resident");
+    }
+    // A read reports `P`'s derived rows wrong: its membership rows are
+    // untrusted, and the gate reads headers until it is repaired.
+    rushdb_lmpg::heal::report(
+        &twins.resident.store.read_view().unwrap(),
+        twins.resident.tenant,
+        "P",
+        "test",
+        "reported by the test".into(),
+    );
+    let hits = label_members(&twins.resident).hits;
+    for step in 0..20 {
+        twins.agree(
+            &gated_query(next(40), "P", 3),
+            2,
+            &format!("suspect {step}"),
+        );
+    }
+    assert_eq!(
+        label_members(&twins.resident).hits,
+        hits,
+        "a suspect label's members answered a gate"
     );
 }

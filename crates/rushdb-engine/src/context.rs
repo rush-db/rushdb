@@ -58,8 +58,17 @@ pub struct ExecutionContext {
     charged_bytes: usize,
     policy_generation: u64,
     transaction_id: Option<uuid::Uuid>,
-    /// Shared store-level phase reservation held for this request lifetime.
-    _phase_reservation: Option<ByteReservation>,
+    /// Shared store-level phase reservation, held for this request's
+    /// lifetime or, for a write, until its commit waits to become durable.
+    phase_reservation: Option<rushdb_storage::waiting::UntilDurable>,
+}
+
+impl Drop for ExecutionContext {
+    fn drop(&mut self) {
+        if let Some(slot) = &self.phase_reservation {
+            rushdb_storage::waiting::forget_until_durable(slot);
+        }
+    }
 }
 
 const PHASE_RESERVATION_BYTES: usize = rushdb_storage::PHASE_TOKEN_BYTES;
@@ -104,7 +113,12 @@ impl ExecutionContext {
             )?),
             _ => None,
         };
-        Ok(Self {
+        let phase_reservation = phase_reservation.map(|token| {
+            let slot: rushdb_storage::waiting::UntilDurable =
+                Arc::new(std::sync::Mutex::new(Some(Box::new(token))));
+            slot
+        });
+        let context = Self {
             tenant,
             operation,
             read_view: Arc::new(store.read_view_for_tenant(&tenant)?),
@@ -113,8 +127,12 @@ impl ExecutionContext {
             charged_bytes: 0,
             policy_generation: 0,
             transaction_id: None,
-            _phase_reservation: phase_reservation,
-        })
+            phase_reservation,
+        };
+        if let Some(slot) = &context.phase_reservation {
+            rushdb_storage::waiting::hold_until_durable(slot);
+        }
+        Ok(context)
     }
 
     /// A phase token: at once when the pool has room; else in arrival
@@ -375,6 +393,42 @@ mod tests {
             );
         }
         assert_eq!(contexts.len(), 16);
+    }
+
+    /// A write's phase token is released once its commit waits to become
+    /// durable, so writes parked in that wait do not hold the phase pool; a
+    /// read keeps its token for its whole life.
+    #[test]
+    fn a_write_releases_its_phase_token_once_its_commit_waits_durable() {
+        let path = rushdb_storage::TempPath::store("phase-until-durable");
+        let resources = StorageResources {
+            phase_budget_bytes: 2 * PHASE_RESERVATION_BYTES,
+            ..StorageResources::default()
+        };
+        let store = Arc::new(rushdb_lmpg::open_store_with_resources(&path, resources).unwrap());
+        let lmpg = rushdb_lmpg::Lmpg::new(Arc::clone(&store), TenantId::single());
+        let budget = store.phase_budget().unwrap();
+        let free = budget.available();
+        let open = |operation| {
+            ExecutionContext::new(&store, TenantId::single(), operation, None, None).unwrap()
+        };
+
+        let write = open(OperationClass::Write);
+        assert_eq!(budget.available(), free - PHASE_RESERVATION_BYTES);
+        let field = (
+            "n".to_string(),
+            rushdb_lmpg::FieldChange::Set(serde_json::json!(1)),
+        );
+        lmpg.create_record("Doc", None, vec![field]).unwrap();
+        assert_eq!(budget.available(), free, "released at the durable wait");
+        drop(write);
+        assert_eq!(budget.available(), free);
+
+        let read = open(OperationClass::Read);
+        let _ = lmpg.store.read_view().unwrap();
+        assert_eq!(budget.available(), free - PHASE_RESERVATION_BYTES);
+        drop(read);
+        assert_eq!(budget.available(), free);
     }
 
     #[test]

@@ -8,6 +8,7 @@
 #![allow(clippy::type_complexity)]
 
 mod adapter_budgets;
+mod admission;
 pub mod backend;
 pub mod cache;
 mod health;
@@ -20,6 +21,7 @@ pub use dependency_set::{DependencyIndex, DependencySet};
 pub use transaction_view::Txn;
 use transaction_view::TxnBase;
 mod commit;
+pub use commit::SERIALIZABLE_CONFLICT;
 mod copy_on_write;
 pub use copy_on_write::CopyOnWrite;
 mod conflict_window;
@@ -36,17 +38,24 @@ mod maintenance;
 mod materialize;
 mod memory_backend;
 mod observability;
+mod open;
 pub mod open_repair;
+mod outcome;
 mod overlay_view;
 pub mod parallel;
 mod persist;
 mod phase;
 mod publish;
+mod read_recorder;
 mod read_view;
+mod reads;
 mod receipt;
 mod redb_backend;
+mod replicated;
 pub mod resident;
 pub mod resources;
+mod retire;
+mod store_metadata;
 use phase::PHASE_FLOOR_TOKENS;
 pub use phase::{PHASE_POOL_NAME, PHASE_TOKEN_BYTES};
 mod temp_path;
@@ -54,16 +63,19 @@ pub mod tenant_dir;
 mod usage;
 pub use temp_path::TempPath;
 pub use usage::is_usage_bytes_key;
+pub mod waiting;
 pub mod wal;
+mod wal_journal;
 mod wal_replay;
 use backend::StorageBackend;
-pub use derive::{DeriveRead, Deriver};
+pub use derive::{ahead::AheadCounts, DeriveRead, Deriver, Prepared};
 pub use maintenance::{CompactOutcome, OnlineCompaction};
 pub use observability::{
     BackendLockTimes, CommitObserver, CommitPhase, WriteCounters, WriterHolder, WriterHolds,
     WRITER_HOLD_BOUNDS,
 };
 pub use overlay_view::OverlayView;
+pub use read_recorder::{PlanningGuard, ReadRecorder};
 pub use read_view::{
     ReadCancellation, ReadLimits, ReadPin, ReadView, ScanBatch, ScanBounds, ScanCursor,
     ScanDirection, ScanProjection, ScanRow,
@@ -96,6 +108,7 @@ pub fn remove_store(path: &std::path::Path) -> std::io::Result<()> {
     std::fs::remove_file(path)
 }
 
+use publish::PendingCommit;
 use rushdb_types::command::CommitBatch;
 use rushdb_types::ids::TenantId;
 use serde::de::DeserializeOwned;
@@ -106,27 +119,14 @@ use std::ops::Bound::{Included, Unbounded};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, RwLock};
-use thiserror::Error;
 use uuid::Uuid;
 
-/// A fully-admitted op-set awaiting batched durable publication, keyed by
-/// its reserved commit index. The publisher drains the contiguous prefix from
-/// the published watermark in one redb write transaction.
-struct PendingCommit {
-    ci: u64,
-    /// Physical shard this commit belongs to (tenant routing). The publisher
-    /// fans out durability across shard backends so different tenants persist
-    /// in parallel once `shard_count > 1`.
-    shard: usize,
-    /// Shared with the sequencer's layer for this commit.
-    ops: Arc<Vec<Op>>,
-    prepared: PreparedCommand,
-    /// The originating `CommitBatch`, pre-serialized: paired with
-    /// `ops` in the WAL record so the command journal is derivable from the
-    /// WAL alone, without a separate `__log__` redb row.
-    command_payload: Vec<u8>,
-    ack: mpsc::Sender<Result<(), StorageError>>,
-}
+mod error;
+pub use error::StorageError;
+
+mod op;
+use op::is_coordination_write;
+pub use op::{prefix_range, Op, PreparedCommand};
 
 /// Pending-overlay state for the commit sequencer.
 ///
@@ -205,247 +205,6 @@ pub struct StorageStatistics {
     pub receipt_keys: u64,
     /// Total retry-receipt bytes.
     pub receipt_bytes: u64,
-}
-
-/// Errors returned by the storage layer: failed preconditions, corrupt or
-/// unsupported durable state, resource exhaustion, and invalid read requests.
-#[derive(Debug, Clone, Error)]
-pub enum StorageError {
-    /// A poisoned storage lock fenced the store; reopen is required.
-    #[error("storage unhealthy after lock poisoning; reopen required")]
-    Unhealthy,
-    /// A transaction precondition was violated; `path` is the offending key.
-    #[error("precondition failed on {path}")]
-    Precondition {
-        /// Key whose precondition failed.
-        path: String,
-    },
-    /// The deterministic expander failed while building a commit.
-    #[error("builder error: {0}")]
-    Builder(String),
-    /// A durable record could not be decoded or verified.
-    #[error("corrupt log entry")]
-    CorruptLog,
-    /// A log record carries a command version this build does not support.
-    #[error("unsupported command version {0}")]
-    UnsupportedCommandVersion(u32),
-    /// The stored outcome payload is missing or cannot be deserialized.
-    #[error("committed outcome payload is unavailable or incompatible")]
-    OutcomePayload,
-    /// The physical backend failed while applying or reading durable state.
-    #[error("durable storage failure: {0}")]
-    Durability(String),
-    /// The requested snapshot predates the oldest retained commit.
-    #[error("snapshot {requested} expired; oldest supported commit is {oldest}")]
-    SnapshotExpired {
-        /// Snapshot commit index that was requested.
-        requested: u64,
-        /// Oldest commit index still readable.
-        oldest: u64,
-    },
-    /// The requested snapshot is newer than the visible commit index.
-    #[error("snapshot {requested} is newer than visible commit {visible}")]
-    FutureSnapshot {
-        /// Snapshot commit index that was requested.
-        requested: u64,
-        /// Commit index currently visible.
-        visible: u64,
-    },
-    /// A managed byte budget refused the request.
-    #[error("storage resource exhausted: {0}")]
-    ResourceExhausted(String),
-    /// The supplied storage configuration is not valid.
-    #[error("invalid storage configuration: {0}")]
-    InvalidConfiguration(String),
-    /// A pinned read was cancelled by its caller.
-    #[error("storage read cancelled")]
-    Cancelled,
-    /// Scan bounds or batch limits are invalid.
-    #[error("invalid scan bounds or limits: {0}")]
-    InvalidRead(String),
-    /// Physical compaction was requested while protected read views are open.
-    #[error("physical compaction requires all protected read views to close")]
-    ReadersActive,
-    /// No conflict summary is retained for a commit that must be probed.
-    #[error(
-        "actual write summary unavailable for commit {commit_index}; retry with a fresh snapshot"
-    )]
-    ConflictHistoryUnavailable {
-        /// Commit index whose conflict summary is missing.
-        commit_index: u64,
-    },
-}
-
-/// Operation emitted into the atomic publish set.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Op {
-    /// Insert or overwrite a key, retaining the superseded value as history.
-    Put(Vec<u8>, Vec<u8>),
-    /// Remove a key, retaining the removed value as history.
-    Del(Vec<u8>),
-    /// Overwrite a key **without** retaining a superseded version (and drop
-    /// any history already accumulated for it). Used for internal bookkeeping
-    /// keys whose values are not part of user-visible time travel: counters,
-    /// allocation watermarks, degree counters, the label catalog and the
-    /// commit watermark. Without this, every overwrite of a hot counter
-    /// rewrites its whole history vector, which is quadratic in the number of
-    /// writes.
-    Set(Vec<u8>, Vec<u8>),
-    /// Erase a key together with its current-value MVCC metadata and retained
-    /// history, without appending a new version. Destructive by design: used
-    /// by tenant purge, where the values are intentionally destroyed and
-    /// keeping versions for them would bloat storage without bound.
-    Purge(Vec<u8>),
-}
-
-impl Op {
-    /// The key this op writes.
-    #[must_use]
-    pub fn key(&self) -> &[u8] {
-        match self {
-            Op::Put(k, _) | Op::Set(k, _) | Op::Del(k) | Op::Purge(k) => k,
-        }
-    }
-
-    /// Approximate encoded size (key + value bytes) for group-commit byte
-    /// accounting (P04 bounded writer).
-    #[must_use]
-    pub fn encoded_len(&self) -> usize {
-        match self {
-            Op::Put(k, v) | Op::Set(k, v) => k.len() + v.len(),
-            Op::Del(k) | Op::Purge(k) => k.len(),
-        }
-    }
-}
-
-/// Reason prefix of a [`CommitOutcome::Conflicted`] caused by a read
-/// dependency that a later commit wrote (first-committer-wins).
-pub const SERIALIZABLE_CONFLICT: &str = "serializable_conflict";
-
-/// Prepared metadata for one admitted command. The publisher keeps this
-/// alongside expanded operations so an admission overlay can validate
-/// read/write conflicts without re-expanding the command.
-#[derive(Clone, Debug, Default)]
-pub struct PreparedCommand {
-    /// Reserved commit index, preserving command-log order.
-    pub commit_index: u64,
-    /// Canonical keys written by the expanded operation set.
-    pub writes: BTreeSet<Vec<u8>>,
-    /// Keys/ranges read while preparing the command.
-    pub reads: DependencySet,
-    /// Expanded under writer admission against the sequencer overlay, so its
-    /// reads already observed every lower-index commit (published or
-    /// pending). Such a command can share a publish group with the commits
-    /// it read from: the group applies in commit-index order.
-    pub sequenced: bool,
-}
-
-impl PreparedCommand {
-    /// Build prepared metadata from an expanded operation set.
-    #[must_use]
-    pub fn from_ops(commit_index: u64, ops: &[Op]) -> Self {
-        let writes = ops
-            .iter()
-            .map(|op| match op {
-                Op::Put(key, _) | Op::Set(key, _) | Op::Del(key) | Op::Purge(key) => key,
-            })
-            .cloned()
-            .collect();
-        Self {
-            commit_index,
-            writes,
-            reads: DependencySet::default(),
-            sequenced: false,
-        }
-    }
-
-    /// Whether this command's reads overlap writes from `other`, or vice
-    /// versa. The check is symmetric and suitable for optimistic admission.
-    ///
-    /// The write-write check (large-transaction support, Part F) uses
-    /// `writes` being a `BTreeSet` directly — `other.writes.contains(key)`
-    /// is O(log n), not the nested linear scan this used to be. Filtering
-    /// only `self`'s side is still exactly equivalent to filtering both:
-    /// `is_coordination_write` is a pure function of the key's own bytes, so
-    /// if `key` already passed the filter, an identical byte sequence in
-    /// `other.writes` has the same classification — there is no case where
-    /// filtering the other side too would change the answer.
-    ///
-    /// Read sets are probed **against** the ordered write set — one range
-    /// query per recorded read — rather than testing every written key
-    /// against a linear list of read ranges. The old form was
-    /// O(writes × reads) per pair and, applied pairwise inside every publish
-    /// group, starved bulk ingest for minutes (cloud-capacity F4 follow-up).
-    #[must_use]
-    pub fn conflicts_with(&self, other: &Self) -> bool {
-        reads_hit_writes(&other.reads, &self.writes)
-            || reads_hit_writes(&self.reads, &other.writes)
-            || {
-                let (small, large) = if self.writes.len() <= other.writes.len() {
-                    (&self.writes, &other.writes)
-                } else {
-                    (&other.writes, &self.writes)
-                };
-                small
-                    .iter()
-                    .filter(|key| !is_coordination_write(key))
-                    .any(|key| large.contains(key))
-            }
-    }
-}
-
-/// Whether any recorded read (point, range, or whole keyspace) covers a
-/// non-coordination key of `writes`. O(reads × log writes).
-fn reads_hit_writes(reads: &DependencySet, writes: &BTreeSet<Vec<u8>>) -> bool {
-    use std::ops::Bound::Excluded;
-    let application = |key: &&Vec<u8>| !is_coordination_write(key);
-    if reads.whole_keyspace {
-        return writes.iter().any(|key| application(&key));
-    }
-    reads.ranges.iter().any(|(start, end)| {
-        if start == end {
-            writes.contains(start) && !is_coordination_write(start)
-        } else if end.is_empty() {
-            writes
-                .range::<[u8], _>((Included(start.as_slice()), Unbounded))
-                .any(|key| application(&key))
-        } else if start < end {
-            writes
-                .range::<[u8], _>((Included(start.as_slice()), Excluded(end.as_slice())))
-                .any(|key| application(&key))
-        } else {
-            false
-        }
-    })
-}
-
-/// Ordered publication owns these metadata rows; they are rewritten by every
-/// commit as part of the command log and do not represent application-level
-/// read/write overlap for group admission.
-fn is_coordination_write(key: &[u8]) -> bool {
-    key == LAST_APPLIED_KEY
-        || key.starts_with(LOG_PREFIX)
-        || key.starts_with(receipt::RECEIPT_PREFIX)
-        || key.starts_with(receipt::RECEIPT_EXP_PREFIX)
-}
-
-/// Inclusive start / exclusive end range covering all keys under a prefix.
-/// An empty end bound means unbounded above.
-#[must_use]
-pub fn prefix_range(prefix: &[u8]) -> (Vec<u8>, Vec<u8>) {
-    let mut end = prefix.to_vec();
-    loop {
-        match end.last_mut() {
-            Some(last) if *last != 0xFF => {
-                *last += 1;
-                return (prefix.to_vec(), end);
-            }
-            Some(_) => {
-                end.pop();
-            }
-            None => return (prefix.to_vec(), Vec::new()),
-        }
-    }
 }
 
 fn log_key(seq: u64) -> Vec<u8> {
@@ -641,6 +400,8 @@ pub struct Store {
     /// Last durably persisted + applied index. `committed_version()` reads
     /// this watermark (a reservation may run ahead of publication).
     published: AtomicU64,
+    /// How the publisher used commits' derivations ahead (W3).
+    derive_ahead_stats: derive::ahead::Stats,
     expander: RwLock<Option<Arc<ExpandFn>>>,
     /// Called with each durable commit's latency in seconds (metrics hook).
     commit_observer: Arc<RwLock<Option<Arc<CommitObserver>>>>,
@@ -666,6 +427,8 @@ pub struct Store {
     /// route through the leader instead of publishing locally; every node
     /// (including this one) applies the result via `apply_replicated_batch`.
     replicator: RwLock<Option<Arc<dyn Replicator>>>,
+    /// Set while the node follows a leader ([`Self::set_following`]).
+    following: AtomicBool,
     /// Resumable GC cursor: the last history key the background worker
     /// processed. `None` means no sweep is in progress.
     gc_cursor: Mutex<Option<Vec<u8>>>,
@@ -701,10 +464,6 @@ pub struct Store {
     /// purge frees pages without growing the file, so it triggers idle
     /// compaction on its own.
     purged_since_compaction: AtomicU64,
-    /// Writes that go to the backends without the WAL (receipt sweeps,
-    /// aborted-outcome markers): an online compaction's copy, which
-    /// catches up from the WAL, would miss one, so it is given up.
-    direct_writes: AtomicU64,
     /// No WAL segment past this commit index is reclaimed (`u64::MAX`:
     /// no floor): an online compaction catches its copy up from them.
     wal_floor: AtomicU64,
@@ -739,162 +498,6 @@ impl Store {
     pub fn new_in_memory() -> Self {
         Self::new_with_resources(resources::StorageResources::default())
             .expect("valid default storage resources")
-    }
-
-    /// Create an in-memory store with an explicit resource configuration.
-    ///
-    /// # Errors
-    /// Returns [`StorageError::InvalidConfiguration`] when `config` fails
-    /// validation, or [`StorageError::ResourceExhausted`] when a byte budget
-    /// cannot be created.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one constructor initializes every field of the store, test hooks included"
-    )]
-    pub fn new_with_resources(config: resources::StorageResources) -> Result<Self, StorageError> {
-        config
-            .validate()
-            .map_err(|e| StorageError::InvalidConfiguration(e.to_string()))?;
-        let resources = resources::ByteBudget::new("store", config.managed_limit_bytes)
-            .map_err(|e| StorageError::ResourceExhausted(e.to_string()))?;
-        let transaction_resources = resources
-            .child("transaction-staging", config.transaction_pool_bytes)
-            .map_err(|e| StorageError::InvalidConfiguration(e.to_string()))?;
-        // A zero-sized pool is disabled; otherwise it is capped by the root.
-        // Request tokens and retained caches leave the last of the managed
-        // budget to commits, which fail where a token waits (it falls back
-        // to the floor below) and a cache only misses.
-        let headroom = config.managed_limit_bytes / 16;
-        let phase_resources = (config.phase_budget_bytes > 0)
-            .then(|| {
-                resources.child_leaving(
-                    PHASE_POOL_NAME,
-                    config.phase_budget_bytes.min(config.managed_limit_bytes),
-                    headroom,
-                )
-            })
-            .transpose()
-            .map_err(|e| StorageError::InvalidConfiguration(e.to_string()))?;
-        // At most the tokens the phase pool itself holds.
-        let floor_tokens = PHASE_FLOOR_TOKENS.min(config.phase_budget_bytes / PHASE_TOKEN_BYTES);
-        let phase_floor = match &phase_resources {
-            Some(_) if floor_tokens > 0 => resources
-                .try_reserve(floor_tokens * PHASE_TOKEN_BYTES)
-                .ok()
-                .map(|floor| {
-                    let pool = resources::ByteBudget::new("query-phase-floor", floor.bytes())
-                        .map_err(|e| StorageError::InvalidConfiguration(e.to_string()))?;
-                    Ok::<_, StorageError>((floor, Arc::new(resources::FairAdmission::new(pool))))
-                })
-                .transpose()?,
-            _ => None,
-        };
-        let retained_child = |name: &'static str, bytes: usize| {
-            (bytes > 0)
-                .then(|| {
-                    resources.child_leaving(name, bytes.min(config.managed_limit_bytes), headroom)
-                })
-                .transpose()
-                .map_err(|e| StorageError::InvalidConfiguration(e.to_string()))
-        };
-        let logical_cache_resources = retained_child("logical-cache", config.logical_cache_bytes)?;
-        let vector_cache = retained_child("vector-cache", config.vector_cache_bytes)?;
-        let adapter_budgets =
-            adapter_budgets::AdapterBudgets::new(vector_cache.clone(), phase_resources.as_ref())?;
-        let residents = Arc::new(resident::Residents::new(
-            &config,
-            logical_cache_resources.clone(),
-            retained_child("graph-cache", config.graph_cache_bytes)?,
-            vector_cache,
-            retained_child("column-cache", config.column_cache_bytes)?,
-        ));
-        // The in-memory store is a real `StorageBackend`. `Store` keeps
-        // shared handles to the same maps for diagnostics/replay; the backend
-        // owns the read view and the write path.
-        let health = Arc::new(health::StoreHealth::default());
-        let maintenance_abort = Arc::new(AtomicBool::new(false));
-        let maps = memory_backend::MemoryMaps::new();
-        let memory_backends: Box<[Option<Arc<dyn StorageBackend>>]> = (0..config.shard_count)
-            .map(|_| {
-                Some(Arc::new(memory_backend::MemoryBackend::new(
-                    Arc::clone(&health),
-                    memory_backend::MemoryMaps {
-                        data: Arc::clone(&maps.data),
-                        created: Arc::clone(&maps.created),
-                        history: Arc::clone(&maps.history),
-                    },
-                    Arc::clone(&maintenance_abort),
-                )) as Arc<dyn StorageBackend>)
-            })
-            .collect();
-        let conflicts = conflict_window::ConflictWindow::charged_to(&resources);
-        Ok(Store {
-            resources,
-            transaction_resources,
-            logical_cache_resources,
-            phase_admission: phase_resources
-                .clone()
-                .map(|budget| Arc::new(resources::FairAdmission::new(budget))),
-            phase_floor,
-            phase_resources,
-            adapter_budgets,
-            residents,
-            derived_health: Arc::new(derived_health::DerivedHealth::default()),
-            resource_config: config,
-            data: Arc::clone(&maps.data),
-            created: Arc::clone(&maps.created),
-            history: Arc::clone(&maps.history),
-            gc_watermark: AtomicU64::new(0),
-            read_pins: Arc::new(Mutex::new(BTreeMap::new())),
-            read_cancellations: Arc::new(Mutex::new(BTreeMap::new())),
-            admission_lock: Mutex::new(SequencerState::default()),
-            health,
-            publisher_failure: Mutex::new(None),
-            #[cfg(test)]
-            fail_next_persist: std::sync::atomic::AtomicBool::new(false),
-            tenant_locks: Mutex::new(HashMap::new()),
-            publish_lock: Mutex::new(()),
-            admission_queue: fair_gate::FairGate::default(),
-            #[cfg(test)]
-            after_conflict_prescan: Mutex::new(None),
-            conflicts: Mutex::new(conflicts),
-            pending: Mutex::new(BTreeMap::new()),
-            pending_cv: Condvar::new(),
-            next_commit_index: AtomicU64::new(1),
-            published: AtomicU64::new(0),
-            expander: RwLock::new(None),
-            commit_observer: Arc::default(),
-            deriver: RwLock::new(None),
-            ids: IdAllocator::default(),
-            underived_replay: std::sync::atomic::AtomicBool::new(false),
-            durable: RwLock::new(memory_backends),
-            log: Mutex::new(None),
-            replicator: RwLock::new(None),
-            gc_cursor: Mutex::new(None),
-            data_path: Mutex::new(None),
-            copy_on_write: Mutex::new(None),
-            maintenance_abort,
-            log_rows_pruned: AtomicU64::new(0),
-            receipts_swept: AtomicU64::new(0),
-            receipt_clock: RwLock::new(Arc::new(wal::now_ms)),
-            compactions: AtomicU64::new(0),
-            group_commits: AtomicU64::new(0),
-            admission_waits: AtomicU64::new(0),
-            admission_wait_ms: AtomicU64::new(0),
-            checkpoints: AtomicU64::new(0),
-            checkpoint_wait_ms: AtomicU64::new(0),
-            last_commit_ms: AtomicU64::new(0),
-            last_compacted_file_bytes: AtomicU64::new(0),
-            format_migrating: AtomicBool::new(false),
-            purged_since_compaction: AtomicU64::new(0),
-            direct_writes: AtomicU64::new(0),
-            wal_floor: AtomicU64::new(u64::MAX),
-            wal_bytes_appended: AtomicU64::new(0),
-            applied_bytes: AtomicU64::new(0),
-            gaps: RwLock::new(Box::new([])),
-            materializers: materialize::Materializers::default(),
-            compacting: AtomicBool::new(false),
-        })
     }
 
     /// Whether a physical compaction currently holds the database. Reads
@@ -955,127 +558,6 @@ impl Store {
     fn tenant_lock(&self, tenant: Option<&TenantId>) -> Result<Arc<Mutex<()>>, StorageError> {
         let mut locks = self.health.guard(self.tenant_locks.lock())?;
         Ok(Arc::clone(locks.entry(tenant.copied()).or_default()))
-    }
-
-    /// Open a crash-safe redb-backed store. The materialized keyspace and
-    /// MVCC metadata are restored before the store is returned.
-    ///
-    /// # Errors
-    /// Returns [`StorageError`] if the resource configuration is invalid, the
-    /// backend cannot be opened, or its durable watermark cannot be read.
-    pub fn open(path: &std::path::Path) -> Result<Self, StorageError> {
-        Self::open_with_resources(path, resources::StorageResources::default())
-    }
-
-    /// Open a redb-backed store with an explicit resource configuration.
-    ///
-    /// # Errors
-    /// Returns [`StorageError`] if `config` is invalid, the shard backends
-    /// cannot be opened, or their durable watermarks cannot be read.
-    pub fn open_with_resources(
-        path: &std::path::Path,
-        config: resources::StorageResources,
-    ) -> Result<Self, StorageError> {
-        Self::open_with_deriver(path, config, None)
-    }
-
-    /// Open a redb-backed store with the apply-time deriver installed
-    /// *before* WAL recovery, so replayed commits derive the same rows live
-    /// publication would have.
-    ///
-    /// # Errors
-    /// Returns [`StorageError`] if `config` is invalid, the shard backends
-    /// cannot be opened, their watermarks cannot be read, or replay fails.
-    pub fn open_with_deriver(
-        path: &std::path::Path,
-        config: resources::StorageResources,
-        deriver: Option<Arc<dyn Deriver>>,
-    ) -> Result<Self, StorageError> {
-        let store = Self::new_with_resources(config)?;
-        if let Some(deriver) = deriver {
-            store.set_deriver(deriver);
-        }
-        store.attach_redb(path)?;
-        Ok(store)
-    }
-
-    fn attach_redb(&self, path: &std::path::Path) -> Result<(), StorageError> {
-        self.check_health()?;
-        let shard_count = self.resource_config.shard_count;
-        let layout_info =
-            layout::validate_layout(path, shard_count).map_err(StorageError::Durability)?;
-        // Before any file is created, so the shard files and the WAL inherit
-        // it (SCALE-2: checkpoint fsyncs on copy-on-write stall every tenant).
-        if let Some(parent) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent)
-                .map_err(|error| StorageError::Durability(error.to_string()))?;
-        }
-        copy_on_write::opt_out(path);
-        let cache_pool = self
-            .resources
-            .child("redb-cache", self.resource_config.page_cache_bytes)
-            .map_err(|e| StorageError::ResourceExhausted(e.to_string()))?;
-        let mut backends: Vec<Option<Arc<dyn StorageBackend>>> = Vec::with_capacity(shard_count);
-        for shard in 0..shard_count {
-            // Shard 0 keeps the historical single-file name; shard N uses a
-            // suffixed file. With shard_count == 1 the layout is unchanged.
-            let shard_path = if shard == 0 {
-                path.to_path_buf()
-            } else {
-                let mut os = path.as_os_str().to_os_string();
-                os.push(format!("-{shard}"));
-                std::path::PathBuf::from(os)
-            };
-            // Split the configured page cache across physical shards.
-            let shard_cache_bytes = self.resource_config.page_cache_bytes / shard_count;
-            let cache = cache_pool
-                .child("shard", shard_cache_bytes)
-                .and_then(|pool| pool.try_reserve(shard_cache_bytes))
-                .map_err(|e| StorageError::ResourceExhausted(e.to_string()))?;
-            let backend =
-                backend::open_backend(&shard_path, cache).map_err(StorageError::Durability)?;
-            backends.push(Some(backend));
-        }
-        // Each shard file holds its tenants' data plus the global
-        // log/outcome/last-applied rows for commits routed to it. The durable
-        // LSN and GC floor are read for the watermark; the data/created/history
-        // maps are NOT materialized: a redb-backed store reads natively
-        // and stays memory-bounded regardless of dataset size.
-        let mut gc_watermark = 0u64;
-        let mut commit_index = 0u64;
-        let mut materialization: Vec<u64> = Vec::with_capacity(shard_count);
-        for backend in backends.iter().flatten() {
-            let (lsn, floor) = backend.load_watermark().map_err(StorageError::Durability)?;
-            materialization.push(lsn);
-            gc_watermark = gc_watermark.max(floor);
-            commit_index = commit_index.max(lsn);
-        }
-        // Log-first: open the segmented WAL (the durable truth) and replay any
-        // tail beyond each shard's materialization.
-        let (log, recovered) = self.open_log_and_replay(path, &backends, &materialization)?;
-        commit_index = commit_index.max(recovered);
-        self.gc_watermark.store(gc_watermark, Ordering::SeqCst);
-        self.next_commit_index
-            .store(commit_index + 1, Ordering::SeqCst);
-        self.published.store(commit_index, Ordering::SeqCst);
-        *self.health.guard(self.log.lock())? = Some(log);
-        *self.health.guard(self.durable.write())? = backends.into_boxed_slice();
-        *self.health.guard(self.data_path.lock())? = Some(path.to_path_buf());
-        *self.health.guard(self.copy_on_write.lock())? = Some(copy_on_write::opt_out(path));
-        // Idle compaction measures growth from the file as opened, not from
-        // zero: with a zero baseline every boot compacted the whole file
-        // under the publish lock (27 min at 10M records, SCALE-1).
-        self.last_compacted_file_bytes
-            .store(self.storage_file_bytes().unwrap_or(0), Ordering::Relaxed);
-        match &layout_info {
-            None => {
-                layout::create_manifest(path, shard_count).map_err(StorageError::Durability)?;
-            }
-            Some(info) => self
-                .format_migrating
-                .store(info.migrating, Ordering::SeqCst),
-        }
-        self.start_materializers()
     }
 
     /// The durable backend for a physical shard, if this store has one.
@@ -1161,94 +643,6 @@ impl Store {
                 None => Ok(out),
             }
         })
-    }
-
-    /// Acquire the admission lock for a commit of `lane` (its tenant, or
-    /// `None` for a store-wide commit), honoring the configured acquisition
-    /// timeout. Waiting writers are admitted round robin across tenants and
-    /// in arrival order within one ([`fair_gate`]). A bounded wait turns
-    /// unbounded writer queueing into a retryable `resource exhausted`
-    /// instead of an unbounded stall (config #4).
-    fn acquire_admission(
-        &self,
-        lane: fair_gate::Lane,
-    ) -> Result<std::sync::MutexGuard<'_, SequencerState>, StorageError> {
-        self.check_health()?;
-        let timeout_ms = self.resource_config().lock_acquisition_timeout_ms;
-        if timeout_ms == 0 {
-            // The turn is held until the mutex is acquired, so only the
-            // admitted writer ever waits on the mutex itself.
-            let _turn = self.admission_queue.enter(lane);
-            return self.health.guard(self.admission_lock.lock());
-        }
-        let started = std::time::Instant::now();
-        let deadline = started + std::time::Duration::from_millis(timeout_ms);
-        let record_wait = || {
-            let waited = started.elapsed();
-            if waited > std::time::Duration::ZERO {
-                self.admission_waits.fetch_add(1, Ordering::Relaxed);
-                self.admission_wait_ms.fetch_add(
-                    u64::try_from(waited.as_millis()).unwrap_or(u64::MAX),
-                    Ordering::Relaxed,
-                );
-            }
-        };
-        let timed_out = || {
-            record_wait();
-            StorageError::ResourceExhausted("admission lock acquisition timed out".into())
-        };
-        let Some(_turn) = self.admission_queue.enter_until(lane, Some(deadline)) else {
-            return Err(timed_out());
-        };
-        // With the turn, the only contender is the writer still admitted.
-        loop {
-            match self.admission_lock.try_lock() {
-                Ok(guard) => {
-                    record_wait();
-                    return Ok(guard);
-                }
-                Err(std::sync::TryLockError::Poisoned(poisoned)) => {
-                    drop(poisoned);
-                    self.health.fence();
-                    return Err(StorageError::Unhealthy);
-                }
-                Err(std::sync::TryLockError::WouldBlock) => {
-                    if std::time::Instant::now() >= deadline {
-                        return Err(timed_out());
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
-            }
-        }
-    }
-
-    /// Drop the in-flight prefix the published base now subsumes. Called at the
-    /// top of every writer's admission critical section. It reads `published`
-    /// once; if the publisher advances in between, the overlay just carries an
-    /// already-published op redundantly until the next trim, which is harmless
-    /// (the base holds the same value).
-    fn trim_sequencer(&self, state: &mut SequencerState) {
-        let published = self.published.load(Ordering::SeqCst);
-        while state
-            .layers
-            .front()
-            .is_some_and(|layer| layer.ci() <= published)
-        {
-            state.layers.pop_front();
-        }
-    }
-
-    /// Assemble the pending overlay (current committed base + in-flight writes)
-    /// used to expand a command without waiting for its predecessors to
-    /// publish. The base is the live committed view, opened here and dropped
-    /// with the overlay, so no read pin outlives the commit. The caller must
-    /// hold the admission guard that owns `state`.
-    fn sequencer_overlay(&self, state: &SequencerState) -> Result<Arc<OverlayView>, StorageError> {
-        let base = Arc::new(self.read_view()?);
-        Ok(Arc::new(OverlayView::with_layers(
-            base,
-            state.layers.iter().cloned().collect(),
-        )))
     }
 
     fn check_health(&self) -> Result<(), StorageError> {
@@ -1337,6 +731,21 @@ impl Store {
         self.health.cleanup(self.data_path.lock()).is_some()
     }
 
+    /// Mark the store as a follower's (or not): while it is one, every local
+    /// commit is refused with [`StorageError::Following`] and only
+    /// [`Self::apply_replicated_batch`] commits. A follower's commit index is
+    /// its leader's LSN, so a commit of its own would take the index of the
+    /// leader's next record, which the follower would then never apply.
+    pub fn set_following(&self, following: bool) {
+        self.following.store(following, Ordering::SeqCst);
+    }
+
+    /// Whether the store is a follower's ([`Self::set_following`]).
+    #[must_use]
+    pub fn is_following(&self) -> bool {
+        self.following.load(Ordering::SeqCst)
+    }
+
     /// Install a replication seam (e.g. an `OpenRaft` leader). When set, local
     /// commits route through the leader instead of publishing locally.
     ///
@@ -1363,406 +772,10 @@ impl Store {
         self.published.load(Ordering::SeqCst)
     }
 
-    /// Durably record an aborted outcome under a commit key (used by
-    /// rollback so a later commit attempt discovers `aborted`, never false
-    /// success). No data is published.
-    ///
-    /// # Errors
-    /// Returns [`StorageError`] if the durable outcome write fails.
-    ///
-    /// Lock poisoning fences the store until reopen.
-    pub fn record_aborted_outcome(&self, commit_key: Uuid) -> Result<(), StorageError> {
-        self.check_health()?;
-        let _admission = self.acquire_admission(None)?;
-        self.record_aborted_outcome_admitted(commit_key)
-    }
-
-    fn record_aborted_outcome_admitted(&self, commit_key: Uuid) -> Result<(), StorageError> {
-        self.check_health()?;
-        let _guard = self.health.guard(self.publish_lock.lock())?;
-        if self.lookup_outcome_checked(commit_key)?.is_some() {
-            return Ok(());
-        }
-        // An aborted tx consumes no commit index: the terminal aborted outcome
-        // is keyed by the commit key and does not occupy a sequence slot, so
-        // the contiguous publisher never has to fill a hole for it.
-        self.record_outcome_locked(commit_key, OutcomeStatus::Aborted, 0)?;
-        Ok(())
-    }
-
-    /// Fallible latest-state point probe. Multi-read consumers must instead
-    /// hold a `ReadView`. Write admission uses this under the logical writer.
-    ///
-    /// # Errors
-    /// Returns [`StorageError`] if the publisher has failed or the native
-    /// backend read fails.
-    ///
-    /// Lock poisoning fences the store until reopen.
-    pub fn try_get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
-        self.check_health()?;
-        self.check_publisher()?;
-        let native = self
-            .native_transaction_view()?
-            .ok_or(StorageError::Unhealthy)?;
-        native.get_current(key, ReadLimits::default(), ScanProjection::KeyValue)
-    }
-
-    /// Fallible outcome probe that distinguishes committed from aborted and
-    /// surfaces corrupt durable state.
-    ///
-    /// # Errors
-    /// Returns [`StorageError::CorruptLog`] if the stored outcome row is
-    /// malformed, or a backend error if the read fails.
-    pub fn try_outcome_for(&self, commit_key: Uuid) -> Result<Option<OutcomeKind>, StorageError> {
-        self.check_health()?;
-        Ok(self
-            .lookup_outcome_checked(commit_key)?
-            .map(|(status, ci)| match status {
-                OutcomeStatus::Committed => OutcomeKind::Committed(ci),
-                OutcomeStatus::Aborted => OutcomeKind::Aborted,
-            }))
-    }
-
-    /// Fallible exact-width `u64` read for engine callers.
-    ///
-    /// # Errors
-    /// Returns [`StorageError::CorruptLog`] when a present value is not exactly
-    /// eight bytes, or when the durable read fails.
-    ///
-    /// Lock poisoning fences the store until reopen.
-    pub fn try_get_u64(&self, k: &[u8]) -> Result<Option<u64>, StorageError> {
-        self.check_health()?;
-        let bytes = self
-            .native_transaction_view()?
-            .ok_or(StorageError::Unhealthy)?
-            .get_current(k, ReadLimits::default(), ScanProjection::KeyValue)?;
-        let Some(bytes) = bytes else {
-            return Ok(None);
-        };
-        let raw: [u8; 8] = bytes
-            .as_slice()
-            .try_into()
-            .map_err(|_| StorageError::CorruptLog)?;
-        Ok(Some(u64::from_be_bytes(raw)))
-    }
-
-    /// Fallible historical prefix scan for engine callers.
-    ///
-    /// # Errors
-    /// Returns backend or read-limit failures.
-    ///
-    /// Lock poisoning fences the store until reopen.
-    pub fn try_range_prefix(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StorageError> {
-        self.check_health()?;
-        let view = self
-            .native_transaction_view()?
-            .ok_or(StorageError::Unhealthy)?;
-        let (s, e) = prefix_range(prefix);
-        let rows: Result<Vec<(Vec<u8>, Vec<u8>)>, StorageError> = view
-            .current_range(&s, &e, ReadLimits::default(), ScanProjection::KeyValue)?
-            .collect();
-        rows
-    }
-
-    /// Fallible historical point read for engine callers.
-    ///
-    /// # Errors
-    /// Returns backend or read-limit failures.
-    ///
-    /// Lock poisoning fences the store until reopen.
-    pub fn try_get_at(&self, k: &[u8], snap: u64) -> Result<Option<Vec<u8>>, StorageError> {
-        self.check_health()?;
-        self.native_transaction_view()?
-            .ok_or(StorageError::Unhealthy)?
-            .get_at(k, snap, ReadLimits::default(), ScanProjection::KeyValue)
-    }
-
-    /// Fallible historical prefix scan for engine callers.
-    ///
-    /// # Errors
-    /// Returns backend or read-limit failures.
-    ///
-    /// Lock poisoning fences the store until reopen.
-    pub fn try_range_prefix_at(
-        &self,
-        prefix: &[u8],
-        snap: u64,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StorageError> {
-        self.check_health()?;
-        // Read directly through the backend view at `snap` (like `try_get_at`):
-        // this is a fallible legacy probe, not the pinned `ReadView` path. It
-        // therefore does not require the store's published watermark to have
-        // caught up, which raw-apply test/recovery callers rely on.
-        let view = self
-            .native_transaction_view()?
-            .ok_or(StorageError::Unhealthy)?;
-        let limits = ReadLimits::default();
-        let (s, e) = prefix_range(prefix);
-        let mut lower = Included(s);
-        let upper = if e.is_empty() {
-            Unbounded
-        } else {
-            std::ops::Bound::Excluded(e)
-        };
-        let mut out: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-        let mut bytes = 0usize;
-        while let Some(key) = view.next_key(&lower, &upper, limits, true, ScanDirection::Forward)? {
-            if let Some(value) = view.get_at(&key, snap, limits, ScanProjection::KeyValue)? {
-                bytes = bytes.saturating_add(key.len() + value.len());
-                if bytes > 64 * 1024 * 1024 {
-                    return Err(StorageError::ResourceExhausted(
-                        "materialized read exceeds configured limit; use a cursor".into(),
-                    ));
-                }
-                out.push((key.clone(), value));
-            }
-            lower = std::ops::Bound::Excluded(key);
-        }
-        Ok(out)
-    }
-
-    /// Advances retention: superseded versions covered before the watermark
-    /// are reclaimed; versions still needed by any newer snapshot stay.
-    ///
-    /// # Errors
-    /// Returns [`StorageError`] if the durable reclamation fails.
-    ///
-    /// Lock poisoning fences the store until reopen.
-    pub fn retire_before(&self, watermark: u64) -> Result<usize, StorageError> {
-        self.check_health()?;
-        let _publisher = self.health.guard(self.publish_lock.lock())?;
-        self.retire_before_locked(watermark)
-    }
-
-    /// Bounded, resumable GC: reclaim history superseded before `watermark`
-    /// for at most `max_keys` per shard in this call. Returns the next key to
-    /// resume from (or `None` when every shard finished the walk). A
-    /// background driver calls this repeatedly; it never performs one
-    /// monolithic redb txn.
-    ///
-    /// # Errors
-    /// Returns [`StorageError`] if the publisher has failed or a shard's
-    /// durable reclamation fails.
-    ///
-    /// # Panics
-    /// Panics if the read-pin mutex or history `RwLock` is poisoned by a
-    /// previous panic.
-    #[expect(
-        clippy::needless_pass_by_value,
-        reason = "public signature is a compatibility contract; the cursor is cloned per shard so taking it by value cannot change behavior"
-    )]
-    pub fn retire_before_batch(
-        &self,
-        watermark: u64,
-        cursor: Option<Vec<u8>>,
-        max_keys: usize,
-    ) -> Result<Option<Vec<u8>>, StorageError> {
-        self.check_health()?;
-        self.check_publisher()?;
-        // Clamp identically to the monolithic path: never reclaim a version a
-        // pinned read may still need, never advance the floor past the
-        // committed version, and never move the floor backwards. The clamp is
-        // taken under `read_pins`, the same lock reads use for their floor
-        // check and pin insert, so no read can admit a snapshot below the new
-        // floor.
-        let watermark = {
-            let pins = self.health.guard(self.read_pins.lock())?;
-            let watermark = watermark.min(self.committed_version());
-            let watermark = pins
-                .first_key_value()
-                .map_or(watermark, |(ci, _)| watermark.min(*ci));
-            let watermark = watermark.max(self.gc_watermark());
-            // Publish the floor *while holding* `read_pins`. A reader that
-            // acquires the lock after this sees the new floor and is rejected;
-            // a reader that acquired it before this is already reflected in
-            // `pins`, so the clamp cannot be below its snapshot. Storing after
-            // unlocking would let a reader admit a below-floor snapshot that
-            // GC is about to reclaim.
-            self.gc_watermark
-                .store(watermark, std::sync::atomic::Ordering::SeqCst);
-            watermark
-        };
-        // Reclaim holds no read lock, so readers are never blocked behind a GC
-        // write transaction.
-        // A single cursor is shared across shards. Resume from the smallest
-        // per-shard cursor so no shard skips keys, and treat the sweep as
-        // complete only when every shard reports no further work.
-        let mut last: Option<Vec<u8>> = None;
-        let mut all_done = true;
-        for backend in self.all_backends() {
-            if let Some(k) = backend
-                .retire_before_batch(watermark, cursor.clone(), max_keys)
-                .map_err(StorageError::Durability)?
-            {
-                all_done = false;
-                last = Some(match last {
-                    Some(prev) if prev <= k => prev,
-                    _ => k,
-                });
-            }
-        }
-        if all_done {
-            // Full walk completed on every shard: apply the same in-memory
-            // retention the monolithic path applies after durable reclamation.
-            let mut hist = self.health.guard(self.history.write())?;
-            for entries in hist.values_mut() {
-                entries.retain(|e| e.to_ci > watermark || e.to_ci == 0);
-            }
-            hist.retain(|_, v| !v.is_empty());
-        }
-        Ok(last)
-    }
-
-    /// One tick of the background GC loop: reclaim a bounded batch toward
-    /// the current committed watermark. Returns `true` when the whole history
-    /// table was swept this tick (a full GC pass completed and a checkpoint
-    /// was published per shard), `false` when the sweep is mid-walk and the
-    /// caller should tick again. Safe to call concurrently: each tick is a
-    /// small redb write transaction.
-    ///
-    /// # Errors
-    /// Returns [`StorageError`] if the publisher has failed or a shard's
-    /// durable reclamation fails.
-    ///
-    /// Lock poisoning fences the store until reopen.
-    pub fn gc_tick(&self, max_keys: usize) -> Result<bool, StorageError> {
-        self.check_health()?;
-        let watermark = self.committed_version();
-        let cursor = self.health.guard(self.gc_cursor.lock())?.clone();
-        let next = self.retire_before_batch(watermark, cursor, max_keys)?;
-        if let Some(k) = next {
-            *self.health.guard(self.gc_cursor.lock())? = Some(k);
-            Ok(false)
-        } else {
-            // Sweep complete: reset the cursor so the next pass starts
-            // from the beginning (new histories are reclaimed too).
-            *self.health.guard(self.gc_cursor.lock())? = None;
-            Ok(true)
-        }
-    }
-
-    /// [`Self::gc_tick`] in batches of `max_keys` until the history sweep
-    /// completes, `budget` has elapsed, or the store shuts down, so
-    /// reclamation keeps up with the
-    /// write rate instead of retiring a fixed number of keys per maintenance
-    /// tick (SOAK-1: 512 keys per 5 s fell behind ~750 rewrites/s and history
-    /// grew without bound). Returns whether the sweep completed.
-    ///
-    /// # Errors
-    /// See [`Self::gc_tick`].
-    pub fn gc_tick_for(
-        &self,
-        max_keys: usize,
-        budget: std::time::Duration,
-    ) -> Result<bool, StorageError> {
-        let started = std::time::Instant::now();
-        loop {
-            if self.gc_tick(max_keys)? {
-                return Ok(true);
-            }
-            // The rest waits for the next tick, or for the next start.
-            if started.elapsed() >= budget || self.maintenance_aborted() {
-                return Ok(false);
-            }
-        }
-    }
-
-    fn retire_before_locked(&self, watermark: u64) -> Result<usize, StorageError> {
-        self.check_health()?;
-        self.check_publisher()?;
-        let watermark = {
-            let pins = self.health.guard(self.read_pins.lock())?;
-            let watermark = watermark.min(self.committed_version());
-            let watermark = pins
-                .first_key_value()
-                .map_or(watermark, |(ci, _)| watermark.min(*ci));
-            let watermark = watermark.max(self.gc_watermark());
-            // Fence reads below the new floor while still holding `read_pins`
-            // (see `retire_before_batch`). A failed durable reclamation leaves
-            // the floor advanced — a conservative, fail-closed state — never
-            // the reverse.
-            self.gc_watermark
-                .store(watermark, std::sync::atomic::Ordering::SeqCst);
-            watermark
-        };
-        // Prune the in-memory maps first so the reclaimed-version count is
-        // observable (the durable maps are empty; the backend does its own
-        // reclamation below). `MemoryBackend::retire_before` then re-prunes the
-        // same maps idempotently.
-        let mut removed = 0usize;
-        {
-            let mut hist = self.health.guard(self.history.write())?;
-            for entries in hist.values_mut() {
-                let before = entries.len();
-                entries.retain(|e| e.to_ci > watermark || e.to_ci == 0);
-                removed += before - entries.len();
-            }
-            hist.retain(|_, v| !v.is_empty());
-        }
-        self.for_each_backend_parallel(|backend| backend.retire_before(watermark))?;
-        Ok(removed)
-    }
-
-    /// Oldest supported logical commit index, inclusive. New historical views
-    /// below this floor fail, even if an individual key still has older bytes.
-    pub fn gc_watermark(&self) -> u64 {
-        self.gc_watermark.load(std::sync::atomic::Ordering::SeqCst)
-    }
-
     /// The store's registry of suspect labels (SELF-HEAL).
     #[must_use]
     pub fn derived_health(&self) -> &derived_health::DerivedHealth {
         &self.derived_health
-    }
-
-    /// Cancel every open read view: its next read fails with
-    /// [`StorageError::Cancelled`]. Its lease is still released when it drops.
-    pub(crate) fn cancel_reads(&self) {
-        let cancellations = self.health.cleanup(self.read_cancellations.lock());
-        for handle in cancellations.values().flatten() {
-            handle.cancel();
-        }
-    }
-
-    /// Expire retained read leases older than `max_age_ms` (P06: reader age
-    /// limits with safe cancellation-before-release). An abandoned reader that
-    /// never drops its view cannot block history advancement forever; the GC
-    /// worker calls this so the floor can move. Returns the count of leases
-    /// released (CI entries whose remaining pin count reached zero).
-    ///
-    /// Lock poisoning fences the store until reopen.
-    pub fn expire_read_pins(&self, max_age_ms: u64) -> usize {
-        if self.check_health().is_err() {
-            return 0;
-        }
-        let now = wal::now_ms();
-        let mut pins = self.health.cleanup(self.read_pins.lock());
-        let mut cancellations = self.health.cleanup(self.read_cancellations.lock());
-        let mut released = 0usize;
-        pins.retain(|ci, pin| {
-            if now.saturating_sub(pin.lease_ms) > max_age_ms {
-                if let Some(handles) = cancellations.remove(ci) {
-                    for handle in handles {
-                        handle.cancel();
-                    }
-                }
-                released += 1;
-                false
-            } else {
-                true
-            }
-        });
-        released
-    }
-
-    /// Observability: the oldest active pin (inclusive CI floor) and how
-    /// many distinct CIs are retained. Lets operators see long-reader retention
-    /// and confirm it releases after handles close.
-    ///
-    /// Lock poisoning fences the store until reopen.
-    pub fn retention_summary(&self) -> (Option<u64>, usize) {
-        let pins = self.health.cleanup(self.read_pins.lock());
-        (pins.first_key_value().map(|(ci, _)| *ci), pins.len())
     }
 
     /// Keys written by the sequencer's assigned-but-unpublished commits (a
@@ -1774,327 +787,5 @@ impl Store {
         self.admission_lock
             .lock()
             .map_or(0, |state| state.in_flight_keys())
-    }
-
-    /// Reclaim versions superseded at or before the requested watermark,
-    /// clamped by protected read views and the committed CI. Legacy unpinned
-    /// readers must still coordinate their own retention. Returns reclaimed
-    /// version count; canonical current data and command logs are unchanged.
-    ///
-    /// # Errors
-    /// Returns [`StorageError`] if the durable reclamation fails.
-    pub fn gc(&self, watermark: u64) -> Result<usize, StorageError> {
-        self.check_health()?;
-        self.retire_before(watermark)
-    }
-
-    fn record_outcome_locked(
-        &self,
-        commit_key: Uuid,
-        status: OutcomeStatus,
-        ci: u64,
-    ) -> Result<(), StorageError> {
-        self.check_health()?;
-        let ops: Vec<Op> = receipt::rows(commit_key, status, ci, self.receipt_now(), None)
-            .into_iter()
-            .map(|(key, value)| Op::Put(key, value))
-            .collect();
-        // Aborted-outcome idempotency markers are local metadata, not part of
-        // the committed log sequence (they carry no commit index), so they are
-        // written to the materialization directly rather than the WAL. An
-        // expired receipt of the same key still in the gap would be written
-        // over this one, so it goes into the backend first.
-        if self.try_get(&receipt::receipt_key(commit_key))?.is_some() {
-            self.wait_materialized()?;
-        }
-        self.persist_ops_local(&ops, ci)
-    }
-
-    /// Current time of the receipt clock (unix ms).
-    fn receipt_now(&self) -> u64 {
-        (self.health.cleanup(self.receipt_clock.read()).clone())()
-    }
-
-    /// Replace the receipt clock (tests age receipts with a mock clock).
-    #[doc(hidden)]
-    #[cfg(test)]
-    pub fn set_receipt_clock(&self, clock: Arc<dyn Fn() -> u64 + Send + Sync>) {
-        *self.health.cleanup(self.receipt_clock.write()) = clock;
-    }
-
-    /// Stage the receipt of `commit_key` in `txn`.
-    fn put_receipt(
-        &self,
-        txn: &mut Txn<'_>,
-        commit_key: Uuid,
-        status: OutcomeStatus,
-        ci: u64,
-        payload: Option<&[u8]>,
-    ) {
-        for (key, value) in receipt::rows(commit_key, status, ci, self.receipt_now(), payload) {
-            txn.put(key, value);
-        }
-    }
-
-    /// The live receipt of `commit_key`: `None` when there is none or it is
-    /// past the idempotency window (a retry then executes as a new commit).
-    fn live_receipt(&self, commit_key: Uuid) -> Result<Option<receipt::Receipt>, StorageError> {
-        let Some(raw) = self.try_get(&receipt::receipt_key(commit_key))? else {
-            return Ok(None);
-        };
-        let receipt = receipt::decode(&raw)?;
-        let window_ms = self
-            .resource_config
-            .idempotency_window_seconds
-            .saturating_mul(1000);
-        Ok((!receipt.expired(self.receipt_now(), window_ms)).then_some(receipt))
-    }
-
-    /// Apply an op-set to the materialization without a WAL record. Used only
-    /// for local idempotency metadata that is not part of the commit log.
-    fn persist_ops_local(&self, ops: &[Op], commit_index: u64) -> Result<(), StorageError> {
-        self.check_health()?;
-        self.check_publisher()?;
-        self.direct_writes.fetch_add(1, Ordering::SeqCst);
-        if let Some(backend) = self.primary_backend() {
-            backend
-                .apply(ops, commit_index)
-                .map_err(StorageError::Durability)?;
-        }
-        Ok(())
-    }
-
-    fn lookup_outcome_checked(
-        &self,
-        commit_key: Uuid,
-    ) -> Result<Option<(OutcomeStatus, u64)>, StorageError> {
-        self.check_health()?;
-        Ok(self
-            .live_receipt(commit_key)?
-            .map(|receipt| (receipt.status, receipt.commit_index)))
-    }
-
-    /// The stored response of a committed `commit_key` (its retry answer).
-    fn committed_payload<P: serde::de::DeserializeOwned>(
-        &self,
-        commit_key: Uuid,
-    ) -> Result<P, StorageError> {
-        let payload = self
-            .live_receipt(commit_key)?
-            .and_then(|receipt| receipt.payload)
-            .ok_or(StorageError::OutcomePayload)?;
-        serde_json::from_slice(&payload).map_err(|_| StorageError::OutcomePayload)
-    }
-
-    /// Rebuilds state by replaying the full serialized command log through
-    /// the registered deterministic expander.
-    ///
-    /// # Errors
-    /// Returns [`StorageError::CorruptLog`] for malformed input or missing
-    /// expansion support, and [`StorageError::Builder`] when deterministic
-    /// expansion rejects an entry. No replayed state is published on decode or
-    /// expansion failure.
-    ///
-    /// # Panics
-    /// Panics only if an internal lock is poisoned by a previous panic.
-    pub fn try_replay(&self, log: &[Vec<u8>]) -> Result<(), StorageError> {
-        self.check_health()?;
-        // A replay input is a committed command log, so silently dropping a
-        // malformed entry would renumber every later commit and produce a
-        // state that looks valid while diverging from the durable history.
-        // Recovery callers that intentionally trim a torn tail must do so
-        // before invoking replay (as the WAL reader does).
-        let entries: Vec<CommitBatch> = log
-            .iter()
-            .map(|raw| {
-                rushdb_types::command_codec::decode(raw).map_err(|_| StorageError::CorruptLog)
-            })
-            .collect::<Result<_, _>>()?;
-        let expander = self.health.guard(self.expander.read())?.clone();
-        let mut prepared = Vec::with_capacity(entries.len());
-        // Expansion of a later command may legitimately depend on canonical
-        // state produced by an earlier command (for example, a text
-        // watermark refers to a profile created in the preceding commit).
-        // Build a private shadow map while preparing the complete replay so
-        // those dependencies are visible without publishing partial state.
-        let mut shadow = self.health.guard(self.data.read())?.clone();
-
-        for (i, batch) in entries.iter().enumerate() {
-            let ci = i as u64 + 1;
-            let Some(expand) = expander.as_ref() else {
-                return Err(StorageError::CorruptLog);
-            };
-            let ops;
-            {
-                // Full command replay still builds the reference state, so
-                // the base is always the live shadow map, never native.
-                let mut txn = Txn {
-                    base: TxnBase::Live(&shadow),
-                    buffer: BTreeMap::new(),
-                    purge_keys: BTreeSet::default(),
-                    set_keys: BTreeSet::default(),
-                    watermark_keys: BTreeSet::default(),
-                    ids: &self.ids,
-                    undo: None,
-                    deps: None,
-                };
-                expand(ci, batch, &mut txn).map_err(StorageError::Builder)?;
-                self.put_receipt(
-                    &mut txn,
-                    batch.commit_key,
-                    OutcomeStatus::Committed,
-                    ci,
-                    None,
-                );
-                txn.set(LAST_APPLIED_KEY.to_vec(), wal::encode_last_applied(0, ci));
-                ops = txn.drain();
-            }
-            // Command replay expands against a base-only shadow; fold the
-            // derived rows in too, so an expander that reads derived counters
-            // (DeleteFamily) sees what a live expansion would.
-            let derived =
-                Self::derive_ops(self.deriver().as_ref(), ci, &ops, &derive::MapRead(&shadow))?;
-            for op in ops.iter().chain(&derived) {
-                match op {
-                    Op::Put(key, value) | Op::Set(key, value) => {
-                        shadow.insert(key.clone(), value.clone());
-                    }
-                    Op::Del(key) | Op::Purge(key) => {
-                        shadow.remove(key);
-                    }
-                }
-            }
-            prepared.push((ci, ops, rushdb_types::command_codec::encode(batch)));
-        }
-        for (ci, ops, command_payload) in prepared {
-            // Apply through the backend: one write path for memory and
-            // durable replay; `persist_ops` derives the same derived rows the
-            // live publisher would, never shipped over the wire.
-            self.persist_ops(&ops, ci, Some(&command_payload))?;
-            self.health.guard(self.conflicts.lock())?.record(ci, &ops);
-        }
-        {
-            let applied = entries.len() as u64;
-            self.next_commit_index.store(applied + 1, Ordering::SeqCst);
-            self.published.store(applied, Ordering::SeqCst);
-            self.last_commit_ms.store(wal::now_ms(), Ordering::Relaxed);
-            self.persist_ops(
-                &[Op::Set(
-                    LAST_APPLIED_KEY.to_vec(),
-                    wal::encode_last_applied(0, applied),
-                )],
-                applied,
-                None,
-            )?;
-        }
-        Ok(())
-    }
-
-    /// Apply a command batch already committed by `OpenRaft`. This bypasses
-    /// admission-time planning but uses exactly the same deterministic
-    /// expander and durable publication path as a local commit.
-    ///
-    /// # Errors
-    /// Returns [`StorageError`] if the publisher has failed, the batch has a
-    /// terminal aborted outcome, or expansion/publication fails.
-    pub fn apply_replicated_batch(&self, batch: &CommitBatch) -> Result<u64, StorageError> {
-        self.check_health()?;
-        self.apply_replicated_batch_with_payload(batch, None)
-    }
-
-    /// Apply a replicated batch and durably store its serialized payload with
-    /// the outcome so idempotent retries on the leader reproduce the original
-    /// caller response.
-    ///
-    /// # Errors
-    /// Returns [`StorageError`] if the publisher has failed, no expander is
-    /// installed, the batch has a terminal aborted outcome, or publication
-    /// fails.
-    ///
-    /// # Panics
-    /// Panics only if `batch` fails to serialize (never, for a well-formed
-    /// `CommitBatch`). Lock poisoning fences the store until reopen.
-    pub fn apply_replicated_batch_with_payload(
-        &self,
-        batch: &CommitBatch,
-        payload: Option<&[u8]>,
-    ) -> Result<u64, StorageError> {
-        self.check_health()?;
-        // Replicated batches keep the leader's order: no tenant lanes.
-        let _admission = self.acquire_admission(None)?;
-        self.check_publisher()?;
-        if let Some((OutcomeStatus::Committed, commit_index)) =
-            self.lookup_outcome_checked(batch.commit_key)?
-        {
-            return Ok(commit_index);
-        }
-
-        if matches!(
-            self.try_outcome_for(batch.commit_key)?,
-            Some(OutcomeKind::Aborted)
-        ) {
-            return Err(StorageError::Builder(
-                "commit key has a terminal aborted outcome".into(),
-            ));
-        }
-        let commit_index = self.next_commit_index.load(Ordering::SeqCst);
-        let ops = {
-            let guard = self.health.guard(self.data.read())?;
-            let native = self.native_transaction_view()?;
-            let base = TxnBase::resolve(None, None, native, Some(&guard));
-            let mut txn = Txn {
-                base,
-                buffer: BTreeMap::new(),
-                purge_keys: BTreeSet::default(),
-                set_keys: BTreeSet::default(),
-                watermark_keys: BTreeSet::default(),
-                ids: &self.ids,
-                undo: None,
-                deps: None,
-            };
-            let expander = self.health.guard(self.expander.read())?.clone();
-            let Some(expand) = expander.as_ref() else {
-                return Err(StorageError::CorruptLog);
-            };
-            expand(commit_index, batch, &mut txn).map_err(StorageError::Builder)?;
-            self.put_receipt(
-                &mut txn,
-                batch.commit_key,
-                OutcomeStatus::Committed,
-                commit_index,
-                payload,
-            );
-            txn.set(
-                LAST_APPLIED_KEY.to_vec(),
-                wal::encode_last_applied(0, commit_index),
-            );
-            txn.drain()
-        };
-        // Large transactions: the same ceiling `commit_sharded`
-        // enforces before its own CAS reservation (see `commit.rs`) applies
-        // here too, before `next_commit_index` advances — this path has its
-        // own, separate reservation (no CAS loop; a replicated batch's index
-        // is assigned directly from the leader's already-ordered stream).
-        // Operationally this means a follower configured with a *smaller*
-        // ceiling than the leader will stall (loudly, retried forever by
-        // `replication.rs`'s follower loop) on a commit the leader already
-        // accepted, rather than silently diverging or truncating it —
-        // deliberately: this is a config-mismatch to fix, not a case to
-        // paper over. Chaining itself doesn't need this check to write a
-        // large commit correctly; it's policy consistency, not correctness.
-        let command_payload = rushdb_types::command_codec::encode(batch);
-        let expanded_bytes = wal::op_set_encoded_len(&ops).saturating_add(command_payload.len());
-        if expanded_bytes > self.resource_config.max_expanded_commit_bytes {
-            return Err(StorageError::ResourceExhausted(format!(
-                "expanded mutation batch exceeds {} bytes (got {expanded_bytes})",
-                self.resource_config.max_expanded_commit_bytes
-            )));
-        }
-        self.next_commit_index
-            .store(commit_index + 1, Ordering::SeqCst);
-        let shard =
-            resources::physical_shard_for(Some(&batch.tenant), self.resource_config.shard_count);
-        self.enqueue_and_publish(commit_index, shard, ops, command_payload)?;
-        Ok(commit_index)
     }
 }

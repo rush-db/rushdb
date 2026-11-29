@@ -179,8 +179,9 @@ fn two_transactions_writing_one_key_cannot_both_commit() {
         second_outcome.is_err(),
         "second writer must observe the first commit as a conflict: {second_outcome:?}"
     );
-    assert_eq!(store.committed_version(), 1);
-    assert_eq!(store.next_commit_index.load(Ordering::SeqCst), 2);
+    // The first commit, then the second's aborted outcome: no hole.
+    assert_eq!(store.committed_version(), 2);
+    assert_eq!(store.next_commit_index.load(Ordering::SeqCst), 3);
 }
 
 #[test]
@@ -216,6 +217,7 @@ fn persistence_failure_completes_all_waiters_and_fences_new_writes() {
             prepared: PreparedCommand::from_ops(2, &[]),
             command_payload: Vec::new(),
             ack: later_tx,
+            ahead: Arc::default(),
         },
     );
     let (done_tx, done_rx) = mpsc::channel();
@@ -306,10 +308,16 @@ fn actual_write_summaries_detect_conflicts_without_reexpansion() {
     let mut deps = DependencySet::default();
     deps.record(b"a".to_vec(), b"a".to_vec());
     let next = Uuid::new_v4();
-    assert!(matches!(
-        store.commit_serializable(next, 0, deps, |_| Ok((batch(next), ()))),
-        Ok(CommitOutcome::Conflicted(_))
-    ));
+    let Ok(CommitOutcome::Conflicted(reason)) =
+        store.commit_serializable(next, 0, deps, |_| Ok((batch(next), ())))
+    else {
+        panic!("a read of `a` written after the snapshot conflicts");
+    };
+    // The token leads (error mapping and retries match on it); the rest says
+    // what happened and that retrying is the remedy.
+    assert!(reason.starts_with(crate::SERIALIZABLE_CONFLICT), "{reason}");
+    assert!(reason.contains("(commit 1)"), "{reason}");
+    assert!(reason.ends_with("retry the request"), "{reason}");
     assert_eq!(expansions.load(Ordering::SeqCst), 1);
     assert_eq!(
         store.try_outcome_for(next).unwrap(),
@@ -463,7 +471,8 @@ fn replicated_apply_cannot_overwrite_a_terminal_abort() {
         store.try_outcome_for(key).unwrap(),
         Some(OutcomeKind::Aborted)
     );
-    assert_eq!(store.committed_version(), 0);
+    // The outcome is a commit; the refused batch is not.
+    assert_eq!(store.committed_version(), 1);
 }
 
 #[test]
@@ -567,6 +576,7 @@ fn a_shard_past_its_buffered_bound_is_checkpointed_by_its_materializer() {
             ops: Arc::new(ops),
             command_payload: Vec::new(),
             ack,
+            ahead: Arc::default(),
         }];
         store
             .persist_many_sharded(&batch, vec![Vec::new()])
@@ -632,6 +642,7 @@ fn multi_shard_persist_fans_out_to_both_backends_in_parallel() {
             ),
             command_payload: Vec::new(),
             ack: ack0,
+            ahead: Arc::default(),
         },
         PendingCommit {
             ci: 2,
@@ -643,6 +654,7 @@ fn multi_shard_persist_fans_out_to_both_backends_in_parallel() {
             ),
             command_payload: Vec::new(),
             ack: ack1,
+            ahead: Arc::default(),
         },
     ];
     store
@@ -1101,5 +1113,9 @@ fn a_conflict_published_while_a_commit_scans_outside_the_gate_still_aborts_it() 
         matches!(&outcome, Err(StorageError::Builder(reason)) if reason.starts_with("transaction_conflict")),
         "{outcome:?}"
     );
-    assert_eq!(store.committed_version(), 1, "only the writer committed");
+    assert_eq!(
+        store.committed_version(),
+        2,
+        "only the writer's data and the reader's aborted outcome committed"
+    );
 }

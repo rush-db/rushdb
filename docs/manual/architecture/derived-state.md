@@ -54,15 +54,18 @@ Derived rows are deliberately kept out of two places:
 
 - **They are never logged in the WAL.** The WAL carries base operations
   only; every consumer recomputes derived rows.
-- **They never enter a transaction's write set.** Two commits that both
-  bump the same counter do not conflict with each other.
+- **They never make two writes conflict.** Two commits that both bump the
+  same counter do not conflict with each other. Their keys do join the
+  conflict window, so a transaction that read through a derived row (a
+  value or label index, a presence row) fails validation when a later
+  commit changes it.
 
 Because the same function runs everywhere, every path produces identical
 bytes from the same base log:
 
 | Path | When the deriver runs |
 |---|---|
-| Live publication | For each commit of a commit group, against the shard's committed state plus the earlier commits of the group. |
+| Live publication | For each commit of a commit group, against the shard's committed state plus the earlier commits of the group. A commit waiting behind the publisher may compute most of this ahead, against an older snapshot; the publisher uses that result only if no commit in between wrote a key it read ([write path](write-path.md#6-derivation)). |
 | Crash recovery | For each replayed WAL record, before applying it. The deriver is installed before recovery starts; if a store were ever replayed without it, a later attempt to install it fences the store rather than serve missing derived rows. |
 | Point-in-time restore | For each archived record applied. |
 | Streaming replication | On the follower, after it re-expands the shipped command. |

@@ -1,6 +1,16 @@
 //! Embedded database node shared by protocol executors and transports.
 //! All engines use one store and every write flows through deterministic
 //! commit batches.
+//!
+//! Where code goes:
+//! - this file: `Node`, its tenant handles (`lmpg`, `vector_engine`,
+//!   `tx_coordinator`, `scope`) and the request-path plumbing;
+//! - `node/bootstrap.rs`: booting a node from its configuration;
+//! - `node/settings.rs`: the settings the request path reads;
+//! - `node/scan_stats.rs`: property scan statistics and value domains;
+//! - `node/hex.rs`: record ids in hex and type names;
+//! - one file per area (`catalog`, `queries`, `policy_gate`, `records`,
+//!   `vectors`, `retention`, `backup`, ...), and `*_tests.rs` beside them.
 
 mod adapters;
 mod backup;
@@ -39,6 +49,16 @@ mod vector_index_meta;
 mod vector_mode;
 mod vectors;
 pub(crate) mod working_set;
+
+mod bootstrap;
+mod hex;
+mod scan_stats;
+mod settings;
+
+pub use hex::hex_simple;
+use hex::{bytes_from_hex, dashed_from_hex, logical_type_name, schema_json_type, type_name_str};
+pub(crate) use scan_stats::ValueDomainIndex;
+use scan_stats::{paginate_entries, PropertyScanStats};
 
 use scope::RequestScope;
 
@@ -98,9 +118,8 @@ fn append_bounded_json_response(
     value: serde_json::Value,
     limit: usize,
 ) -> Result<(), String> {
-    let bytes =
-        serde_json::to_vec(&value).map_err(|error| format!("encode response row: {error}"))?;
-    let next = encoded_bytes.saturating_add(bytes.len());
+    let bytes = encoded_len(&value).map_err(|error| format!("encode response row: {error}"))?;
+    let next = encoded_bytes.saturating_add(bytes);
     if next > limit {
         return Err(format!(
             "response exceeds configured byte limit ({next} > {limit})"
@@ -111,12 +130,21 @@ fn append_bounded_json_response(
     Ok(())
 }
 
-pub fn hex_simple(id: &[u8; 16]) -> String {
-    use std::fmt::Write as _;
-    id.iter().fold(String::with_capacity(32), |mut out, byte| {
-        let _ = write!(out, "{byte:02x}");
-        out
-    })
+/// The length of `value`'s JSON encoding, counted without building it.
+fn encoded_len(value: &serde_json::Value) -> serde_json::Result<usize> {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, value)?;
+    Ok(count.0)
 }
 
 /// Map a similarity metric string to the engine enum (cosine/dot/euclidean).
@@ -231,11 +259,24 @@ pub struct Node {
     vector_exact_max_pool: crate::resource_config::ExactPool,
     /// See `resources.vector-default-ef`.
     vector_default_ef: usize,
+    /// See `resources.vector-filtered-walk`.
+    vector_filtered_walk: crate::resource_config::SwitchArg,
+    /// See `resources.vector-graph-scalar`.
+    vector_graph_scalar: rushdb_vector::GraphScalar,
     /// See `resources.introspection-value-max-chars`.
     introspection_value_max_chars: usize,
     /// Acknowledged floors for active transaction/replica/backup/index
     /// consumers. Slow consumers protect history from retention pruning.
     retention_consumers: std::sync::Mutex<crate::retention::RetentionConsumers>,
+    /// The registry as last persisted, and when (unix ms): a persist is a
+    /// commit, so it is skipped until the registry has moved enough
+    /// (`Node::persist_retention_consumers`).
+    retention_persisted: std::sync::Mutex<
+        Option<(
+            u64,
+            std::collections::BTreeMap<String, crate::retention::ConsumerLease>,
+        )>,
+    >,
     /// Suspect labels too large to re-derive while writes flow, already
     /// logged (SELF-HEAL).
     heal_deferred: std::sync::Mutex<std::collections::BTreeSet<(TenantId, String)>>,
@@ -264,6 +305,9 @@ pub struct Node {
     /// `eventual` index takes it in milliseconds rather than at the next
     /// tick.
     index_apply_wake: std::sync::Arc<tokio::sync::Notify>,
+    /// The background jobs on the job framework, once the server started
+    /// them (reported by `/metrics` and `/ready`).
+    jobs: std::sync::OnceLock<std::sync::Arc<crate::jobs::Jobs<Node>>>,
 }
 
 impl Drop for Node {
@@ -285,127 +329,8 @@ impl Drop for Node {
 
 use metrics::{disk_free_ok, Metrics};
 
-/// Per-property statistics collected during the describe scan. `min`/`max`
-/// use `serde_json`'s scalar ordering (numeric for numbers, lexical for
-/// strings/ISO datetimes); `samples` is a bounded set of distinct scalars.
-#[derive(Default)]
-struct PropertyScanStats {
-    records_count: usize,
-    is_array: bool,
-    samples: Vec<serde_json::Value>,
-    min: Option<serde_json::Value>,
-    max: Option<serde_json::Value>,
-}
-
 /// Bounded number of distinct sample values surfaced by `describe_properties`.
 const SCHEMA_SAMPLE_CAP: usize = 10;
-
-/// Index-derived value domain for a property (see
-/// [`Node::value_domain_from_index`]).
-#[derive(Debug, Clone)]
-pub(crate) struct ValueDomainIndex {
-    /// Exact distinct scalar values from the equality postings.
-    pub distinct: u64,
-    /// Whether an explicit-null occurrence exists (null is one distinct value).
-    pub null_present: bool,
-    pub min: Option<serde_json::Value>,
-    pub max: Option<serde_json::Value>,
-    /// True when every known definition is numeric, so `min`/`max` are valid.
-    pub numeric_only: bool,
-}
-
-impl ValueDomainIndex {
-    pub(crate) fn distinct_total(&self) -> u64 {
-        self.distinct + u64::from(self.null_present)
-    }
-}
-
-/// E2 entry pagination: slice of an already-sorted property-entry list.
-/// `skip` past the end yields an empty list; `limit: None` takes the tail.
-fn paginate_entries(
-    entries: Vec<rushdb_protocol::PropertyDescription>,
-    skip: usize,
-    limit: Option<usize>,
-) -> Vec<rushdb_protocol::PropertyDescription> {
-    if skip >= entries.len() {
-        return Vec::new();
-    }
-    let mut out = entries.into_iter().skip(skip);
-    match limit {
-        Some(n) => out.by_ref().take(n).collect(),
-        None => out.collect(),
-    }
-}
-
-impl PropertyScanStats {
-    fn observe(&mut self, value: &serde_json::Value) {
-        if !value.is_number() && !value.is_string() && !value.is_boolean() {
-            return;
-        }
-        if self.samples.len() < SCHEMA_SAMPLE_CAP && !self.samples.contains(value) {
-            self.samples.push(value.clone());
-        }
-        if !(value.is_number() || value.is_string()) {
-            return;
-        }
-        self.observe_min(value);
-        self.observe_max(value);
-    }
-
-    /// Fold in the stats of the records that follow these in scan order:
-    /// the result is what one scan over both would have built.
-    fn merge(&mut self, later: Self) {
-        self.records_count += later.records_count;
-        self.is_array |= later.is_array;
-        for sample in later.samples {
-            if self.samples.len() >= SCHEMA_SAMPLE_CAP {
-                break;
-            }
-            if !self.samples.contains(&sample) {
-                self.samples.push(sample);
-            }
-        }
-        if let Some(min) = later.min {
-            self.observe_min(&min);
-        }
-        if let Some(max) = later.max {
-            self.observe_max(&max);
-        }
-    }
-
-    fn observe_min(&mut self, value: &serde_json::Value) {
-        if self
-            .min
-            .as_ref()
-            .is_none_or(|current| scan_order(value, current) == std::cmp::Ordering::Less)
-        {
-            self.min = Some(value.clone());
-        }
-    }
-
-    fn observe_max(&mut self, value: &serde_json::Value) {
-        if self
-            .max
-            .as_ref()
-            .is_none_or(|current| scan_order(value, current) == std::cmp::Ordering::Greater)
-        {
-            self.max = Some(value.clone());
-        }
-    }
-}
-
-/// Order of two observed values: numbers among numbers, strings among
-/// strings; values of different kinds tie (the first kind seen is kept).
-fn scan_order(value: &serde_json::Value, current: &serde_json::Value) -> std::cmp::Ordering {
-    match (value, current) {
-        (serde_json::Value::Number(_), serde_json::Value::Number(_)) => {
-            rushdb_types::value::json_scalar_cmp(value, current)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        }
-        (serde_json::Value::String(a), serde_json::Value::String(b)) => a.cmp(b),
-        _ => std::cmp::Ordering::Equal,
-    }
-}
 
 /// Lower bound of [`Node::read_lease_ms`].
 const READ_LEASE_FLOOR_MS: u64 = 60_000;
@@ -448,12 +373,23 @@ impl Node {
         &self.maintenance_work
     }
 
-    /// The index builder's wake-up signal (see `http::spawn_index_builder`).
+    /// The index builder's wake-up signal (the `index-builder` job).
     pub(crate) fn index_build_wake(&self) -> std::sync::Arc<tokio::sync::Notify> {
         std::sync::Arc::clone(&self.index_build_wake)
     }
 
-    /// The index appliers' wake-up signal (see `http::spawn_index_applier`).
+    /// Report `jobs` (started for this node) in `/metrics` and `/ready`; the
+    /// first set started wins.
+    pub(crate) fn attach_jobs(&self, jobs: &std::sync::Arc<crate::jobs::Jobs<Node>>) {
+        let _ = self.jobs.set(std::sync::Arc::clone(jobs));
+    }
+
+    /// The background jobs started for this node, if any.
+    pub(crate) fn jobs(&self) -> Option<&std::sync::Arc<crate::jobs::Jobs<Node>>> {
+        self.jobs.get()
+    }
+
+    /// The index appliers' wake-up signal (the `index-applier` job).
     pub(crate) fn index_apply_wake(&self) -> std::sync::Arc<tokio::sync::Notify> {
         std::sync::Arc::clone(&self.index_apply_wake)
     }
@@ -475,337 +411,14 @@ impl Node {
 
     /// Called right before the task exits on a stop request; this allows writes, not `request_promotion`.
     pub(crate) fn finish_following(&self) {
+        self.store.set_following(false);
         self.following
             .store(false, std::sync::atomic::Ordering::Release);
-    }
-
-    /// Boot a node from `cfg`: validate/apply the stored config, open or create
-    /// the store, optionally start raft replication, and build the runtime
-    /// state.
-    ///
-    /// # Errors
-    ///
-    /// Returns a message when the stored config is missing or invalid, resource
-    /// or transaction limits are rejected, the raft cluster cannot start, or
-    /// the store cannot be opened or created.
-    ///
-    /// # Panics
-    ///
-    /// Panics only if the fixed nonzero transport scheduler configuration is
-    /// rejected, which indicates a programming error.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "single linear bootstrap: store, optional raft, engine caches, metrics, and transports"
-    )]
-    pub fn bootstrap(cfg: &mut crate::ServerConfig) -> Result<Self, String> {
-        cfg.validate_boot_security()?;
-        let boot_started = std::time::Instant::now();
-        let mut boot_phases = Vec::with_capacity(4);
-        let phase_started = std::time::Instant::now();
-        // Resource limits must take effect before opening redb or allocating
-        // caches. Read once so a concurrent file edit cannot change the config
-        // between preflight and the opened Store.
-        let stored_config = cfg
-            .data_dir
-            .as_deref()
-            .map(crate::config::ConfigFile::load)
-            .transpose()?
-            .flatten();
-        if let Some(file) = &stored_config {
-            crate::config::validate_config(file, cfg)?;
-        }
-        let resources = cfg.resources.storage()?;
-        cfg.transactions.validate(&cfg.resources)?;
-        if cfg.raft.as_ref().is_some_and(|raft| raft.size == 0) {
-            return Err("raft replication requires at least one node".into());
-        }
-        boot_phases.push(("config", phase_started.elapsed()));
-        let multitenant = cfg.multitenant;
-        let tenant = TenantId::single();
-        let mut raft_runtime = None;
-        let phase_started = std::time::Instant::now();
-        crate::boot::set_phase("opening-storage");
-        let store = Arc::new(match &cfg.data_dir {
-            Some(dir) => {
-                std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-                rushdb_lmpg::open_store_with_resources(&dir.join("rushdb.redb"), resources)
-                    .map_err(|e| format!("open redb store: {e}"))?
-            }
-            None => rushdb_storage::Store::new_with_resources(resources)
-                .map_err(|e| format!("create memory store: {e}"))?,
-        });
-        boot_phases.push(("storage", phase_started.elapsed()));
-        match store.copy_on_write() {
-            Some(rushdb_storage::CopyOnWrite::On { paths, reason }) => tracing::warn!(
-                ?paths,
-                %reason,
-                "data files still copy on write: checkpoint fsyncs can stall every tenant for seconds"
-            ),
-            Some(rushdb_storage::CopyOnWrite::Off) => {
-                tracing::info!("data directory has copy-on-write off");
-            }
-            Some(rushdb_storage::CopyOnWrite::NotApplicable) | None => {}
-        }
-
-        if let Some(dir) = &cfg.data_dir {
-            if stored_config.is_none() {
-                if store.committed_version() > 0 {
-                    return Err("existing data directory has no config.yml; migrate it explicitly before reuse".into());
-                }
-                crate::config::write_config(dir, cfg)?;
-            }
-        }
-
-        // Register deterministic command expansion for forward commits and
-        // OpenRaft state-machine application.
-        {
-            let _wire = rushdb_lmpg::Lmpg::new(Arc::clone(&store), tenant);
-        }
-        crate::boot::set_phase("starting-engines");
-
-        // Optional raft replication: boot an in-process OpenRaft cluster and
-        // route local commits through the elected leader. This node's store is
-        // registered as node 0's state machine, so every replicated batch is
-        // applied here before the commit returns; the cluster runtime is kept
-        // alive for the node's lifetime.
-        if let Some(raft_cfg) = &cfg.raft {
-            let phase_started = std::time::Instant::now();
-            let runtime = tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-                .map_err(|e| e.to_string())?;
-            let cluster = runtime
-                .block_on(rushdb_raft::OpenRaftCluster::new_with_local_store(
-                    raft_cfg.size,
-                    std::time::Duration::from_millis(50),
-                    std::time::Duration::from_millis(200),
-                    Some(Arc::clone(&store)),
-                ))
-                .map_err(|e| format!("raft bootstrap: {e}"))?;
-            let cluster = std::sync::Arc::new(cluster);
-            store.set_replicator(Some(std::sync::Arc::new(
-                rushdb_raft::ClusterReplicator::new(cluster.clone(), runtime.handle().clone()),
-            )));
-            runtime
-                .block_on(cluster.leader(std::time::Duration::from_secs(5)))
-                .map_err(|e| format!("raft leader election: {e}"))?;
-            // Keep the runtime owned by the node; dropping the node now also
-            // shuts down the replication workers and releases their handles.
-            raft_runtime = Some(runtime);
-            boot_phases.push(("raft", phase_started.elapsed()));
-        }
-
-        let node = Node {
-            store: Arc::clone(&store),
-            base_tenant: tenant,
-            multitenant,
-            maintenance: cfg.maintenance,
-            transactions: cfg.transactions,
-            languages: cfg.languages,
-            residency: residency::TenantResidency::new(
-                std::time::Duration::from_secs(cfg.resources.tenant_idle_seconds),
-                cfg.resources.tenant_resident_bytes.0,
-                Arc::new(Instant::now),
-            ),
-            wal_archive_dir: cfg.resources.wal_archive_dir.clone(),
-            metrics_per_tenant: (cfg.resources.metrics_tenant_limit > 0)
-                .then_some(cfg.resources.metrics_tenant_limit),
-            text: std::sync::Arc::new(rushdb_textsearch::TextIndexes::new(Arc::clone(&store))),
-            metrics: Metrics::new(),
-            bindings: vec![
-                ("http".to_string(), cfg.port, cfg.tls_cert.is_some()),
-                ("pgwire".to_string(), cfg.pgwire_port, false),
-                ("grpc".to_string(), cfg.grpc_port, false),
-                ("bolt".to_string(), cfg.bolt_port, false),
-            ],
-            max_request_bytes: cfg.max_request_bytes,
-            cursors: std::sync::Mutex::new(HashMap::new()),
-            cursor_bytes: std::sync::Mutex::new(0),
-            storage_stats: std::sync::Mutex::new(None),
-            records_by_tenant_cache: std::sync::Mutex::new(None),
-            slow_call_threshold_ms: cfg.resources.logs_query_threshold_ms,
-            bulk_share: crate::bulk_share::BulkShare::new(cfg.resources.tenant_bulk_concurrency),
-            metrics_prefix: cfg.resources.metrics_prefix.clone(),
-            metrics_filter: cfg.resources.metrics_filter.clone(),
-            disk_space_threshold_percent: cfg.resources.disk_space_threshold_percent,
-            request_timeout_ms: cfg.request_timeout_ms,
-            data_dir: cfg.data_dir.clone(),
-            advertised_address: cfg.resources.advertised_address.clone(),
-            require_vector_index_name: cfg.resources.require_vector_index_name,
-            vector_exact_max_pool: cfg.resources.vector_exact_max_pool,
-            vector_default_ef: cfg.resources.vector_default_ef,
-            introspection_value_max_chars: cfg.resources.introspection_value_max_chars,
-            heal_deferred: std::sync::Mutex::new(std::collections::BTreeSet::new()),
-            heal_quiet: std::time::Duration::from_secs(cfg.resources.compact_quiesce_seconds),
-            retention_consumers: std::sync::Mutex::new(
-                crate::retention::RetentionConsumers::with_lease(std::time::Duration::from_secs(
-                    cfg.resources.retention_consumer_lease_seconds,
-                )),
-            ),
-            raft_runtime,
-            scheduler: {
-                let (workers, queue_capacity) = cfg.resources.scheduler_shape();
-                // RM-3: the scheduler is the single admission owner (no
-                // separate Node-level tenant-slot gate). `0` means "no
-                // configured per-tenant cap", which must mean "as unlimited
-                // as the system allows" (the full queue), not a silently
-                // different hardcoded default — a prior version of this
-                // code capped at 64 here even when the operator asked for 0
-                // (unlimited) at `Node::try_acquire_tenant_slot`, which this
-                // consolidation also removes.
-                let max_per_tenant = if cfg.max_concurrent_requests_per_tenant == 0 {
-                    queue_capacity
-                } else {
-                    cfg.max_concurrent_requests_per_tenant
-                };
-                std::sync::Arc::new(
-                    rushdb_engine::BoundedScheduler::new_with_tenant_limit(
-                        workers,
-                        queue_capacity,
-                        max_per_tenant,
-                    )
-                    .expect("node scheduler configuration is valid"),
-                )
-            },
-            following: std::sync::atomic::AtomicBool::new(cfg.resources.replica_of.is_some()),
-            follower_stop_requested: std::sync::atomic::AtomicBool::new(false),
-            maintenance_work: crate::lifecycle::MaintenanceWork::default(),
-            index_build_wake: std::sync::Arc::default(),
-            index_apply_wake: std::sync::Arc::default(),
-        };
-        // Rewrite rows earlier releases stored in an older form before any
-        // reader sees them. A follower receives the leader's rewrites.
-        if cfg.resources.replica_of.is_none() {
-            let phase_started = std::time::Instant::now();
-            crate::boot::set_phase("migrating");
-            crate::migrations::run(&node.store)?;
-            boot_phases.push(("migrations", phase_started.elapsed()));
-        }
-        node.restore_retention_consumers()?;
-        // Labels found suspect before the restart stay answered from base
-        // rows until their re-derive (SELF-HEAL).
-        for tenant in node.durable_tenants()? {
-            rushdb_lmpg::heal::load_suspects(&node.store, tenant).map_err(|e| e.to_string())?;
-        }
-        // Every durable commit feeds the latency histogram (C0: it was never
-        // observed, so `rushdb_commit_latency_seconds` stayed empty).
-        node.store
-            .set_commit_observer(node.metrics.commit_observer());
-        for (phase, elapsed) in boot_phases {
-            node.metrics
-                .observe_boot_phase(phase, elapsed.as_secs_f64());
-        }
-        node.metrics
-            .observe_boot_phase("total", boot_started.elapsed().as_secs_f64());
-        crate::boot::set_phase("ready");
-        Ok(node)
-    }
-    /// Version/build identity, transport bindings, and configured limits for
-    /// `Describe::BuildInfo`. Budgets are read live from the store so the
-    /// reported limits match the running node.
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "these casts narrow engine counters and sizes that are bounded by the process address space or clamped before conversion, so truncation cannot occur on supported 64-bit targets"
-    )]
-    pub fn build_info(&self) -> rushdb_protocol::BuildInfo {
-        let mut limits = std::collections::BTreeMap::new();
-        limits.insert(
-            "maxRequestBytes".to_string(),
-            self.max_request_bytes.min(u64::MAX as usize) as u64,
-        );
-        limits.insert(
-            "txMaxStagedBytes".to_string(),
-            self.transactions.max_staged_bytes.0.min(u64::MAX as usize) as u64,
-        );
-        limits.insert(
-            "storageBudgetBytes".to_string(),
-            self.store
-                .resource_budget()
-                .snapshot()
-                .limit
-                .min(u64::MAX as usize) as u64,
-        );
-        limits.insert(
-            "transactionBudgetBytes".to_string(),
-            self.store
-                .transaction_budget()
-                .snapshot()
-                .limit
-                .min(u64::MAX as usize) as u64,
-        );
-        rushdb_protocol::BuildInfo {
-            engine: "rushdb-lmpg".to_string(),
-            version: env!("CARGO_PKG_VERSION").to_string(),
-            build_revision: option_env!("RUSHDB_BUILD_REVISION").map(str::to_string),
-            protocol_version: rushdb_protocol::PROTOCOL_VERSION,
-            transports: self
-                .bindings
-                .iter()
-                .map(|(transport, port, tls)| rushdb_protocol::TransportBinding {
-                    transport: transport.clone(),
-                    port: *port,
-                    tls: *tls,
-                })
-                .collect(),
-            limits,
-            advertised_address: self.advertised_address.clone(),
-        }
-    }
-
-    /// Slow-call log threshold in milliseconds (0 = disabled).
-    pub fn slow_call_threshold_ms(&self) -> u64 {
-        self.slow_call_threshold_ms
     }
 
     /// The per-tenant bulk share.
     pub(crate) fn bulk_share(&self) -> &crate::bulk_share::BulkShare {
         &self.bulk_share
-    }
-
-    /// Server-side request deadline in milliseconds (0 = none).
-    pub fn request_timeout_ms(&self) -> u64 {
-        self.request_timeout_ms
-    }
-
-    /// How long a read view may live before GC treats it as abandoned and
-    /// cancels it. It must outlast every legitimate reader: a transaction or
-    /// cursor snapshot (both capped by `tx-max-age-seconds`) and a request
-    /// running up to `request-timeout-ms`; never below one minute.
-    pub fn read_lease_ms(&self) -> u64 {
-        let transaction_ms =
-            u64::try_from(self.transactions.max_ttl().as_millis()).unwrap_or(u64::MAX);
-        READ_LEASE_FLOOR_MS
-            .max(transaction_ms)
-            .max(self.request_timeout_ms)
-            .saturating_add(READ_LEASE_GRACE_MS)
-    }
-
-    /// Configured free-disk readiness threshold percentage (0 = disabled).
-    pub fn disk_space_threshold_percent(&self) -> u8 {
-        self.disk_space_threshold_percent
-    }
-
-    /// Configured prefix applied to exported Prometheus metric names.
-    pub fn metrics_prefix(&self) -> Option<&str> {
-        self.metrics_prefix.as_deref()
-    }
-
-    /// Configured substring filter selecting which metric families are exported.
-    pub fn metrics_filter(&self) -> Option<&str> {
-        self.metrics_filter.as_deref()
-    }
-
-    /// Readiness disk guard: true when the data filesystem has at least the
-    /// configured free percentage (or the guard is disabled / unsupported).
-    /// An in-memory node writes no store, so the host's disk does not gate it.
-    pub fn disk_space_ok(&self) -> bool {
-        if self.disk_space_threshold_percent == 0 {
-            return true;
-        }
-        let Some(path) = self.data_dir.as_deref() else {
-            return true;
-        };
-        disk_free_ok(path, self.disk_space_threshold_percent).unwrap_or(true)
     }
 
     /// Reclaim old MVCC versions and compact the redb backing file.
@@ -817,11 +430,6 @@ impl Node {
         self.store.compact().map_err(|e| e.to_string())
     }
 
-    /// The startup language-enablement set (`searchquery` is always on).
-    pub fn languages(&self) -> rushdb_protocol::LanguageSet {
-        self.languages
-    }
-
     fn reap_idle_engines(&self) -> usize {
         self.residency.evict_idle().len()
     }
@@ -830,6 +438,11 @@ impl Node {
     /// `budget`. Tenants without text indexes cost one catalog read. Returns
     /// the owners applied.
     pub(crate) fn apply_text_indexes(&self, budget: std::time::Duration) -> usize {
+        // A follower commits only its leader's records; its text indexes
+        // follow the leader's `IndexApplied` (`replication::decode_and_apply`).
+        if self.is_following() {
+            return 0;
+        }
         let started = std::time::Instant::now();
         let tenants = match self.durable_tenants() {
             Ok(tenants) => tenants,
@@ -1030,110 +643,6 @@ impl RequestScope<'_> {
         self.explain_in_view(query, &snap)
     }
 
-    /// Explain a query using a caller-owned pinned snapshot.
-    pub(crate) fn explain_in_view(
-        &self,
-        query: &rushdb_protocol::QueryDocument,
-        snap: &Arc<rushdb_storage::ReadView>,
-    ) -> Result<rushdb_protocol::ExplainPlan, String> {
-        let tenant = self.tenant();
-        let mut estimate: u64 = 0;
-        for label in &query.labels {
-            // Exact O(1) count from the on-disk label counter.
-            let count = rushdb_lmpg::derived::label_count(snap, tenant, label)
-                .map_err(|e| e.to_string())?;
-            estimate = estimate.saturating_add(count);
-        }
-        let parsed_where = rushdb_query::document::parse_where(&query.predicate).ok();
-        // Exact most-selective predicate-leaf cardinality from the maintained
-        // derived postings; `None` when the predicate is not
-        // index-eligible.
-        let estimated_cardinality = parsed_where.as_ref().and_then(|expr| {
-            rushdb_query::explain_cardinality(snap, tenant, &query.labels, expr)
-                .ok()
-                .flatten()
-        });
-        // Separate, approximate selectivity estimate for a range leaf
-        // (never the same field as `estimated_cardinality` above).
-        let range_selectivity_estimate = parsed_where.as_ref().and_then(|expr| {
-            rushdb_query::explain_range_selectivity(snap, tenant, expr)
-                .ok()
-                .flatten()
-        });
-        // A declared ordered index on a predicate leaf is the access
-        // path; otherwise records queries scan label membership.
-        let index = parsed_where.as_ref().and_then(|expr| {
-            rushdb_query::explain_index(snap, tenant, &query.labels, expr)
-                .ok()
-                .flatten()
-        });
-        let unindexed_walk = match (&index, parsed_where.as_ref()) {
-            (None, Some(expr)) => rushdb_query::explain_walk(snap, tenant, &query.labels, expr)
-                .map_err(|e| e.to_string())?
-                .map(
-                    |(property, owners, labels)| rushdb_protocol::UnindexedWalk {
-                        suggested_indexes: labels
-                            .into_iter()
-                            .map(|label| rushdb_protocol::IndexSuggestion {
-                                label,
-                                property: property.clone(),
-                            })
-                            .collect(),
-                        property,
-                        owners,
-                    },
-                ),
-            _ => None,
-        };
-        let relation_expansion = match parsed_where.as_ref() {
-            Some(expr) => rushdb_query::explain_expansion(snap, tenant, &query.labels, expr)
-                .map_err(|e| e.to_string())?
-                .map(|target_estimate| rushdb_protocol::RelationExpansion { target_estimate }),
-            None => None,
-        };
-        // A page ordered by one key (or deep in creation order) may be read
-        // from a source already in that order: the order planner's choice.
-        let order_path = match rushdb_query::document::parse_document(
-            &crate::protocol::query_document_to_parser_input(query),
-        ) {
-            Ok(parsed) => rushdb_query::explain_order(
-                &self.lmpg(),
-                &parsed.search,
-                snap,
-                usize::try_from(query.offset).unwrap_or(usize::MAX),
-                query.limit.map_or(usize::MAX, |limit| {
-                    usize::try_from(limit).unwrap_or(usize::MAX)
-                }),
-            )
-            .map_err(|e| e.to_string())?
-            .map(|order| rushdb_protocol::OrderPath {
-                source: order.source.to_string(),
-                reverse_walk: order.reverse_walk,
-                estimated_reads: order.estimated_reads,
-                predicate_first_reads: order.predicate_first_reads,
-            }),
-            Err(_) => None,
-        };
-        Ok(rushdb_protocol::ExplainPlan {
-            access_path: match (&index, &unindexed_walk, &relation_expansion) {
-                (Some(name), _, _) => format!("index:{name}"),
-                (None, Some(walk), _) => format!("property_walk:{}", walk.property),
-                (None, None, Some(_)) => "relation_expand".to_string(),
-                (None, None, None) if query.labels.is_empty() => "full_scan".to_string(),
-                (None, None, None) => "label_scan".to_string(),
-            },
-            relation_expansion,
-            unindexed_walk,
-            labels: query.labels.clone(),
-            predicate: query.predicate.clone(),
-            scan_estimate: estimate,
-            estimated_cardinality,
-            range_selectivity_estimate,
-            order_path,
-            limit: query.limit,
-            offset: query.offset,
-        })
-    }
     /// Build a tenant-scoped engine handle bound to this node's store,
     /// authorizer and the request's bounds.
     #[must_use]
@@ -1156,7 +665,8 @@ impl RequestScope<'_> {
                     std::sync::Arc::clone(&self.store),
                     tenant,
                     self.authorizer(),
-                )));
+                )))
+                .with_graph_scalar(self.vector_graph_scalar);
             // A pure in-memory store (no data_dir) has nowhere to persist a
             // frozen ANN segment; segments then stay resident-only.
             match &self.data_dir {
@@ -1207,74 +717,6 @@ impl RequestScope<'_> {
             std::sync::Arc::clone(&self.store),
             self.tenant(),
         )))
-    }
-
-    /// Intersect a records search with the active policy in a pinned view.
-    /// This narrows labels and relationship traversals before candidate
-    /// planning, so denied data cannot affect totals or pagination.
-    pub(crate) fn authorize_search_in_view(
-        &self,
-        view: &rushdb_storage::ReadView,
-        request: &SearchRequest,
-    ) -> Result<SearchRequest, String> {
-        let Some(active) = rushdb_authz::load_active_policy_in_view(view, self.tenant())
-            .map_err(|error| error.to_string())?
-        else {
-            return Ok(request.clone());
-        };
-        if active.mode != rushdb_authz::AuthorizationMode::PolicyEnforced {
-            return Ok(request.clone());
-        }
-        // Under `*` an "all labels" request stays one (no labels).
-        let every = request.labels.is_empty() && active.policy.allows_every_label();
-        let labels = if every {
-            Vec::new()
-        } else if request.labels.is_empty() {
-            // The labels present that the policy allows, as stored (the
-            // policy may spell them differently).
-            rushdb_lmpg::reader::try_access::labels(view, self.tenant())
-                .map_err(|error| error.to_string())?
-                .into_iter()
-                .filter(|label| active.policy.allows_label(label))
-                .collect()
-        } else {
-            request
-                .labels
-                .iter()
-                .filter(|label| active.policy.allows_label(label))
-                .cloned()
-                .collect()
-        };
-        if labels.is_empty() && !every {
-            if request.labels.is_empty() && !active.policy.allowed_labels.is_empty() {
-                // Allowed labels that hold no records yet: nothing to read.
-                return Ok(SearchRequest {
-                    labels: active.policy.allowed_labels,
-                    ..request.clone()
-                });
-            }
-            return Err("policy denied all record labels".into());
-        }
-        let mut related = Vec::with_capacity(request.related.len());
-        for spec in &request.related {
-            if let Some(rel_type) = &spec.rel_type {
-                if active
-                    .policy
-                    .denied_rel_types
-                    .iter()
-                    .any(|denied| denied == rel_type)
-                {
-                    return Err(format!("relationship type `{rel_type}` denied by policy"));
-                }
-            }
-            related.push(spec.clone());
-        }
-        policy_gate::PolicyGate::new(&active.policy).search(&labels, request)?;
-        Ok(SearchRequest {
-            labels,
-            related,
-            ..request.clone()
-        })
     }
 
     /// Apply the same pinned policy intersection to an aggregate request.
@@ -1520,70 +962,6 @@ impl RequestScope<'_> {
     }
 }
 
-/// Format compact record identity bytes as the canonical dashed UUID string.
-fn dashed_from_hex(hex: &str) -> String {
-    let b = hex.as_bytes();
-    let mut out = String::with_capacity(36);
-    for (i, &c) in b.iter().enumerate() {
-        if i == 8 || i == 12 || i == 16 || i == 20 {
-            out.push('-');
-        }
-        out.push(c as char);
-    }
-    out
-}
-
-fn bytes_from_hex(hex: &str) -> Result<[u8; 16], String> {
-    // accept dashed UUIDs and compact hex alike
-    let hex: String = hex.chars().filter(|c| *c != '-').collect();
-    if hex.len() != 32 {
-        return Err("id must be a 32-char hex string (or dashed UUID)".into());
-    }
-    let mut out = [0u8; 16];
-    if hex.len() != 32 {
-        return Err(format!("id length wrong: {}", hex.len()));
-    }
-    for (i, byte) in out.iter_mut().enumerate() {
-        let hi = hex_byte(hex.as_bytes()[i * 2])?;
-        let lo = hex_byte(hex.as_bytes()[i * 2 + 1])?;
-        *byte = (hi << 4) | lo;
-    }
-    Ok(out)
-}
-
-fn type_name_str(ty: rushdb_types::model::LogicalType) -> String {
-    ty.api_name().to_string()
-}
-
-/// Canonical logical type name for E8 sibling flags. Unlike `type_name_str`
-/// (the display vocabulary, where int and float collapse to `number`), this
-/// preserves the exact split so an int/float coexistence is detectable.
-fn logical_type_name(ty: rushdb_types::model::LogicalType) -> String {
-    ty.name().to_string()
-}
-
-fn schema_json_type(value: &serde_json::Value) -> String {
-    match value {
-        serde_json::Value::Array(values) => {
-            let item_type = values
-                .iter()
-                .find(|value| !value.is_null())
-                .map_or_else(|| "unknown".to_string(), schema_json_type);
-            format!("{item_type}[]")
-        }
-        value => rushdb_types::value::json_type_name(value).to_string(),
-    }
-}
-
-fn hex_byte(c: u8) -> Result<u8, String> {
-    match c {
-        b'0'..=b'9' => Ok(c - b'0'),
-        b'a'..=b'f' => Ok(c - b'a' + 10),
-        b'A'..=b'F' => Ok(c - b'A' + 10),
-        _ => Err(format!("invalid hex byte '{c}'")),
-    }
-}
-
 #[cfg(test)]
 #[path = "node_read_tests.rs"]
 pub(crate) mod node_read_tests;
@@ -1591,3 +969,11 @@ pub(crate) mod node_read_tests;
 #[cfg(test)]
 #[path = "node/transaction_reaper_tests.rs"]
 mod transaction_reaper_tests;
+
+#[cfg(test)]
+#[path = "node/follower_alignment_tests.rs"]
+mod follower_alignment_tests;
+
+#[cfg(test)]
+#[path = "node/backup_tests.rs"]
+mod backup_tests;

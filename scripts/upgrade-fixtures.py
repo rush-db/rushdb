@@ -22,6 +22,17 @@
       CI's upgrade-matrix: generate and verify a fresh directory for every
       published 3.x release, plus the newest one killed with SIGKILL.
 
+  upgrade-fixtures.py rollback BINARY [VERSION]
+      The rollback of a one-way upgrade, in each tenancy mode, from a store
+      VERSION (default: the newest published release) stopped cleanly and
+      one it left killed: VERSION writes the workload and takes an offline
+      base backup; BINARY upgrades the directory, reads, writes and stops,
+      then takes a base of it and restores that, answering every read (text
+      search too) with the write; VERSION must then refuse the upgraded
+      directory, restore its own base into a new one and, once its text
+      indexes are declared again, answer every read as before the upgrade,
+      without the write.
+
 The server runs on the host network on a free port, with the other
 transports off, as `rushdb serve --listen 127.0.0.1 --port P --pgwire-port 0
 --grpc-port 0 --bolt-port 0 [--multitenant]`, followed by the flags in
@@ -248,6 +259,238 @@ def verify(directory, binary):
         print(f"{directory} {mode}: started, reads match, write and restart work")
 
 
+def image_run(version, work, args, timeout=180):
+    """Run the published image once (not detached) with `work` at /work;
+    returns (exit code, output)."""
+    name = f"rushdb-run-{version}-{os.getpid()}-{time.monotonic_ns()}"
+    try:
+        done = subprocess.run(
+            [
+                "docker", "run", "--rm", "--name", name, "--network", "host",
+                "--user", f"{os.getuid()}:{os.getgid()}",
+                "-e", f"RUSHDB_TOKEN={TOKEN}", "-v", f"{os.path.abspath(work)}:/work",
+                f"rushdb/rushdb:{version}", *args,
+            ],
+            capture_output=True, text=True, timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as error:
+        # The client is gone, not the container: stop it too.
+        subprocess.run(["docker", "rm", "-f", name], stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL)
+        raise SystemExit(f"rushdb {version} {' '.join(args)}: still running after {timeout} s"
+                         f"\n{error.stdout or ''}{error.stderr or ''}")
+    return done.returncode, done.stdout + done.stderr
+
+
+def recorded(work, mode):
+    """The serve flags (after `serve`) and port `generate` recorded for `mode`:
+    the data directory's config.yml holds them, so every later start
+    repeats them."""
+    with open(os.path.join(work, mode + ".flags")) as f:
+        args = f.read().split()[1:]
+    return args, int(args[args.index("--port") + 1])
+
+
+def serve_image(version, work, data, mode, check):
+    """Serve `work/data` with the published image, run `check(port)`, stop."""
+    args, port = recorded(work, mode)
+    name = f"rushdb-rollback-{version}-{mode}-{os.getpid()}"
+    subprocess.run(
+        [
+            "docker", "run", "-d", "--name", name, "--network", "host",
+            "--user", f"{os.getuid()}:{os.getgid()}",
+            "-e", f"RUSHDB_TOKEN={TOKEN}", "-v", f"{os.path.abspath(work)}:/work",
+            f"rushdb/rushdb:{version}", "--data-dir", f"/work/{data}", *args,
+        ],
+        check=True, stdout=subprocess.DEVNULL,
+    )
+
+    def alive():
+        state = subprocess.run(["docker", "inspect", "-f", "{{.State.Running}}", name],
+                               capture_output=True, text=True)
+        return state.stdout.strip() == "true"
+
+    try:
+        wait_ready(port, alive)
+        check(port)
+        subprocess.run(["docker", "stop", "-t", "60", name], check=True,
+                       stdout=subprocess.DEVNULL)
+    finally:
+        subprocess.run(["docker", "rm", "-f", "-v", name], stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL)
+
+
+def serve_binary(binary, work, mode, check, data=None, kill=False):
+    """Serve `work/data` (default `work/mode`) with the build under test, run
+    `check(port)`, stop cleanly (or, with `kill`, with SIGKILL)."""
+    args, port = recorded(work, mode)
+    data = os.path.join(work, data or mode)
+    env = dict(os.environ, RUSHDB_TOKEN=TOKEN, RUSHDB_DATA_DIR=data)
+    with tempfile.TemporaryFile("w+") as log:
+        server = subprocess.Popen([binary, "serve", *args], env=env, stdout=log, stderr=log)
+        try:
+            try:
+                wait_ready(port, lambda: server.poll() is None)
+            except SystemExit as error:
+                log.seek(0)
+                raise SystemExit(f"{data}: {error}\n{log.read()}")
+            check(port)
+        finally:
+            server.send_signal(signal.SIGKILL if kill else signal.SIGTERM)
+            try:
+                code = server.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                server.kill()
+                raise SystemExit(f"{data}: no clean shutdown within 60 s")
+        if code != 0 and not kill:
+            log.seek(0)
+            raise SystemExit(f"{data}: exit {code} on shutdown\n{log.read()}")
+
+
+def redeclare_text_indexes(port, mode):
+    """Drop and declare again every text index the workload declares: the
+    rollback step for a release whose restore does not bring text search
+    back (a base taken by 3.0.15 or earlier carries no text index)."""
+    creates = [op for op in workload()["writes"]
+               if op["kind"] == "index" and op["index"]["kind"] == "create"
+               and op["index"]["definition"].get("kind") == "text"]
+    for tenant in tenants(mode)[:1]:
+        for create in creates:
+            name = create["index"]["definition"]["name"]
+            execute(port, {"kind": "index", "index": {"kind": "drop", "name": name}}, tenant)
+            deadline = time.time() + 60
+            while True:
+                status, text = call(
+                    port, "POST", "/protocol/v1/execute",
+                    {"protocolVersion": 1, "context": {"scope": tenant} if tenant else {},
+                     "operation": create},
+                    tenant,
+                )
+                if status == 200:
+                    break
+                if time.time() > deadline:
+                    raise SystemExit(f"{mode}: cannot declare {name} again: {status} {text}")
+                time.sleep(0.5)
+
+
+def settled(port, mode, expected, seconds=60):
+    """The reads, once they contain `expected` (an index building after a
+    restore answers within `seconds`), or the last ones read."""
+    deadline = time.time() + seconds
+    while True:
+        got = read_all(port, mode)
+        if contains(got, expected) or time.time() > deadline:
+            return got
+        time.sleep(0.5)
+
+
+def rollback(binary, version):
+    """See the module docstring. Each case runs on a store `version` left
+    cleanly and on one it left killed (WAL records past its checkpoint)."""
+    w = workload()
+    for kill in (False, True):
+        with tempfile.TemporaryDirectory() as work:
+            generate(version, work, kill)
+            rollback_case(binary, version, work, w, "killed" if kill else "clean")
+
+
+def rollback_case(binary, version, work, w, stop):
+    os.makedirs(os.path.join(work, "archive"))
+    for mode in MODES:
+        with open(os.path.join(work, mode + ".answers.json")) as f:
+            expected = json.load(f)
+        tenant = tenants(mode)[0]
+        args, _ = recorded(work, mode)
+        case = f"{version} {mode} ({stop})"
+
+        def dana(port):
+            return [r["properties"].get("name") for r in
+                    execute(port, w["reads"]["employees"], tenant)["records"]].count("Dana")
+
+        def reads_match(port, what, written, expected=expected):
+            got = settled(port, mode, expected)
+            if not contains(got, expected):
+                differ = [
+                    f"{tenant_key or '-'}/{name}:\n  expected {json.dumps(answer, sort_keys=True)}"
+                    f"\n  got      {json.dumps(got.get(tenant_key, {}).get(name), sort_keys=True)}"
+                    for tenant_key, reads in expected.items()
+                    for name, answer in reads.items()
+                    if not contains(got.get(tenant_key, {}).get(name), answer)
+                ]
+                raise SystemExit(f"{case}: reads differ {what}\n" + "\n".join(differ))
+            if dana(port) != written:
+                raise SystemExit(f"{case}: {what}, the post-upgrade write is "
+                                 f"{'missing' if written else 'there'}")
+
+        # The base is taken from a copy: a killed store first starts and
+        # stops cleanly, as the upgrading guide says (an offline base that
+        # 3.0.15 or earlier takes right after an unclean stop can miss the
+        # newest commits). The killed directory itself is what upgrades.
+        shutil.copytree(os.path.join(work, mode), os.path.join(work, f"{mode}-old"))
+        if stop == "killed":
+            serve_image(version, work, f"{mode}-old", mode, lambda port: None)
+        code, output = image_run(version, work, [
+            "--data-dir", f"/work/{mode}-old", "--backup-base", f"/work/{mode}-base", *args,
+        ])
+        if code != 0:
+            raise SystemExit(f"{case}: base backup failed ({code})\n{output}")
+
+        after_write = {}
+
+        def upgraded(port):
+            reads_match(port, "after the upgrade", 0)
+            execute(port, w["write"], tenant)
+            if dana(port) != 1:
+                raise SystemExit(f"{case}: the write after the upgrade is missing")
+            after_write.update(settled(port, mode, expected))
+
+        # A killed case kills the build under test too: its offline base
+        # must still hold the write.
+        serve_binary(binary, work, mode, upgraded, kill=stop == "killed")
+
+        # Forward: a base the build under test takes restores with it, text
+        # search included, without re-declaring anything.
+        env = dict(os.environ, RUSHDB_TOKEN=TOKEN)
+        for step in (["--data-dir", os.path.join(work, mode),
+                      "--backup-base", os.path.join(work, f"{mode}-base-new")],
+                     ["--data-dir", os.path.join(work, f"{mode}-restored-new"),
+                      "--wal-archive-dir", os.path.join(work, "archive"),
+                      "--restore-pitr", os.path.join(work, f"{mode}-base-new")]):
+            done = subprocess.run([binary, "serve", *step, *args], env=env,
+                                  capture_output=True, text=True, timeout=180)
+            if done.returncode != 0:
+                raise SystemExit(f"{case}: {' '.join(step[2:3])} with the build under test "
+                                 f"failed ({done.returncode})\n{done.stdout}{done.stderr}")
+        serve_binary(binary, work, mode, lambda port: reads_match(
+            port, "after a restore of a base the build under test took", 1, after_write),
+            data=f"{mode}-restored-new")
+
+        # Back: the earlier release refuses the upgraded directory and
+        # restores the base taken before the upgrade.
+        code, output = image_run(version, work, [
+            "--data-dir", f"/work/{mode}", *args,
+        ], timeout=60)
+        if code == 0 or "unsupported storage format version" not in output:
+            raise SystemExit(f"{case}: the upgraded directory was not refused "
+                             f"({code})\n{output}")
+        code, output = image_run(version, work, [
+            "--data-dir", f"/work/{mode}-restored", "--wal-archive-dir", "/work/archive",
+            "--restore-pitr", f"/work/{mode}-base", *args,
+        ])
+        if code != 0:
+            raise SystemExit(f"{case}: restoring the base failed ({code})\n{output}")
+
+        def restored(port):
+            # A base taken by 3.0.15 or earlier carries no text index: the
+            # documented rollback step declares the text indexes again.
+            redeclare_text_indexes(port, mode)
+            reads_match(port, "after the rollback", 0)
+
+        serve_image(version, work, f"{mode}-restored", mode, restored)
+        print(f"{case}: upgraded, restored forward, refused by {version}, "
+              "restored from the base, reads match")
+
+
 def released():
     tags = subprocess.run(
         ["git", "-C", ROOT, "tag", "-l", "v3.*", "--merged", "HEAD"],
@@ -271,6 +514,8 @@ def main(argv):
                 generate(version, out, kill)
                 verify(out, os.path.abspath(argv[1]))
                 shutil.rmtree(out)
+    elif len(argv) in (2, 3) and argv[0] == "rollback":
+        rollback(os.path.abspath(argv[1]), argv[2] if len(argv) == 3 else released()[-1])
     elif argv == ["regenerate"]:
         for version in released():
             generate(version, os.path.join(FIXTURES, version))

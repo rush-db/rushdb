@@ -152,6 +152,10 @@ struct OpenIndex {
 pub struct TextIndexes {
     store: Arc<rushdb_storage::Store>,
     open: Mutex<HashMap<(TenantId, u32), Arc<OpenIndex>>>,
+    /// Held shared by everything that writes or removes index files, and
+    /// exclusively by [`Self::paused`]: a base backup copies the files with
+    /// no applier between its tantivy commit and its `IndexApplied`.
+    gate: std::sync::RwLock<()>,
 }
 
 fn err(error: impl std::fmt::Display) -> String {
@@ -165,7 +169,49 @@ impl TextIndexes {
         Self {
             store,
             open: Mutex::new(HashMap::new()),
+            gate: std::sync::RwLock::new(()),
         }
+    }
+
+    /// Run `f` with every text index's files at rest: no apply, merge or
+    /// removal runs until it returns. Each apply commits tantivy and then its
+    /// `IndexApplied` while holding the gate, so the files match the store
+    /// at any commit taken inside `f`.
+    pub fn paused<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _gate = self
+            .gate
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        f()
+    }
+
+    /// Whether the files of text index `id` are gone (a restore from a base
+    /// that did not carry them, or a deleted directory): its documents must
+    /// be rebuilt. Always `false` for an in-memory store.
+    #[must_use]
+    pub fn lost(&self, tenant: TenantId, id: u32) -> bool {
+        self.dir(tenant, id)
+            .is_some_and(|dir| !dir.join("meta.json").exists())
+    }
+
+    /// Create an empty text index `id` (its files included), so that
+    /// [`Self::lost`] holds no more once the index rebuilds.
+    ///
+    /// # Errors
+    /// Returns an error if the index cannot be created.
+    pub fn create_empty(&self, tenant: TenantId, id: u32) -> Result<(), String> {
+        let _gate = self.gate.read().map_err(|_| "text index gate poisoned")?;
+        if let Some(dir) = self.dir(tenant, id) {
+            // Leftover files without a `meta.json` are no index.
+            if dir.exists() {
+                std::fs::remove_dir_all(&dir).map_err(err)?;
+            }
+        }
+        self.open
+            .lock()
+            .map_err(|_| "text index cache poisoned")?
+            .remove(&(tenant, id));
+        self.open_index(tenant, id).map(drop)
     }
 
     /// Directory of one text index, for persistent stores.
@@ -241,6 +287,7 @@ impl TextIndexes {
     /// # Errors
     /// Returns an error if the directory cannot be removed.
     pub fn remove(&self, tenant: TenantId, id: u32) -> Result<(), String> {
+        let _gate = self.gate.read().map_err(|_| "text index gate poisoned")?;
         self.open
             .lock()
             .map_err(|_| "text index cache poisoned")?
@@ -256,6 +303,7 @@ impl TextIndexes {
     /// # Errors
     /// Returns an error if the tenant's directory cannot be removed.
     pub fn remove_tenant(&self, tenant: TenantId) -> Result<(), String> {
+        let _gate = self.gate.read().map_err(|_| "text index gate poisoned")?;
         self.open
             .lock()
             .map_err(|_| "text index cache poisoned")?
@@ -305,6 +353,8 @@ impl TextIndexes {
         settle_merges: bool,
     ) -> Result<usize, String> {
         let tenant = lmpg.tenant;
+        // Held through the tantivy commit and `IndexApplied` (see `paused`).
+        let _gate = self.gate.read().map_err(|_| "text index gate poisoned")?;
         let opened = self.open_index(tenant, index)?;
         let _single = opened.apply.lock().map_err(|_| "text applier poisoned")?;
         let snap = lmpg.store.read_view().map_err(err)?;
@@ -323,8 +373,27 @@ impl TextIndexes {
         if owners.is_empty() {
             return Ok(0);
         }
+        Self::write_owners(&opened, def, &snap, tenant, &owners, settle_merges)?;
+        let applied = owners.len();
+        lmpg.index_applied(def.id, snap.commit_index(), owners)
+            .map_err(|e| e.to_string())?;
+        Ok(applied)
+    }
+
+    /// Write the current text of `owners` (at `snap`) into `opened`, as
+    /// index `def`: each owner's document is replaced, or removed when the
+    /// record is gone or not covered. Commits tantivy, then reloads the
+    /// reader.
+    fn write_owners(
+        opened: &OpenIndex,
+        def: &rushdb_types::index::IndexDef,
+        snap: &ReadView,
+        tenant: TenantId,
+        owners: &[u64],
+        settle_merges: bool,
+    ) -> Result<(), String> {
         let mut writer: tantivy::IndexWriter = opened.index.writer(15_000_000).map_err(err)?;
-        let mut session = rushdb_lmpg::reconstruct::ReconstructSession::new(&snap, tenant);
+        let mut session = rushdb_lmpg::reconstruct::ReconstructSession::new(snap, tenant);
         // An index on one property decodes that property alone; `*` needs
         // every string of the record.
         let selected: Option<HashSet<String>> = (def.property != TEXT_ALL_PROPERTIES).then(|| {
@@ -335,10 +404,10 @@ impl TextIndexes {
             .into_iter()
             .collect()
         });
-        for &owner in &owners {
+        for &owner in owners {
             writer.delete_term(tantivy::Term::from_field_u64(opened.owner_field, owner));
             let covered = def.state.covers(owner)
-                && rushdb_lmpg::reader::try_access::record_by_ord(&snap, tenant, owner)
+                && rushdb_lmpg::reader::try_access::record_by_ord(snap, tenant, owner)
                     .map_err(err)?
                     .is_some_and(|header| header.label == def.label);
             if !covered {
@@ -367,10 +436,40 @@ impl TextIndexes {
             writer.wait_merging_threads().map_err(err)?;
         }
         opened.reader.reload().map_err(err)?;
-        let applied = owners.len();
-        lmpg.index_applied(def.id, snap.commit_index(), owners)
-            .map_err(|e| e.to_string())?;
-        Ok(applied)
+        Ok(())
+    }
+
+    /// On a follower, which commits nothing of its own: write the owners an
+    /// `IndexApplied { index, owners }` of the leader names into this node's
+    /// text index `index`, before the batch carrying it is applied. Their
+    /// text is read at the follower's current state, which is the leader's
+    /// just before that commit: what the leader indexed, or newer, which is
+    /// pending again on both nodes. Writing again after a crash is harmless.
+    /// Not a text index, or one being dropped: nothing to do.
+    ///
+    /// # Errors
+    /// Returns an error if a read or the tantivy commit fails.
+    pub fn replay_applied(
+        &self,
+        lmpg: &rushdb_lmpg::Lmpg,
+        index: u32,
+        owners: &[u64],
+    ) -> Result<(), String> {
+        let tenant = lmpg.tenant;
+        let _gate = self.gate.read().map_err(|_| "text index gate poisoned")?;
+        let snap = lmpg.store.read_view().map_err(err)?;
+        let Some(def) = index::by_id(&snap, tenant, index)
+            .map_err(err)?
+            .filter(|def| {
+                matches!(def.kind, IndexKind::Text { .. })
+                    && !matches!(def.state, IndexState::Dropping { .. })
+            })
+        else {
+            return Ok(());
+        };
+        let opened = self.open_index(tenant, index)?;
+        let _single = opened.apply.lock().map_err(|_| "text applier poisoned")?;
+        Self::write_owners(&opened, &def, &snap, tenant, owners, false)
     }
 
     /// Apply the pending changes of every text index of `lmpg`'s tenant, a
@@ -447,7 +546,9 @@ impl TextIndexes {
                 state: def.state.label().to_owned(),
             });
         }
-        if consistency == TextConsistency::Immediate {
+        // A follower commits nothing of its own: it searches what its
+        // leader has applied, and reports the rest as pending.
+        if consistency == TextConsistency::Immediate && !lmpg.store.is_following() {
             let mut applied = 0;
             while applied < IMMEDIATE_APPLY_LIMIT {
                 let step = self.apply(&lmpg, def.id, APPLY_BATCH)?;

@@ -36,6 +36,10 @@ pub struct WriteCounters {
 /// observed once per commit; publisher-side phases once per publish group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CommitPhase {
+    /// Waiting for the tenant's commit lock, which a commit holds through
+    /// build, expansion and enqueue: the queue behind other writers of the
+    /// same tenant.
+    TenantLockWait,
     /// Waiting for the admission (sequencer) lock.
     AdmissionWait,
     /// Running the caller's planner/build closure.
@@ -69,7 +73,8 @@ pub enum CommitPhase {
 
 impl CommitPhase {
     /// Every phase, in pipeline order.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
+        Self::TenantLockWait,
         Self::AdmissionWait,
         Self::Build,
         Self::Expand,
@@ -88,6 +93,7 @@ impl CommitPhase {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
+            Self::TenantLockWait => "tenant_lock_wait",
             Self::AdmissionWait => "admission_wait",
             Self::Build => "build",
             Self::Expand => "expand",
@@ -269,5 +275,20 @@ impl Store {
     #[must_use]
     pub fn conflict_window_bytes(&self) -> usize {
         self.health.cleanup(self.conflicts.lock()).bytes()
+    }
+
+    /// The keys every commit in `(after, through]` wrote, oldest first, from
+    /// the in-memory conflict window; `None` when any of them is not held
+    /// (evicted, or applied by replay or replication rather than published
+    /// by this process).
+    #[must_use]
+    pub fn committed_keys_between(
+        &self,
+        after: u64,
+        through: u64,
+    ) -> Option<Vec<std::sync::Arc<[Vec<u8>]>>> {
+        self.health
+            .cleanup(self.conflicts.lock())
+            .keys_between(after, through)
     }
 }

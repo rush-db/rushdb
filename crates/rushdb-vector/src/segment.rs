@@ -80,23 +80,36 @@ pub(crate) struct SegmentManifest {
 /// The scalar of a segment graph's copy of each vector. Candidates are
 /// reranked exactly against the canonical f32 vectors, so the scalar decides
 /// which candidates are gathered, never a returned score.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 #[serde(rename_all = "lowercase")]
-pub(crate) enum GraphScalar {
-    /// Two bytes per dimension: every segment built so far.
+pub enum GraphScalar {
+    /// Two bytes per dimension: every segment built before 3.0.16, and new
+    /// ones when configured.
     #[default]
     F16,
-    /// One byte per dimension (not built by default yet).
+    /// One byte per dimension: new segments by default since 3.0.16.
     I8,
 }
 
-/// The scalar new segments are built with. An I8 graph gathering
-/// `ef + ef / 8` was about a third faster with half the graph memory on
-/// 100,000 text embeddings of 1,536 dimensions, but its recall@10 stayed
-/// below F16's at small breadths (0.822 against 0.853 at ef 16, 0.957
-/// against 0.969 at ef 64), so F16 stays the default; I8 waits for a
-/// widening that keeps recall at every breadth.
-pub(crate) const NEW_GRAPH_SCALAR: GraphScalar = GraphScalar::F16;
+/// The scalar new segments are built with unless the engine is configured
+/// otherwise ([`crate::VectorEngine::with_graph_scalar`]). On 100,000 text embeddings of
+/// 1,536 dimensions an I8 graph walked [`GraphScalar::breadth`] wide kept
+/// at least F16's recall@10 at every ef from 16 to 256 (0.98 against 0.98
+/// at ef 128) with half the graph memory and a 28% faster walk at ef 128.
+/// Segments keep opening with the scalar they were built with, whatever
+/// new ones are built with.
+pub(crate) const NEW_GRAPH_SCALAR: GraphScalar = GraphScalar::I8;
 
 impl GraphScalar {
     /// Bytes per dimension of the graph's copy of a vector.
@@ -115,14 +128,26 @@ impl GraphScalar {
     }
 
     /// How many candidates a search of breadth `ef` for `k` gathers: an
-    /// I8 graph walks an eighth wider, so a requested `ef` keeps at least
-    /// the recall it had on an F16 graph.
+    /// I8 graph walks at least 16 candidates and a quarter wider, so a
+    /// requested `ef` keeps at least the recall it had on an F16 graph:
+    /// small breadths lose the most to 8-bit distances (an eighth wider was
+    /// 0.822 against 0.853 at ef 16, two candidates more).
     pub(crate) fn breadth(self, k: usize, ef: usize) -> usize {
         match self {
             Self::F16 => k.max(ef),
-            Self::I8 => k.max(ef.saturating_add(ef / 8)),
+            Self::I8 => k.max(ef.saturating_add(16).max(ef.saturating_add(ef.div_ceil(4)))),
         }
     }
+}
+
+/// How a search walks a frozen segment's graph under an owner set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GraphWalk {
+    /// `usearch`'s filtered search: a distance to every node reached.
+    Usearch,
+    /// The base-layer walk that measures only admitted nodes
+    /// ([`crate::filtered_walk`]).
+    Filtered,
 }
 
 /// Fingerprints a segment's entries the same way as
@@ -352,12 +377,20 @@ fn build_index<V, F>(
     vector_at: F,
     dims: u32,
     similarity: Similarity,
+    scalar: GraphScalar,
 ) -> Result<usearch::Index, VectorError>
 where
     V: AsRef<[f32]> + Send,
     F: Fn(usize) -> Result<V, VectorError> + Sync,
 {
-    build_index_with(len, vector_at, dims, similarity, PARALLEL_INSERT_MIN)
+    build_index_with(
+        len,
+        vector_at,
+        dims,
+        similarity,
+        scalar,
+        PARALLEL_INSERT_MIN,
+    )
 }
 
 fn build_index_with<V, F>(
@@ -365,6 +398,7 @@ fn build_index_with<V, F>(
     vector_at: F,
     dims: u32,
     similarity: Similarity,
+    scalar: GraphScalar,
     parallel_min: usize,
 ) -> Result<usearch::Index, VectorError>
 where
@@ -379,7 +413,7 @@ where
     } else {
         1
     };
-    let options = usearch_options(dims, similarity, NEW_GRAPH_SCALAR);
+    let options = usearch_options(dims, similarity, scalar);
     let index = usearch::Index::new(&options).map_err(|e| engine(&e))?;
     index
         .reserve_capacity_and_threads(len.max(1), threads)
@@ -427,10 +461,10 @@ where
 
 /// Bytes [`build_index`] holds per vector of `dims` while building, and a
 /// built segment's serialized size per vector: the graph's copy of the
-/// vector ([`NEW_GRAPH_SCALAR`]), its links and the entry. Checked against
-/// real builds by `build_bytes_estimate_covers_real_segments`.
-pub(crate) fn build_bytes_per_vector(dims: u32) -> usize {
-    dims as usize * NEW_GRAPH_SCALAR.bytes_per_dimension() + 320
+/// vector in `scalar`, its links and the entry. Checked against real builds
+/// by `build_bytes_estimate_covers_real_segments`.
+pub(crate) fn build_bytes_per_vector(dims: u32, scalar: GraphScalar) -> usize {
+    dims as usize * scalar.bytes_per_dimension() + 320
 }
 
 /// One persisted entry in the `.entries` sidecar: slot, owner kind, owner
@@ -506,18 +540,19 @@ impl FrozenSegment {
         vector_at: F,
         dims: u32,
         similarity: Similarity,
+        scalar: GraphScalar,
     ) -> Result<Self, VectorError>
     where
         V: AsRef<[f32]> + Send,
         F: Fn(usize) -> Result<V, VectorError> + Sync,
     {
-        let built = build_index(entries.len(), vector_at, dims, similarity)?;
+        let built = build_index(entries.len(), vector_at, dims, similarity, scalar)?;
         let mut buffer = vec![0u8; built.serialized_length()].into_boxed_slice();
         built
             .save_to_buffer(&mut buffer)
             .map_err(|e| VectorError::Engine(e.to_string()))?;
         drop(built);
-        let index = usearch::Index::new(&usearch_options(dims, similarity, NEW_GRAPH_SCALAR))
+        let index = usearch::Index::new(&usearch_options(dims, similarity, scalar))
             .map_err(|e| VectorError::Engine(e.to_string()))?;
         // SAFETY: `buffer` is owned by the returned segment, never mutated,
         // and declared after `index`, so it outlives every use of the view.
@@ -528,7 +563,7 @@ impl FrozenSegment {
             input_fingerprint: segment_fingerprint(&entries),
             entries: entries.len(),
             dims,
-            scalar: NEW_GRAPH_SCALAR,
+            scalar,
         };
         Ok(FrozenSegment {
             entries,
@@ -554,6 +589,7 @@ impl FrozenSegment {
         vector_at: F,
         dims: u32,
         similarity: Similarity,
+        scalar: GraphScalar,
         path: &Path,
     ) -> Result<Self, VectorError>
     where
@@ -564,7 +600,7 @@ impl FrozenSegment {
             std::fs::create_dir_all(parent)
                 .map_err(|e| VectorError::Engine(format!("segment directory create: {e}")))?;
         }
-        let built = build_index(entries.len(), vector_at, dims, similarity)?;
+        let built = build_index(entries.len(), vector_at, dims, similarity, scalar)?;
         // Written aside and renamed into place, sidecars first: a reader of
         // the directory never sees a segment file without its sidecars.
         let staged = path.with_extension(format!("tmp-{}", uuid::Uuid::now_v7().simple()));
@@ -577,7 +613,7 @@ impl FrozenSegment {
             input_fingerprint: segment_fingerprint(&entries),
             entries: entries.len(),
             dims,
-            scalar: NEW_GRAPH_SCALAR,
+            scalar,
         };
         let manifest_bytes = serde_json::to_vec(&manifest)
             .map_err(|e| VectorError::Engine(format!("segment manifest encode: {e}")))?;
@@ -590,7 +626,7 @@ impl FrozenSegment {
             .and_then(|()| std::fs::rename(&staged_manifest, manifest_path_for(path)))
             .and_then(|()| std::fs::rename(&staged, path))
             .map_err(|e| VectorError::Engine(format!("segment publish: {e}")))?;
-        let index = usearch::Index::new(&usearch_options(dims, similarity, NEW_GRAPH_SCALAR))
+        let index = usearch::Index::new(&usearch_options(dims, similarity, scalar))
             .map_err(|e| VectorError::Engine(e.to_string()))?;
         index
             .view(&path.to_string_lossy())
@@ -698,6 +734,37 @@ impl FrozenSegment {
                 .filtered_search(query, breadth, |key| admit(key as usize)),
         };
         found.map_or_default(|matches| matches.keys.into_iter().map(|key| key as usize).collect())
+    }
+
+    /// [`Self::gather`] with `walk`: [`GraphWalk::Filtered`] walks the base
+    /// layer itself and measures only admitted positions
+    /// ([`crate::filtered_walk`]).
+    fn gather_walking(
+        &self,
+        query: &[f32],
+        k: usize,
+        ef: usize,
+        similarity: Similarity,
+        admit: Option<&dyn Fn(usize) -> bool>,
+        walk: GraphWalk,
+    ) -> Vec<usize> {
+        match (walk, admit) {
+            (GraphWalk::Filtered, Some(admit)) => {
+                let breadth = self.manifest.scalar.breadth(k, ef);
+                let (found, stats) =
+                    crate::filtered_walk::gather(&self.index, query, similarity, breadth, admit);
+                tracing::debug!(
+                    target: "rushdb_vector::search",
+                    measured = stats.measured,
+                    checked = stats.checked,
+                    bridged = stats.bridged,
+                    found = found.len(),
+                    "filtered walk"
+                );
+                found
+            }
+            _ => self.gather(query, k, ef, admit),
+        }
     }
 
     /// This segment's persisted manifest. Not yet surfaced by
@@ -818,10 +885,11 @@ impl Segment {
         ef: usize,
         similarity: Similarity,
         admit: Option<&dyn Fn(usize) -> bool>,
+        walk: GraphWalk,
     ) -> Vec<usize> {
         match self {
             Segment::Hot(hot) => hot.gather(query, k, similarity, admit),
-            Segment::Frozen(frozen) => frozen.gather(query, k, ef, admit),
+            Segment::Frozen(frozen) => frozen.gather_walking(query, k, ef, similarity, admit, walk),
         }
     }
 }
@@ -1032,9 +1100,10 @@ impl SegmentSet {
         &self,
         dims: u32,
         similarity: Similarity,
+        scalar: GraphScalar,
         path: Option<&Path>,
     ) -> Result<bool, VectorError> {
-        self.freeze_hot_at_least(1, dims, similarity, path)
+        self.freeze_hot_at_least(1, dims, similarity, scalar, path)
     }
 
     /// [`Self::freeze_newest_hot`] with a minimum size.
@@ -1046,6 +1115,7 @@ impl SegmentSet {
         min_len: usize,
         dims: u32,
         similarity: Similarity,
+        scalar: GraphScalar,
         path: Option<&Path>,
     ) -> Result<bool, VectorError> {
         let current = self.state.load_full();
@@ -1058,9 +1128,15 @@ impl SegmentSet {
         let vectors = |i: usize| Ok(&hot.vectors[i]);
         let frozen = match path {
             Some(path) => {
-                FrozenSegment::build(hot.entries.clone(), vectors, dims, similarity, path)?
+                FrozenSegment::build(hot.entries.clone(), vectors, dims, similarity, scalar, path)?
             }
-            None => FrozenSegment::build_in_memory(hot.entries.clone(), vectors, dims, similarity)?,
+            None => FrozenSegment::build_in_memory(
+                hot.entries.clone(),
+                vectors,
+                dims,
+                similarity,
+                scalar,
+            )?,
         };
         let mut state = (*current).clone();
         let segments = Arc::make_mut(&mut state.segments);
@@ -1267,6 +1343,17 @@ impl SegmentSet {
             .count()
     }
 
+    /// Frozen segments counted by the scalar they were built with.
+    pub(crate) fn scalar_counts(&self) -> std::collections::BTreeMap<GraphScalar, usize> {
+        let mut counts = std::collections::BTreeMap::new();
+        for segment in self.state.load().segments.iter() {
+            if let Segment::Frozen(frozen) = segment.as_ref() {
+                *counts.entry(frozen.manifest.scalar).or_default() += 1;
+            }
+        }
+        counts
+    }
+
     /// Mark every persisted segment's file for deletion when its last holder
     /// drops (the whole set was replaced by a rebuild).
     pub(crate) fn supersede_all(&self) {
@@ -1299,6 +1386,10 @@ impl SegmentSet {
     ///
     /// # Errors
     /// Propagates whatever `rerank` returns for a resolved candidate.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "searches pass their walk to `search_walking`")
+    )]
     pub(crate) fn search(
         &self,
         query: &[f32],
@@ -1306,6 +1397,32 @@ impl SegmentSet {
         ef: usize,
         similarity: Similarity,
         candidates: Candidates<'_>,
+        rerank: impl Fn(&SegmentEntry) -> Result<ScoredSource, VectorError>,
+    ) -> Result<(usize, Vec<ScoredSource>), VectorError> {
+        self.search_walking(
+            query,
+            k,
+            ef,
+            similarity,
+            candidates,
+            GraphWalk::Usearch,
+            rerank,
+        )
+    }
+
+    /// [`Self::search`] walking each frozen graph with `walk`.
+    ///
+    /// # Errors
+    /// As [`Self::search`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn search_walking(
+        &self,
+        query: &[f32],
+        k: usize,
+        ef: usize,
+        similarity: Similarity,
+        candidates: Candidates<'_>,
+        walk: GraphWalk,
         rerank: impl Fn(&SegmentEntry) -> Result<ScoredSource, VectorError>,
     ) -> Result<(usize, Vec<ScoredSource>), VectorError> {
         let state = self.state.load_full();
@@ -1328,11 +1445,13 @@ impl SegmentSet {
                 segment
                     .entries()
                     .get(index)
-                    .is_some_and(|entry| live(index, entry) && candidates.admits(entry.source))
+                    // The owner set rejects most positions of a selective
+                    // filter and costs less than the live map's lookup.
+                    .is_some_and(|entry| candidates.admits(entry.source) && live(index, entry))
             };
             let admit: Option<&dyn Fn(usize) -> bool> =
                 matches!(candidates, Candidates::Owners { .. }).then_some(&in_walk);
-            let gathered = segment.gather(query, gather_k, gather_k, similarity, admit);
+            let gathered = segment.gather(query, gather_k, gather_k, similarity, admit, walk);
             if let Some(started) = started {
                 let kind = usize::from(matches!(**segment, Segment::Frozen(_)));
                 profile_gather[kind].0 += 1;
@@ -1533,6 +1652,7 @@ mod tests {
             ok(&vectors),
             2,
             Similarity::Cosine,
+            NEW_GRAPH_SCALAR,
             &dir.path().join("seg0"),
         )
         .unwrap();
@@ -1577,6 +1697,7 @@ mod tests {
             ok(&vectors),
             2,
             Similarity::Cosine,
+            NEW_GRAPH_SCALAR,
             &dir.path().join("seg0"),
         )
         .unwrap();
@@ -1644,9 +1765,14 @@ mod tests {
                 range.start as u64,
                 range.start as u64,
             );
-            let frozen =
-                FrozenSegment::build_in_memory(entries, ok(&vectors[range]), 8, Similarity::Cosine)
-                    .unwrap();
+            let frozen = FrozenSegment::build_in_memory(
+                entries,
+                ok(&vectors[range]),
+                8,
+                Similarity::Cosine,
+                NEW_GRAPH_SCALAR,
+            )
+            .unwrap();
             set.push(Arc::new(Segment::Frozen(frozen)));
             assert_eq!(set.state.load().segments.len(), part + 1);
         }
@@ -1728,9 +1854,257 @@ mod tests {
             .collect()
     }
 
+    /// Recall@10 of the filtered walk against the exact top 10 of the
+    /// admitted vectors, at a breadth of `ef`, for owner sets admitting
+    /// `percent` of the positions (a fixed hash, so uncorrelated with the
+    /// query).
+    #[expect(clippy::cast_precision_loss, reason = "a ratio of small test counts")]
+    fn filtered_walk_recall(
+        frozen: &FrozenSegment,
+        vectors: &[Vec<f32>],
+        queries: &[Vec<f32>],
+        percent: u64,
+        ef: usize,
+    ) -> (f64, crate::filtered_walk::WalkStats) {
+        let admitted =
+            |at: usize| ((at as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) % 100 < percent;
+        let mut found = 0usize;
+        let mut stats = crate::filtered_walk::WalkStats::default();
+        for query in queries {
+            let mut want: Vec<(f32, usize)> = (0..vectors.len())
+                .filter(|at| admitted(*at))
+                .map(|at| (crate::score(query, &vectors[at], Similarity::Cosine), at))
+                .collect();
+            want.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+            want.truncate(10);
+            let (keys, walked) = crate::filtered_walk::gather(
+                &frozen.index,
+                query,
+                Similarity::Cosine,
+                frozen.manifest.scalar.breadth(10, ef),
+                &admitted,
+            );
+            assert!(
+                keys.iter().all(|at| admitted(*at)),
+                "{percent}%: a rejected key"
+            );
+            stats.measured += walked.measured;
+            stats.checked += walked.checked;
+            stats.bridged += walked.bridged;
+            let mut got: Vec<(f32, usize)> = keys
+                .into_iter()
+                .map(|at| (crate::score(query, &vectors[at], Similarity::Cosine), at))
+                .collect();
+            got.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+            got.truncate(10);
+            found += got
+                .iter()
+                .filter(|hit| want.iter().any(|w| w.1 == hit.1))
+                .count();
+        }
+        (found as f64 / (queries.len() * 10) as f64, stats)
+    }
+
+    /// The filtered walk finds the admitted neighbours of a query across
+    /// middling selectivities, measures only admitted vectors, and checks
+    /// each position against the filter at most once.
+    #[test]
+    fn a_filtered_walk_keeps_recall_measuring_only_admitted_vectors() {
+        let vectors = noise(6_000, 16, 11);
+        let frozen = FrozenSegment::build_in_memory(
+            entries_for(&vectors, 0, 0),
+            ok(&vectors),
+            16,
+            Similarity::Cosine,
+            NEW_GRAPH_SCALAR,
+        )
+        .unwrap();
+        let queries = noise(30, 16, 123);
+        for percent in [5, 10, 20, 40] {
+            let (recall, stats) = filtered_walk_recall(&frozen, &vectors, &queries, percent, 64);
+            assert!(recall >= 0.9, "{percent}%: recall@10 {recall}");
+            assert!(
+                stats.checked <= queries.len() * vectors.len(),
+                "{percent}%: {} checks",
+                stats.checked
+            );
+            // Each admitted position is measured at most once per query:
+            // never more distances than an exact scan of them.
+            let admitted = (0..vectors.len())
+                .filter(|at| {
+                    ((*at as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) % 100 < percent
+                })
+                .count();
+            assert!(
+                stats.measured <= queries.len() * admitted,
+                "{percent}%: {} measured",
+                stats.measured
+            );
+        }
+    }
+
+    /// An owner set admitting a few tight clusters apart from each other
+    /// (a filter correlated with the vectors) is found in every cluster,
+    /// not only in the one nearest the walk's unfiltered seeds.
+    #[test]
+    #[expect(clippy::cast_precision_loss, reason = "a ratio of small test counts")]
+    fn a_filtered_walk_reaches_every_admitted_cluster() {
+        const CLUSTERS: usize = 20;
+        let centroids = noise(CLUSTERS, 16, 31);
+        let vectors: Vec<Vec<f32>> = noise(8_000, 16, 37)
+            .into_iter()
+            .enumerate()
+            .map(|(at, offset)| {
+                let centroid = &centroids[at % CLUSTERS];
+                centroid
+                    .iter()
+                    .zip(offset)
+                    .map(|(c, o)| c + o * 0.1)
+                    .collect()
+            })
+            .collect();
+        let frozen = FrozenSegment::build_in_memory(
+            entries_for(&vectors, 0, 0),
+            ok(&vectors),
+            16,
+            Similarity::Cosine,
+            NEW_GRAPH_SCALAR,
+        )
+        .unwrap();
+        let queries = noise(30, 16, 41);
+        for clusters in [2, 4, 8] {
+            let admitted = |at: usize| at % CLUSTERS < clusters;
+            let mut found = 0usize;
+            for query in &queries {
+                let mut want: Vec<(f32, usize)> = (0..vectors.len())
+                    .filter(|at| admitted(*at))
+                    .map(|at| (crate::score(query, &vectors[at], Similarity::Cosine), at))
+                    .collect();
+                want.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+                want.truncate(10);
+                let (keys, _) = crate::filtered_walk::gather(
+                    &frozen.index,
+                    query,
+                    Similarity::Cosine,
+                    frozen.manifest.scalar.breadth(10, 64),
+                    &admitted,
+                );
+                assert!(keys.iter().all(|at| admitted(*at)));
+                let mut got: Vec<(f32, usize)> = keys
+                    .into_iter()
+                    .map(|at| (crate::score(query, &vectors[at], Similarity::Cosine), at))
+                    .collect();
+                got.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+                got.truncate(10);
+                found += got
+                    .iter()
+                    .filter(|hit| want.iter().any(|w| w.1 == hit.1))
+                    .count();
+            }
+            let recall = found as f64 / (queries.len() * 10) as f64;
+            assert!(recall >= 0.9, "{clusters} clusters: recall@10 {recall}");
+        }
+    }
+
+    /// At the smallest breadth, on points around a circle where admitted
+    /// positions lie ten apart, the walk still gathers each query's two
+    /// nearest admitted points: seeding it must not cut the bridges the
+    /// walk crosses rejected points by.
+    #[test]
+    #[expect(clippy::cast_precision_loss, reason = "angles of small test counts")]
+    fn a_narrow_filtered_walk_still_bridges_to_the_nearest_admitted_points() {
+        let vectors: Vec<Vec<f32>> = (0..1_000)
+            .map(|i| {
+                let angle = i as f32 * 6.2 / 1_000.0;
+                vec![angle.cos(), angle.sin()]
+            })
+            .collect();
+        let frozen = FrozenSegment::build_in_memory(
+            entries_for(&vectors, 0, 0),
+            ok(&vectors),
+            2,
+            Similarity::Cosine,
+            NEW_GRAPH_SCALAR,
+        )
+        .unwrap();
+        let admitted = |at: usize| at.is_multiple_of(10) && !at.is_multiple_of(100);
+        for step in 0..40 {
+            let angle = step as f32 * 6.2 / 40.0 + 0.003;
+            let query = vec![angle.cos(), angle.sin()];
+            let mut want: Vec<(f32, usize)> = (0..vectors.len())
+                .filter(|at| admitted(*at))
+                .map(|at| (crate::score(&query, &vectors[at], Similarity::Cosine), at))
+                .collect();
+            want.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+            want.truncate(2);
+            let (keys, _) = crate::filtered_walk::gather(
+                &frozen.index,
+                &query,
+                Similarity::Cosine,
+                frozen.manifest.scalar.breadth(2, 2),
+                &admitted,
+            );
+            let mut got: Vec<(f32, usize)> = keys
+                .into_iter()
+                .map(|at| (crate::score(&query, &vectors[at], Similarity::Cosine), at))
+                .collect();
+            got.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+            got.truncate(2);
+            assert_eq!(got, want, "query at {angle}");
+        }
+    }
+
+    /// An owner set the graph barely reaches still returns only admitted
+    /// positions, and an empty one returns none.
+    #[test]
+    fn a_filtered_walk_over_a_tiny_owner_set_returns_only_its_owners() {
+        let vectors = noise(2_000, 8, 5);
+        let frozen = FrozenSegment::build_in_memory(
+            entries_for(&vectors, 0, 0),
+            ok(&vectors),
+            8,
+            Similarity::Cosine,
+            NEW_GRAPH_SCALAR,
+        )
+        .unwrap();
+        let query = noise(1, 8, 77).remove(0);
+        let few = |at: usize| matches!(at, 3 | 1_234 | 1_999);
+        let (keys, _) =
+            crate::filtered_walk::gather(&frozen.index, &query, Similarity::Cosine, 10, &few);
+        assert!(keys.len() <= 3);
+        assert!(keys.iter().all(|at| few(*at)));
+        let (none, stats) =
+            crate::filtered_walk::gather(&frozen.index, &query, Similarity::Cosine, 10, &|_| false);
+        assert!(none.is_empty());
+        assert_eq!(stats.measured, 0);
+        // Through `gather_walking`, a walk without an owner set is the
+        // graph's own search.
+        assert_eq!(
+            frozen.gather_walking(&query, 4, 16, Similarity::Cosine, None, GraphWalk::Filtered),
+            frozen.gather(&query, 4, 16, None)
+        );
+    }
+
     /// The per-query `ef` decides the graph walk: a smaller `ef` visits
     /// fewer nodes, a larger one more, each counted by the filter the walk
     /// consults for every candidate it considers.
+    #[test]
+    fn an_i8_graph_walks_at_least_16_and_a_quarter_wider() {
+        for (ef, i8) in [
+            (1, 17),
+            (16, 32),
+            (32, 48),
+            (64, 80),
+            (128, 160),
+            (256, 320),
+        ] {
+            assert_eq!(GraphScalar::I8.breadth(1, ef), i8, "ef {ef}");
+            assert_eq!(GraphScalar::F16.breadth(1, ef), ef, "ef {ef}");
+        }
+        // `k` above the breadth still gathers `k`.
+        assert_eq!(GraphScalar::I8.breadth(500, 128), 500);
+    }
+
     #[test]
     fn the_walk_follows_the_requested_ef() {
         let vectors = noise(4_000, 16, 7);
@@ -1739,6 +2113,7 @@ mod tests {
             ok(&vectors),
             16,
             Similarity::Cosine,
+            NEW_GRAPH_SCALAR,
         )
         .unwrap();
         let visited = |ef: usize| {
@@ -1763,7 +2138,7 @@ mod tests {
 
     /// The default `ef` (128) walks exactly what a search did when the
     /// breadth was fixed when the index was opened: 128 on an F16 graph,
-    /// an eighth wider on an I8 one.
+    /// [`GraphScalar::breadth`]'s wider walk on an I8 one.
     #[test]
     fn the_default_ef_walks_as_the_fixed_breadth_did() {
         let vectors = noise(4_000, 16, 11);
@@ -1772,6 +2147,7 @@ mod tests {
             ok(&vectors),
             16,
             Similarity::Cosine,
+            NEW_GRAPH_SCALAR,
         )
         .unwrap();
         let fixed = usearch::Index::new(&usearch::IndexOptions {
@@ -1848,10 +2224,106 @@ mod tests {
             }
         }
         drop(reopened);
-        let rebuilt =
-            FrozenSegment::build_in_memory(entries, ok(&vectors), dims, Similarity::Cosine)
-                .unwrap();
+        let rebuilt = FrozenSegment::build_in_memory(
+            entries,
+            ok(&vectors),
+            dims,
+            Similarity::Cosine,
+            NEW_GRAPH_SCALAR,
+        )
+        .unwrap();
         assert_eq!(rebuilt.manifest().scalar, NEW_GRAPH_SCALAR);
+    }
+
+    /// An index whose older segment is an F16 graph and whose newer one is
+    /// I8 (a store built before 3.0.16 that keeps growing) answers from both:
+    /// each segment is walked at its own scalar's breadth and the exact
+    /// rerank merges them.
+    #[test]
+    fn an_index_of_f16_and_i8_segments_answers_from_both() {
+        let dims = 16u32;
+        let older = noise(2_000, dims as usize, 41);
+        let newer = noise(2_000, dims as usize, 42);
+        let older_entries = entries_for(&older, 0, 0);
+        let newer_entries = entries_for(&newer, 2_000, 2_000);
+        let mut store = CanonicalStore::new();
+        store.insert_all(&older_entries, &older);
+        store.insert_all(&newer_entries, &newer);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("seg-0.usearch");
+        let f16 = usearch::Index::new(&usearch_options(dims, Similarity::Cosine, GraphScalar::F16))
+            .unwrap();
+        f16.reserve(older.len()).unwrap();
+        for (key, vector) in older.iter().enumerate() {
+            f16.add(key as u64, vector).unwrap();
+        }
+        f16.save(&path.to_string_lossy()).unwrap();
+        drop(f16);
+        let manifest = SegmentManifest {
+            format_version: SEGMENT_FORMAT_VERSION,
+            input_fingerprint: segment_fingerprint(&older_entries),
+            entries: older_entries.len(),
+            dims,
+            scalar: GraphScalar::F16,
+        };
+        std::fs::write(
+            manifest_path_for(&path),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(entries_path_for(&path), encode_entries(&older_entries)).unwrap();
+        let old_segment = FrozenSegment::open(&path, dims, Similarity::Cosine)
+            .unwrap()
+            .expect("the F16 segment opens");
+        assert_eq!(old_segment.manifest().scalar, GraphScalar::F16);
+        let new_segment = FrozenSegment::build_in_memory(
+            newer_entries,
+            ok(&newer),
+            dims,
+            Similarity::Cosine,
+            NEW_GRAPH_SCALAR,
+        )
+        .unwrap();
+        assert_eq!(new_segment.manifest().scalar, GraphScalar::I8);
+        let set = SegmentSet::new();
+        set.push(Arc::new(Segment::Frozen(old_segment)));
+        set.push(Arc::new(Segment::Frozen(new_segment)));
+
+        let all: Vec<Vec<f32>> = older.iter().chain(&newer).cloned().collect();
+        let (mut hits, mut from_older, mut from_newer) = (0usize, 0usize, 0usize);
+        let queries = noise(40, dims as usize, 43);
+        for query in &queries {
+            let exact = exact_top_k(&all, query, 10);
+            let (_, found) = set
+                .search(
+                    query,
+                    10,
+                    128,
+                    Similarity::Cosine,
+                    Candidates::All,
+                    |entry| store.rerank(query, Similarity::Cosine, entry),
+                )
+                .unwrap();
+            assert_eq!(found.len(), 10);
+            for scored in &found {
+                if scored.source.owner_ord < 2_000 {
+                    from_older += 1;
+                } else {
+                    from_newer += 1;
+                }
+            }
+            hits += exact
+                .iter()
+                .filter(|&&i| found.iter().any(|f| f.source.owner_ord == i as u64))
+                .count();
+        }
+        let wanted = 10 * queries.len();
+        assert!(hits * 100 >= wanted * 95, "recall@10 {hits}/{wanted}");
+        assert!(
+            from_older > 0 && from_newer > 0,
+            "older {from_older}, newer {from_newer}"
+        );
     }
 
     #[test]
@@ -1879,8 +2351,14 @@ mod tests {
         let mut store = CanonicalStore::new();
         store.insert_all(&entries, &vectors);
 
-        let frozen =
-            FrozenSegment::build_in_memory(entries, ok(&vectors), 2, Similarity::Cosine).unwrap();
+        let frozen = FrozenSegment::build_in_memory(
+            entries,
+            ok(&vectors),
+            2,
+            Similarity::Cosine,
+            NEW_GRAPH_SCALAR,
+        )
+        .unwrap();
         assert_eq!(frozen.manifest().entries, 64);
         let set = SegmentSet::new();
         set.push(Arc::new(Segment::Frozen(frozen)));
@@ -1925,6 +2403,7 @@ mod tests {
             ok(frozen_vectors),
             2,
             Similarity::Cosine,
+            NEW_GRAPH_SCALAR,
             &dir.path().join("seg0"),
         )
         .unwrap();
@@ -2006,6 +2485,7 @@ mod tests {
             ok(&old_vectors),
             2,
             Similarity::Cosine,
+            NEW_GRAPH_SCALAR,
             &dir.path().join("old"),
         )
         .unwrap();
@@ -2045,9 +2525,15 @@ mod tests {
         let vectors = clustered(32);
         let entries = entries_for(&vectors, 0, 0);
 
-        let built =
-            FrozenSegment::build(entries.clone(), ok(&vectors), 2, Similarity::Cosine, &path)
-                .unwrap();
+        let built = FrozenSegment::build(
+            entries.clone(),
+            ok(&vectors),
+            2,
+            Similarity::Cosine,
+            NEW_GRAPH_SCALAR,
+            &path,
+        )
+        .unwrap();
         let built_hit = built.gather(&[0.92, 0.08], 4, 16, None);
         assert!(!built_hit.is_empty());
 
@@ -2069,7 +2555,15 @@ mod tests {
         let path = dir.path().join("seg0");
         let vectors = clustered(32);
         let entries = entries_for(&vectors, 0, 0);
-        FrozenSegment::build(entries.clone(), ok(&vectors), 2, Similarity::Cosine, &path).unwrap();
+        FrozenSegment::build(
+            entries.clone(),
+            ok(&vectors),
+            2,
+            Similarity::Cosine,
+            NEW_GRAPH_SCALAR,
+            &path,
+        )
+        .unwrap();
 
         // Entries that no longer match the manifest's fingerprint: the
         // segment is reused only when its sidecars agree.
@@ -2109,7 +2603,12 @@ mod tests {
         let set = SegmentSet::new();
         // No hot segment yet: a no-op, not an error.
         assert!(!set
-            .freeze_newest_hot(2, Similarity::Cosine, Some(&dir.path().join("unused")))
+            .freeze_newest_hot(
+                2,
+                Similarity::Cosine,
+                NEW_GRAPH_SCALAR,
+                Some(&dir.path().join("unused"))
+            )
             .unwrap());
 
         let mut hot = HotSegment::new();
@@ -2120,7 +2619,12 @@ mod tests {
         assert_eq!(set.len(), 1);
 
         let froze = set
-            .freeze_newest_hot(2, Similarity::Cosine, Some(&dir.path().join("seg0")))
+            .freeze_newest_hot(
+                2,
+                Similarity::Cosine,
+                NEW_GRAPH_SCALAR,
+                Some(&dir.path().join("seg0")),
+            )
             .unwrap();
         assert!(froze);
         // The hot segment is replaced in place by its frozen form; the next
@@ -2129,7 +2633,12 @@ mod tests {
 
         // Freezing a set whose newest segment is frozen is a no-op.
         assert!(!set
-            .freeze_newest_hot(2, Similarity::Cosine, Some(&dir.path().join("seg1")))
+            .freeze_newest_hot(
+                2,
+                Similarity::Cosine,
+                NEW_GRAPH_SCALAR,
+                Some(&dir.path().join("seg1"))
+            )
             .unwrap());
         assert_eq!(set.len(), 1);
 
@@ -2162,6 +2671,7 @@ mod tests {
             ok(&vectors),
             2,
             Similarity::Cosine,
+            NEW_GRAPH_SCALAR,
             &dir.path().join("seg0"),
         )
         .unwrap();
@@ -2276,8 +2786,14 @@ mod tests {
         store.insert_all(&entries, &vectors);
         let removed_source = entries[0].source;
 
-        let frozen =
-            FrozenSegment::build_in_memory(entries, ok(&vectors), 2, Similarity::Cosine).unwrap();
+        let frozen = FrozenSegment::build_in_memory(
+            entries,
+            ok(&vectors),
+            2,
+            Similarity::Cosine,
+            NEW_GRAPH_SCALAR,
+        )
+        .unwrap();
         let set = SegmentSet::new();
         set.push(Arc::new(Segment::Frozen(frozen)));
 
@@ -2334,7 +2850,9 @@ mod tests {
         for (entry, vector) in entries.into_iter().zip(vectors.clone()) {
             set.push_to_hot(entry, vector);
         }
-        let froze = set.freeze_newest_hot(2, Similarity::Cosine, None).unwrap();
+        let froze = set
+            .freeze_newest_hot(2, Similarity::Cosine, NEW_GRAPH_SCALAR, None)
+            .unwrap();
         assert!(froze);
         assert_eq!(set.len(), 1);
 
@@ -2409,16 +2927,22 @@ mod tests {
                 set.push_to_hot(entry, v);
                 slot += 1;
             }
-            set.freeze_newest_hot(4, Similarity::Cosine, None).unwrap();
+            set.freeze_newest_hot(4, Similarity::Cosine, NEW_GRAPH_SCALAR, None)
+                .unwrap();
             if round % 3 == 2 {
                 // Merge every frozen segment's live entries into one.
                 let ids: Vec<u64> = set.state.load().ids.iter().copied().collect();
                 let entries = set.live_entries_in(&ids);
                 let vectors: Vec<Vec<f32>> =
                     entries.iter().map(|e| store.0[&e.slot].clone()).collect();
-                let merged =
-                    FrozenSegment::build_in_memory(entries, ok(&vectors), 4, Similarity::Cosine)
-                        .unwrap();
+                let merged = FrozenSegment::build_in_memory(
+                    entries,
+                    ok(&vectors),
+                    4,
+                    Similarity::Cosine,
+                    NEW_GRAPH_SCALAR,
+                )
+                .unwrap();
                 assert!(set.replace_merged(&ids, Some(Segment::Frozen(merged))));
                 assert_eq!(set.len(), 1);
             }
@@ -2489,11 +3013,19 @@ mod tests {
             ok(&vectors),
             32,
             Similarity::Cosine,
+            NEW_GRAPH_SCALAR,
             usize::MAX,
         )
         .unwrap();
-        let parallel =
-            build_index_with(vectors.len(), ok(&vectors), 32, Similarity::Cosine, 0).unwrap();
+        let parallel = build_index_with(
+            vectors.len(),
+            ok(&vectors),
+            32,
+            Similarity::Cosine,
+            NEW_GRAPH_SCALAR,
+            0,
+        )
+        .unwrap();
         assert_eq!(parallel.size(), vectors.len());
         for key in (0..vectors.len()).step_by(997) {
             assert!(parallel.contains(key as u64), "key {key}");
@@ -2526,6 +3058,7 @@ mod tests {
                 ok(&vectors),
                 128,
                 Similarity::Cosine,
+                NEW_GRAPH_SCALAR,
                 parallel_min,
             )
             .unwrap();

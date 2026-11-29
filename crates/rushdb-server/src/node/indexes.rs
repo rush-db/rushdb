@@ -203,6 +203,10 @@ impl Node {
     /// time, until done or `budget` elapses. Returns the commits made.
     /// Public for tests that drive builds without the background worker.
     pub fn step_index_builds(&self, budget: Duration) -> usize {
+        // A follower commits only its leader's records (the leader's build steps arrive with them).
+        if self.is_following() {
+            return 0;
+        }
         let started = Instant::now();
         let tenants = match self.durable_tenants() {
             Ok(tenants) => tenants,
@@ -213,12 +217,15 @@ impl Node {
         };
         let mut commits = 0;
         for tenant in tenants {
-            let pending: Vec<(u32, bool, bool)> = match self
+            let defs = self
                 .store
                 .read_view()
                 .map_err(|e| e.to_string())
-                .and_then(|view| index::definitions(&view, tenant).map_err(|e| e.to_string()))
-            {
+                .and_then(|view| index::definitions(&view, tenant).map_err(|e| e.to_string()));
+            if let Ok(defs) = &defs {
+                commits += self.rebuild_lost_text_indexes(tenant, defs);
+            }
+            let pending: Vec<(u32, bool, bool)> = match defs {
                 Ok(defs) => defs
                     .into_iter()
                     .filter(|def| def.state != IndexState::Ready)
@@ -277,6 +284,42 @@ impl Node {
         commits
     }
 
+    /// Rebuild every text index of `tenant` whose files are gone (a restore
+    /// from a base taken before 3.0.16, or a deleted `text/` directory): an
+    /// index that held documents would otherwise answer nothing, with no
+    /// pending change left to bring them back. Returns the commits made.
+    fn rebuild_lost_text_indexes(&self, tenant: TenantId, defs: &[IndexDef]) -> usize {
+        let mut commits = 0;
+        for def in defs {
+            let held_documents = match def.state {
+                IndexState::Ready => true,
+                IndexState::Building { cursor } => cursor > 0,
+                IndexState::Dropping { .. } => false,
+            };
+            if !matches!(def.kind, IndexKind::Text { .. })
+                || !held_documents
+                || !self.text.lost(tenant, def.id)
+            {
+                continue;
+            }
+            tracing::warn!(%tenant, index = def.name.as_str(),
+                "text index files are missing; rebuilding the index");
+            let rebuilt = self.text.create_empty(tenant, def.id).and_then(|()| {
+                rushdb_lmpg::Lmpg::new(std::sync::Arc::clone(&self.store), tenant)
+                    .rebuild_index(def.id)
+                    .map_err(|error| error.to_string())
+            });
+            match rebuilt {
+                Ok(()) => commits += 1,
+                Err(error) => {
+                    tracing::warn!(%error, %tenant, index = def.name.as_str(),
+                        "cannot rebuild a text index whose files are missing");
+                }
+            }
+        }
+        commits
+    }
+
     /// Warn when a unique index's build step dropped it: two records of the
     /// label hold one value. Neither the value nor the records are logged.
     /// Returns whether it was dropped.
@@ -314,6 +357,10 @@ impl Node {
     /// without structural indexes cost one catalog read. Returns the records
     /// processed.
     pub(crate) fn apply_structural_indexes(&self, budget: Duration) -> usize {
+        // A follower commits only its leader's records (the leader's structural bindings arrive with them).
+        if self.is_following() {
+            return 0;
+        }
         let started = Instant::now();
         let tenants = match self.durable_tenants() {
             Ok(tenants) => tenants,

@@ -5,13 +5,13 @@ set -euo pipefail
 # Refactors may lower a ceiling; a new growth in a known hotspot must be
 # intentional and reviewed instead of silently increasing architectural debt.
 declare -A LIMITS=(
-  [crates/rushdb-server/src/node.rs]=1900
-  # 3.0 baseline: the Catalog impl is cohesive but oversized; extraction is
-  # tracked separately, so ratchet it here instead of letting it grow.
-  [crates/rushdb-server/src/node/catalog.rs]=1700
-  [crates/rushdb-server/src/protocol.rs]=1300
-  [crates/rushdb-query/src/lib.rs]=2250
-  [crates/rushdb-storage/src/lib.rs]=2100
+  [crates/rushdb-server/src/http.rs]=470
+  [crates/rushdb-server/src/node.rs]=1130
+  [crates/rushdb-server/src/node/catalog.rs]=470
+  [crates/rushdb-server/src/protocol.rs]=980
+  [crates/rushdb-query/src/lib.rs]=150
+  [crates/rushdb-storage/src/lib.rs]=909
+  [crates/rushdb-storage/src/redb_backend.rs]=1030
 )
 
 for file in "${!LIMITS[@]}"; do
@@ -26,12 +26,12 @@ done
 # Extracted production modules must remain focused. Test fixtures have their
 # own files and do not consume a production module's size allowance.
 for file in crates/rushdb-server/src/node/*.rs crates/rushdb-server/src/protocol/*.rs \
-  crates/rushdb-query/src/{planner,aggregation,property_predicate,equality,cycle}.rs \
-  crates/rushdb-storage/src/{commit,maintenance,transaction_view,health,publish,conflict_window,fair_gate,persist,derive,tenant_dir}.rs; do
+  crates/rushdb-server/src/http/*.rs crates/rushdb-server/src/node/catalog/*.rs \
+  crates/rushdb-storage/src/redb_backend/*.rs \
+  crates/rushdb-query/src/{planner,aggregation,property_predicate,equality,cycle,request,find,collect,eval}.rs \
+  crates/rushdb-storage/src/{commit,maintenance,transaction_view,health,publish,conflict_window,fair_gate,persist,derive,tenant_dir,store_metadata,replicated,outcome,retire,reads,admission,open,error,op}.rs; do
   case "$file" in
     */tests.rs|*_tests.rs) continue ;;
-    # Ratcheted in LIMITS above; exempt from the 1300 extracted-module limit.
-    crates/rushdb-server/src/node/catalog.rs) continue ;;
   esac
   if (( $(wc -l < "$file") > 1300 )); then
     printf 'quality bar: extracted module exceeds 1300 lines: %s\n' "$file" >&2
@@ -48,6 +48,22 @@ done
 if rg -n '^(use |pub use )(rushdb_server|rushdb_protocol|axum|tonic)::' \
   crates/rushdb-query/src crates/rushdb-storage/src --glob '*.rs'; then
   echo 'quality bar: query/storage depends on a transport layer' >&2
+  exit 1
+fi
+
+# One write path (revamp 7): every write reaches the backends through the
+# publisher (persist, materialize) or WAL replay, so WAL replay, the online
+# compaction's catch-up, the archive and followers all see it. A backend
+# write anywhere else needs review, recorded as a `one-write-path:` comment
+# within the three lines before it.
+direct_writes="$(find crates/rushdb-storage/src -name '*.rs' \
+  ! -name '*tests.rs' ! -path '*/tests/*' \
+  ! -name persist.rs ! -name materialize.rs ! -name wal_replay.rs ! -name redb_backend.rs \
+  -exec awk '/\.apply(_many)?\(/ && (p1 p2 p3) !~ /one-write-path:/ { print FILENAME ":" FNR ": " $0 }
+    { p3 = p2; p2 = p1; p1 = $0 }' {} +)"
+if [[ -n "$direct_writes" ]]; then
+  printf '%s\n' "$direct_writes" >&2
+  echo 'quality bar: a backend write outside the publisher and WAL replay (see above)' >&2
   exit 1
 fi
 

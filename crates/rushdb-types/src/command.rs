@@ -6,11 +6,25 @@ use crate::ids::TenantId;
 use crate::model::{Cardinality, Nullability, TypeState};
 use crate::occurrence::{EmbeddingBinding, EmbeddingSpaceInfo, OccurrenceRow};
 
-/// Current deterministic command format. Only this version is accepted by
-/// the state-machine expander; it is independent of the platform wire protocol.
-/// Reset to 1 for the first release (no earlier format was ever shipped);
-/// bump it whenever a command type changes.
-pub const COMMAND_VERSION: u32 = 1;
+/// Current deterministic command format; it is independent of the platform
+/// wire protocol. Reset to 1 for the first release; bump it whenever a
+/// command type changes.
+///
+/// 2 adds the store-metadata mutations ([`Mutation::RecordAbortedOutcome`],
+/// [`Mutation::SweepReceipts`]): from 3.0.16 an aborted outcome and a
+/// receipt sweep are commits of their own, replicated like any other. It
+/// also adds [`Mutation::RebuildIndex`].
+pub const COMMAND_VERSION: u32 = 2;
+
+/// Oldest command format the expander still accepts: logs written before
+/// [`COMMAND_VERSION`] replay unchanged.
+pub const OLDEST_COMMAND_VERSION: u32 = 1;
+
+/// Whether the expander accepts a batch written in command format `version`.
+#[must_use]
+pub fn command_version_supported(version: u32) -> bool {
+    (OLDEST_COMMAND_VERSION..=COMMAND_VERSION).contains(&version)
+}
 
 /// Deterministic mutation set applied atomically by the replicated state
 /// machine. Contains allocated IDs and encoded values; apply never reads a
@@ -372,4 +386,54 @@ pub enum Mutation {
         /// Smallest group a catalog read may report.
         min_count: u64,
     },
+    /// Store metadata (command format 2): the terminal aborted outcome of
+    /// `commit_key`, so a retry under that key reports `aborted`. Written
+    /// by the store itself, in a batch of store metadata only.
+    RecordAbortedOutcome {
+        /// The aborted commit's idempotency key.
+        commit_key: Uuid,
+        /// When the abort was recorded (unix ms, the leader's receipt clock).
+        created_ms: u64,
+    },
+    /// Store metadata (command format 2): remove up to `max_keys` receipts
+    /// of physical shard `shard` created before `cutoff_ms`, oldest first,
+    /// with their expiry index rows; the commit belongs to that shard. Each
+    /// node removes the receipts it holds, so the op-sets of nodes whose
+    /// receipt clocks differ may differ too. Written by the store itself, in
+    /// a batch of store metadata only.
+    SweepReceipts {
+        /// Receipts created strictly before this time (unix ms) go.
+        cutoff_ms: u64,
+        /// Largest number of expiry index rows removed by this commit.
+        max_keys: u64,
+        /// The physical shard whose receipts go (0 with one shard).
+        shard: u32,
+    },
+    /// (Command format 2.) Build index `id` again from its first record:
+    /// the documents it keeps outside the store (a text index's files) are
+    /// gone, as after a restore from a base that did not carry them.
+    RebuildIndex {
+        /// Index id.
+        id: u32,
+    },
+}
+
+impl Mutation {
+    /// Whether the store, not the expander, writes this mutation's rows.
+    #[must_use]
+    pub fn is_store_metadata(&self) -> bool {
+        matches!(
+            self,
+            Self::RecordAbortedOutcome { .. } | Self::SweepReceipts { .. }
+        )
+    }
+}
+
+impl CommitBatch {
+    /// Whether this is a batch of store metadata: at least one mutation,
+    /// and every one of them [`Mutation::is_store_metadata`].
+    #[must_use]
+    pub fn is_store_metadata(&self) -> bool {
+        !self.mutations.is_empty() && self.mutations.iter().all(Mutation::is_store_metadata)
+    }
 }

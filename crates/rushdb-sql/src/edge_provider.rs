@@ -310,7 +310,9 @@ impl TableProvider for EdgeTable {
     /// are filtered by the endpoints' current ones.
     fn statistics(&self) -> Option<Statistics> {
         Some(Statistics {
-            num_rows: if self.visible.enforced() {
+            // A recording view (a DML statement's) must read the edges, not
+            // answer a count from the one read while planning.
+            num_rows: if self.visible.enforced() || self.snapshot.records_reads() {
                 Precision::Inexact(self.rows)
             } else {
                 Precision::Exact(self.rows)

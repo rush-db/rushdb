@@ -83,8 +83,23 @@ Treat the move as an application migration, in three tracks:
   migrates the earlier 3.x formats it knows at its first start, once: 3.0.14
   (format 7) rewrites the datetimes of a 3.0.13 or earlier store from epoch
   milliseconds to microsecond instants, and a start interrupted part way
-  finishes at the next one. Once migrated, a store is refused by earlier
-  releases, so take the base backup before upgrading if you may roll back.
+  finishes at the next one. 3.0.16 (format 8) changes only the WAL record
+  format (framing version 3) and the command format (version 2, which adds
+  the commits that record an aborted outcome and sweep retry receipts), and
+  rewrites nothing: a format 7 store is recorded as format 8 when it opens,
+  and earlier WAL records and command logs are still read. The change is one
+  way: once migrated, a store, its WAL and the base backups it takes are
+  refused by earlier releases, so take the base backup before upgrading if
+  you may roll back (with 3.0.15 or earlier, start and stop the server
+  cleanly first: an offline base those releases take right after an
+  unclean stop can miss the newest commits); rolling back means restoring
+  that backup with the earlier binary, then dropping and declaring the text
+  indexes again (a base taken by 3.0.15 or earlier holds no text index).
+  With replication, upgrade the followers before the leader: a follower on
+  an earlier release refuses the new records. A follower that ran 3.0.15 or
+  earlier may have missed leader records (its own background work took
+  their places): once the leader runs 3.0.16, seed each follower again from
+  a fresh base backup of the leader.
   A store in a format the binary does not know is refused at startup with
   `unsupported storage format version N; this build uses version M`. In
   that case, use the **old** binary to write a graph snapshot (`--export`),

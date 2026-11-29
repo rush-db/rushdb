@@ -6,8 +6,27 @@ use super::{
     log_key, mpsc, resources, wal, Arc, BTreeMap, BTreeSet, CommitBatch, CommitOutcome,
     CommitPhase, DependencySet, DeserializeOwned, Op, Ordering, OutcomeKind, OutcomeStatus,
     PendingCommit, PreparedCommand, RefCell, SequencerState, Serialize, StorageError, Store,
-    TenantId, TxAccumulator, Txn, TxnBase, Uuid, LAST_APPLIED_KEY, SERIALIZABLE_CONFLICT,
+    TenantId, TxAccumulator, Txn, TxnBase, Uuid, LAST_APPLIED_KEY,
 };
+use rushdb_types::command::Mutation;
+
+/// Reason prefix of a [`CommitOutcome::Conflicted`] caused by a read
+/// dependency that a later commit wrote (first-committer-wins).
+pub const SERIALIZABLE_CONFLICT: &str = "serializable_conflict";
+
+/// Reason prefix of a cross-request transaction refused at commit because a
+/// later commit wrote what it read or also wrote.
+const TRANSACTION_CONFLICT: &str = "transaction_conflict";
+
+/// The reason a commit refused for a conflict carries: `token` first (the
+/// error mapping and retry loops match on it), then what happened in words.
+/// `probe` is the first later commit that wrote what this one read.
+fn conflict_reason(token: &str, probe: u64) -> String {
+    format!(
+        "{token}: another write changed data this request read after it \
+         started (commit {probe}); nothing was written, retry the request"
+    )
+}
 
 impl Store {
     /// Data-map guard for a transaction base. `None` when the transaction
@@ -55,31 +74,20 @@ impl Store {
     /// # Errors
     /// Returns [`StorageError::CorruptLog`] when no expander is installed and
     /// [`StorageError::Builder`] when expansion fails.
-    fn expand_commit_ops(
+    pub(super) fn expand_commit_ops(
         &self,
         ci: u64,
         batch: &CommitBatch,
         payload_bytes: &[u8],
         mut txn: Txn<'_>,
     ) -> Result<Vec<Op>, StorageError> {
-        let expander = self.health.guard(self.expander.read())?.clone();
-        let Some(expand) = expander.as_ref() else {
-            return Err(StorageError::CorruptLog);
-        };
-        expand(ci, batch, &mut txn).map_err(StorageError::Builder)?;
+        self.expand_batch(ci, batch, &mut txn, Some(payload_bytes))?;
         // A durable store derives the journal from the WAL instead;
         // an in-memory store has no WAL, so it keeps this row (test-mode only).
         if !self.is_durable() {
             let command_payload = rushdb_types::command_codec::encode(batch);
             txn.put(log_key(ci), wal::encode_wal_record(0, ci, &command_payload));
         }
-        self.put_receipt(
-            &mut txn,
-            batch.commit_key,
-            OutcomeStatus::Committed,
-            ci,
-            Some(payload_bytes),
-        );
         txn.set(LAST_APPLIED_KEY.to_vec(), wal::encode_last_applied(0, ci));
         Ok(txn.drain())
     }
@@ -205,7 +213,9 @@ impl Store {
     {
         self.check_health()?;
         let tenant_lock = self.tenant_lock(routed_tenant)?;
-        let shard_guard = self.health.guard(tenant_lock.lock())?;
+        let lock_started = std::time::Instant::now();
+        let shard_guard = self.health.guard(crate::waiting::lock(&tenant_lock))?;
+        self.observe_phase(CommitPhase::TenantLockWait, lock_started);
         // Replication re-enters through apply_replicated_batch; do not hold
         // this mutex across the replication call. Local writes hold it through
         // planning + expansion + enqueue, then release it before the durability
@@ -234,9 +244,10 @@ impl Store {
             };
         }
 
-        // Admission builds + validates against a stable read view. Aborts do
-        // NOT consume a commit-index slot, keeping the log dense and replay
-        // position-indexed. `ci` is only reserved after the build succeeds.
+        // Admission builds + validates against a stable read view. An abort's
+        // own writes never consume a commit-index slot, keeping the log dense
+        // and replay position-indexed; its terminal outcome is recorded as
+        // its own commit. `ci` is only reserved after the build succeeds.
         // Refresh the pending overlay, then plan and expand against it so the
         // command sees every lower-index commit whether or not it is published
         // yet (the property the shard lock used to guarantee). Phase A holds
@@ -257,7 +268,7 @@ impl Store {
         };
         let provisional = self.next_commit_index.load(Ordering::SeqCst);
         let build_deps = RefCell::new(DependencySet::default());
-        let (mut batch, payload) = {
+        let build_result = {
             // When an overlay is present it is authoritative, so the base reads
             // go through it and never touch the live map. Acquiring
             // `data.read()` here and then reading through the overlay would
@@ -287,19 +298,22 @@ impl Store {
             let build_started = std::time::Instant::now();
             let build_result = build(provisional, &mut txn);
             self.observe_phase(CommitPhase::Build, build_started);
-            match build_result {
-                Ok(outcome) => outcome,
-                Err(reason) => {
-                    drop(txn);
-                    if admission.is_some() {
-                        self.record_aborted_outcome_admitted(commit_key)?;
-                    } else {
-                        self.record_aborted_outcome(commit_key)?;
-                    }
-                    return Ok(CommitOutcome::Conflicted(reason));
-                }
+            build_result
+        };
+        // The data read guard is released: the aborted outcome is a commit,
+        // whose publication takes the data lock.
+        let (mut batch, payload) = match build_result {
+            Ok(outcome) => outcome,
+            Err(reason) => {
+                self.record_aborted_outcome_with(commit_key, admission)?;
+                return Ok(CommitOutcome::Conflicted(reason));
             }
         };
+        if batch.mutations.iter().any(Mutation::is_store_metadata) {
+            return Err(StorageError::Builder(
+                "store metadata mutations are written by the store itself".into(),
+            ));
+        }
         // The storage boundary owns idempotency. Planners cannot accidentally
         // emit a nil or mismatched key into the replicated command log.
         batch.commit_key = commit_key;
@@ -346,9 +360,10 @@ impl Store {
                 self.drain_and_publish();
             }
             if let Some(probe) = self.first_conflict_since(state, snapshot_ci, deps)? {
-                self.record_aborted_outcome_admitted(commit_key)?;
-                return Ok(CommitOutcome::Conflicted(format!(
-                    "{SERIALIZABLE_CONFLICT} on write at ci {probe}"
+                self.record_aborted_outcome_with(commit_key, admission)?;
+                return Ok(CommitOutcome::Conflicted(conflict_reason(
+                    SERIALIZABLE_CONFLICT,
+                    probe,
                 )));
             }
         }
@@ -360,7 +375,7 @@ impl Store {
             if violated {
                 // Terminal and durable: a retry under the same commit key
                 // must discover `aborted`, never run again or report success.
-                self.record_aborted_outcome_admitted(commit_key)?;
+                self.record_aborted_outcome_with(commit_key, admission)?;
                 return Err(StorageError::Precondition {
                     path: rushdb_types::keys::describe_key(&pc.key),
                 });
@@ -411,25 +426,25 @@ impl Store {
             Ok((ops, expand_deps.into_inner()))
         };
 
-        // Computed once, up front, so the size check and the WAL/outcome writers never re-serialize it.
-        let command_payload = rushdb_types::command_codec::encode(&batch);
-
         // Reserve the slot with a CAS loop: expansion runs *before* reservation so a failed
         // expansion consumes no commit index (the log stays dense); if another admission
         // reserved in between, re-read and re-expand at the new value — never `fetch_add` a
         // slot before expansion, which would leak a hole on a failed retry. The size check
         // runs inside the loop, before reservation.
         let expand_started = std::time::Instant::now();
-        let (ci, ops, expand_deps) = loop {
+        let (ci, ops, expand_deps, command_payload) = loop {
             let ci = self.next_commit_index.load(Ordering::SeqCst);
             let (ops, deps) = expand_at(ci)?;
-            self.reject_oversized_commit(&ops, command_payload.len())?;
+            // The WAL's command journal, computed once for the size check
+            // and the WAL writer.
+            let journal = crate::wal_journal::encode(&batch, &ops);
+            self.reject_oversized_commit(&ops, journal.len())?;
             if self
                 .next_commit_index
                 .compare_exchange(ci, ci + 1, Ordering::SeqCst, Ordering::SeqCst)
                 .is_ok()
             {
-                break (ci, ops, deps);
+                break (ci, ops, deps, journal);
             }
         };
         self.observe_phase(CommitPhase::Expand, expand_started);
@@ -498,6 +513,8 @@ impl Store {
             ));
         }
         let (ack_tx, ack_rx) = mpsc::channel();
+        let ahead = Arc::<crate::derive::ahead::Ahead>::default();
+        let ahead_ops = Arc::clone(&ops);
         {
             let mut pending = self.health.guard(self.pending.lock())?;
             self.check_publisher()?;
@@ -517,6 +534,7 @@ impl Store {
                     ops,
                     command_payload,
                     ack: ack_tx,
+                    ahead: Arc::clone(&ahead),
                 },
             );
         }
@@ -529,8 +547,13 @@ impl Store {
         drop(admission);
         drop(shard_guard);
         self.pending_cv.notify_all();
+        // While another thread publishes, this commit would only wait: derive
+        // its rows ahead on this thread instead, for the publisher to check
+        // and complete (W3).
+        self.derive_ahead(ci, &ahead_ops, &ahead);
+        drop(ahead_ops);
 
-        loop {
+        crate::waiting::durable(|| loop {
             // Try to become the publisher — only until this commit is
             // published; later commits belong to their own committers.
             if let Ok(guard) = self.publish_lock.try_lock() {
@@ -583,7 +606,7 @@ impl Store {
                 )?
                 .0;
             drop(pending);
-        }
+        })
     }
 
     /// Serializable-optimistic entry point (document 07): `deps` records
@@ -662,7 +685,7 @@ impl Store {
                 Ok(outcome) => outcome,
                 Err(reason) => {
                     drop(txn);
-                    self.record_aborted_outcome_admitted(commit_key)?;
+                    self.record_aborted_outcome_with(commit_key, Some(admission))?;
                     return Ok(CommitOutcome::Conflicted(reason));
                 }
             }
@@ -673,7 +696,7 @@ impl Store {
         // Admission excludes concurrent logical writers through publication.
         // Select a tentative CI; reserve it only after successful expansion.
         let ci = {
-            let _guard = self.health.guard(self.publish_lock.lock())?;
+            let publish = self.health.guard(self.publish_lock.lock())?;
             // Publish any pending commits so the committed log is complete.
             self.drain_and_publish();
 
@@ -685,12 +708,14 @@ impl Store {
             // overlay too, so a dependency cannot be missed against an
             // unpublished writer.
             if let Some(probe) = self.first_conflict_since(&admission, snapshot_ci, &deps)? {
-                // An aborted tx consumes no commit index; the terminal aborted
-                // outcome is keyed by the commit key, so the contiguous
-                // publisher never has to fill a hole for it.
-                self.record_outcome_locked(commit_key, OutcomeStatus::Aborted, 0)?;
-                return Ok(CommitOutcome::Conflicted(format!(
-                    "{SERIALIZABLE_CONFLICT} on write at ci {probe}"
+                // An aborted tx's own writes consume no commit index; its
+                // terminal outcome is a commit of its own, published once the
+                // publish lock is released.
+                drop(publish);
+                self.record_aborted_outcome_with(commit_key, Some(admission))?;
+                return Ok(CommitOutcome::Conflicted(conflict_reason(
+                    SERIALIZABLE_CONFLICT,
+                    probe,
                 )));
             }
 
@@ -699,7 +724,8 @@ impl Store {
                 let violated =
                     exists != matches!(pc.kind, rushdb_types::command::PreconditionKind::Exists);
                 if violated {
-                    self.record_outcome_locked(commit_key, OutcomeStatus::Aborted, 0)?;
+                    drop(publish);
+                    self.record_aborted_outcome_with(commit_key, Some(admission))?;
                     return Err(StorageError::Precondition {
                         path: rushdb_types::keys::describe_key(&pc.key),
                     });
@@ -712,9 +738,6 @@ impl Store {
             self.published.load(Ordering::SeqCst) + 1
         };
 
-        // Feeds the WAL's embedded command on a durable store, or
-        // the in-memory command-journal row otherwise (no WAL to derive it from).
-        let command_payload = rushdb_types::command_codec::encode(&batch);
         let payload_bytes =
             serde_json::to_vec(&payload).map_err(|_| StorageError::OutcomePayload)?;
         let expand_at = |ci: u64| -> Result<Vec<Op>, StorageError> {
@@ -737,6 +760,7 @@ impl Store {
         // reserve with a plain store; the previous CAS/`fetch_add` fallback
         // could leak a reserved index when the re-expansion failed.
         let ops = Arc::new(expand_at(ci)?);
+        let command_payload = crate::wal_journal::encode(&batch, &ops);
         self.reject_oversized_commit(&ops, command_payload.len())?;
         admission.record(ci, &ops);
         self.next_commit_index.store(ci + 1, Ordering::SeqCst);
@@ -1041,8 +1065,8 @@ impl Store {
         {
             hook();
         }
-        // One writer-admission protocol for the whole commit: discovery,
-        // validation, expansion, CI reservation, publication and ack. Without
+        // One writer-admission protocol from discovery to enqueue: discovery,
+        // validation, expansion, CI reservation and enqueue. Without
         // it, two transactions can validate against the same published
         // watermark and both reserve, missing interleaved write/read conflicts
         // (a lost update). A replicator owns ordering, so admission is skipped
@@ -1088,12 +1112,14 @@ impl Store {
         // scoped to this block: `enqueue_and_publish` must be able to become
         // the publisher afterwards.
         let ci = {
-            let _guard = self.health.guard(self.publish_lock.lock())?;
-            self.drain_and_publish();
+            let publish = self
+                .health
+                .guard(crate::waiting::lock(&self.publish_lock))?;
+            crate::waiting::during(|| self.drain_and_publish());
             // The slot is reserved only after every abort check passes. An
-            // aborted transaction must NOT consume a commit index: it records
-            // a terminal aborted outcome keyed by its commit key, and the
-            // contiguous publisher never has to fill a hole for it.
+            // aborted transaction's writes never take this slot: its terminal
+            // outcome, keyed by its commit key, is recorded as its own commit
+            // once the publish lock is released.
             let published = self.published.load(Ordering::SeqCst);
 
             // Authorization revalidation runs before the generic read/write
@@ -1106,7 +1132,8 @@ impl Store {
                 let read =
                     |key: &[u8]| -> Result<Option<Vec<u8>>, StorageError> { self.try_get(key) };
                 if let Err(reason) = revalidate(&read) {
-                    self.record_outcome_locked(commit_key, OutcomeStatus::Aborted, 0)?;
+                    drop(publish);
+                    self.record_aborted_outcome_with(commit_key, admission)?;
                     return Err(StorageError::Builder(reason));
                 }
             }
@@ -1136,9 +1163,11 @@ impl Store {
                 }
             }
             if let Some(probe) = conflicted {
-                self.record_outcome_locked(commit_key, OutcomeStatus::Aborted, 0)?;
-                return Err(StorageError::Builder(format!(
-                    "transaction_conflict on write at ci {probe}"
+                drop(publish);
+                self.record_aborted_outcome_with(commit_key, admission)?;
+                return Err(StorageError::Builder(conflict_reason(
+                    TRANSACTION_CONFLICT,
+                    probe,
                 )));
             }
             for pc in &tx.preconditions {
@@ -1165,7 +1194,8 @@ impl Store {
                 let violated =
                     exists != matches!(pc.kind, rushdb_types::command::PreconditionKind::Exists);
                 if violated {
-                    self.record_outcome_locked(commit_key, OutcomeStatus::Aborted, 0)?;
+                    drop(publish);
+                    self.record_aborted_outcome_with(commit_key, admission)?;
                     return Err(StorageError::Precondition {
                         path: rushdb_types::keys::describe_key(&pc.key),
                     });
@@ -1204,9 +1234,6 @@ impl Store {
             };
         }
 
-        // Feeds the WAL's embedded command on a durable store, or
-        // the in-memory command-journal row otherwise (no WAL to derive it from).
-        let command_payload = rushdb_types::command_codec::encode(&batch);
         let expand_started = std::time::Instant::now();
         let ops = {
             // Expand against current state (committed plus pending), as an
@@ -1248,8 +1275,10 @@ impl Store {
                 return Err(StorageError::CorruptLog);
             };
             expand(ci, &batch, &mut wtxn).map_err(StorageError::Builder)?;
+            // An in-memory store has no WAL, so it keeps the command-journal row.
             if !self.is_durable() {
-                wtxn.put(log_key(ci), wal::encode_wal_record(0, ci, &command_payload));
+                let command = rushdb_types::command_codec::encode(&batch);
+                wtxn.put(log_key(ci), wal::encode_wal_record(0, ci, &command));
             }
             // Interactive transactions return no stored response body.
             self.put_receipt(&mut wtxn, commit_key, OutcomeStatus::Committed, ci, None);
@@ -1258,13 +1287,14 @@ impl Store {
         };
 
         self.observe_phase(CommitPhase::TxExpand, expand_started);
+        let command_payload = crate::wal_journal::encode(&batch, &ops);
         self.reject_oversized_commit(&ops, command_payload.len())?;
-        // Expansion succeeded: reserve the slot. Admission is held until this
-        // function returns, so the prospective `ci` is still current.
+        // Expansion succeeded: reserve the slot under admission, which the
+        // enqueue then releases before the durable wait, as `commit_sharded`.
         self.next_commit_index.store(ci + 1, Ordering::SeqCst);
         let shard =
             resources::physical_shard_for(Some(&batch.tenant), self.resource_config.shard_count);
-        self.enqueue_and_publish(ci, shard, ops, command_payload)?;
+        self.enqueue_and_publish_prepared(ci, shard, ops, command_payload, None, admission, None)?;
         Ok(ci)
     }
 }

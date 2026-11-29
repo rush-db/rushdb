@@ -466,7 +466,7 @@ impl TableProvider for LabelTable {
     /// rows; it is never an approximation.
     fn statistics(&self) -> Option<Statistics> {
         Some(Statistics {
-            num_rows: if self.trusted {
+            num_rows: if self.exact_count() {
                 Precision::Exact(self.row_count)
             } else {
                 Precision::Inexact(self.row_count)
@@ -502,7 +502,7 @@ impl TableProvider for LabelTable {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
-        if self.trusted && filters.is_empty() && projection.is_some_and(Vec::is_empty) {
+        if self.exact_count() && filters.is_empty() && projection.is_some_and(Vec::is_empty) {
             return counted_rows(limit.map_or(self.row_count, |l| l.min(self.row_count)));
         }
         let pushdown = translate_filters(filters);
@@ -570,6 +570,15 @@ impl std::fmt::Debug for LabelLookup {
 }
 
 impl LabelTable {
+    /// Whether `row_count` may answer for the rows: the label's derived rows
+    /// are trusted, and the view does not record its reads. A recording view
+    /// (a DML statement's) reads the rows instead, so a commit after its
+    /// snapshot that adds or removes one is a conflict; the count was read
+    /// while planning, which is not recorded.
+    fn exact_count(&self) -> bool {
+        self.trusted && !self.snapshot.records_reads()
+    }
+
     pub(crate) fn lookup(&self) -> LabelLookup {
         LabelLookup {
             lmpg: Arc::clone(&self.lmpg),

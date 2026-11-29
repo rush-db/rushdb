@@ -33,7 +33,25 @@ COPY bin/${TARGETARCH}/rushdb /out/
 
 FROM ${BINARIES} AS binaries
 
-FROM gcr.io/distroless/cc-debian12:nonroot
+# The C++ runtime the binary links (libstdc++ and libgcc_s), from the Debian
+# release the runtime image is built from. Each package's dpkg status entry
+# goes to /var/lib/dpkg/status.d as distroless records its own packages, so
+# scanners and SBOM tools see them.
+FROM debian:13-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS cxx-runtime
+RUN set -eu; \
+    mkdir -p /out/var/lib/dpkg/status.d; \
+    arch="$(dpkg --print-architecture)"; \
+    for pkg in libgcc-s1 libstdc++6; do \
+      dpkg-query -L "$pkg" | while read -r path; do \
+        if [ -f "$path" ] || [ -L "$path" ]; then cp -a --parents "$path" /out; fi; \
+      done; \
+      dpkg-query -s "$pkg" > "/out/var/lib/dpkg/status.d/$pkg"; \
+      cp "/var/lib/dpkg/info/$pkg:$arch.md5sums" "/out/var/lib/dpkg/status.d/$pkg.md5sums"; \
+    done
+
+# glibc only, without OpenSSL: the server's TLS is rustls.
+FROM gcr.io/distroless/base-nossl-debian13:nonroot@sha256:4006ac92504be607b70de01d1f64f38288c69fcd8faa820f6d3aed266ea32ac5
+COPY --from=cxx-runtime /out/ /
 COPY --from=binaries --chmod=0755 /out/rushdb /usr/local/bin/
 COPY --from=data --chown=65532:65532 /data /data
 # Bind every interface inside the container; which host interfaces reach it is

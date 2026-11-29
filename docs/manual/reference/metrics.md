@@ -49,7 +49,7 @@ Bolt, and `pgwire.execute` for PostgreSQL wire.
 |---|---|---|---|
 | `rushdb_commits_total` | counter | — | Durable commit index: commits since the store was created. |
 | `rushdb_commit_latency_seconds` | histogram | — | Time from enqueue to durable acknowledgement per commit. |
-| `rushdb_commit_phase_seconds` | histogram | `phase` | Commit pipeline time by phase. Per commit: `admission_wait`, `build`, `expand`, `durable`; a transaction commit (and a merge import) times `tx_validate` and `tx_expand` instead of `build` and `expand`. Per publish group: `wal_encode`, `wal_append_sync`, `derive`, `gap_push` (handing the group to the materializers; it grows when commits wait at the bound of not yet materialized commits), `publish`. `backend_apply` is the time a materializer spent applying one batch of published commits to the store file, off the commit path. |
+| `rushdb_commit_phase_seconds` | histogram | `phase` | Commit pipeline time by phase. Per commit: `tenant_lock_wait` (queued behind other commits of the same tenant, which hold its lock through build, expansion and enqueue), `admission_wait`, `build`, `expand`, `durable`; a transaction commit (and a merge import) times `tx_validate` and `tx_expand` instead of `build` and `expand`. Per publish group: `wal_encode`, `wal_append_sync`, `derive`, `gap_push` (handing the group to the materializers; it grows when commits wait at the bound of not yet materialized commits), `publish`. `backend_apply` is the time a materializer spent applying one batch of published commits to the store file, off the commit path. |
 | `rushdb_storage_group_commits_total` | counter | — | Group-commit write transactions persisted. |
 | `rushdb_sequencer_inflight_keys` | gauge | — | Keys assigned to commits that are not yet published. |
 | `rushdb_conflict_window_bytes` | gauge | — | Memory held by the conflict-validation window. |
@@ -85,6 +85,12 @@ Bolt, and `pgwire.execute` for PostgreSQL wire.
 | `rushdb_receipts_swept` | gauge | — | Retry receipts removed after the idempotency window. |
 | `rushdb_gc_tick_seconds` | histogram | — | Duration of one maintenance tick (GC, retention, checkpoint). |
 | `rushdb_maintenance_step_seconds` | histogram | `step` | Duration of one step of a maintenance tick: `read_pins`, `vector_segments`, `housekeeping`, `history_gc`, `retention`, `receipts`, `vector_slots`, `checkpoint`. |
+| `rushdb_job_steps_total` | counter | `job` | Steps run by a background job (`history-gc`, `wal-archiver`, `compaction`, `storage-stats`, `memory-watchdog`, and others). |
+| `rushdb_job_failures_total` | counter | `job` | Steps of a background job that failed and were retried. |
+| `rushdb_job_consecutive_failures` | gauge | `job` | Steps failed in a row since the job's last success. |
+| `rushdb_job_failing_seconds` | gauge | `job` | How long the job has been failing without a success (0: its last step succeeded). |
+| `rushdb_job_last_success_timestamp_seconds` | gauge | `job` | Unix time of the job's last successful step (0: none yet). |
+| `rushdb_job_last_step_seconds` | gauge | `job` | How long the job's last step took. |
 | `rushdb_retention_consumers` | gauge | — | Active retention consumers (backups, WAL archive, replicas, cursors). |
 | `rushdb_retention_protected_floor` | gauge | — | Lowest commit protected by a retention consumer. |
 | `rushdb_retention_oldest_reader_commit` | gauge | — | Oldest commit pinned by a live read view (0 = none). |
@@ -96,6 +102,9 @@ Bolt, and `pgwire.execute` for PostgreSQL wire.
 | `rushdb_budget_used_bytes` | gauge | `pool` | Bytes currently reserved in a managed pool. |
 | `rushdb_budget_peak_bytes` | gauge | `pool` | Peak reservation of a pool since start. |
 | `rushdb_budget_limit_bytes` | gauge | `pool` | Configured limit of a pool. |
+| `rushdb_budget_class_bytes` | gauge | `class`, `kind` | Managed bytes by class (`commit`, `request`, `retained`): `kind="used"` now, `kind="peak"` since start. |
+| `rushdb_budget_class_refused_total` | counter | `class` | Reservations of a class refused, after any cache eviction. |
+| `rushdb_budget_class_evicted_bytes_total` | counter | `class` | Cached bytes evicted to make room for a commit or a request. |
 | `rushdb_allocator_allocated_bytes` | gauge | — | Bytes allocated by the application (jemalloc `stats.allocated`). |
 | `rushdb_allocator_active_bytes` | gauge | — | Bytes in active pages (`stats.active`). |
 | `rushdb_allocator_metadata_bytes` | gauge | — | Allocator metadata (`stats.metadata`). |

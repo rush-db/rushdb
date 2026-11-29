@@ -9,6 +9,7 @@ use roaring::RoaringTreemap;
 use rushdb_types::ids::OwnerKind;
 
 use crate::ann::space_version;
+use crate::segment::GraphWalk;
 use crate::{EmbeddingSpace, ScoredSource, SourceRef, VectorEngine, VectorError};
 
 /// The sources a search may return.
@@ -91,6 +92,14 @@ pub enum SearchMode {
         /// Gather breadth; at least `k` is gathered.
         ef: usize,
     },
+    /// [`Self::Ann`] for an owner set of middling selectivity: each frozen
+    /// graph is walked measuring only the nodes the owner set admits, with
+    /// rejected nodes as two-hop bridges. Without an owner set it is
+    /// [`Self::Ann`].
+    FilteredAnn {
+        /// Gather breadth; at least `k` is gathered.
+        ef: usize,
+    },
 }
 
 /// Why an ANN search was answered by exact search instead.
@@ -152,9 +161,26 @@ impl VectorEngine {
                 self.exact_in_view(snap, space, query, k, candidates, min_score)?,
                 SearchPath::Exact,
             ),
-            SearchMode::Ann { ef } => {
-                self.ann_in_view(snap, space, query, k, ef, candidates, min_score)?
-            }
+            SearchMode::Ann { ef } => self.ann_in_view(
+                snap,
+                space,
+                query,
+                k,
+                ef,
+                candidates,
+                min_score,
+                GraphWalk::Usearch,
+            )?,
+            SearchMode::FilteredAnn { ef } => self.ann_in_view(
+                snap,
+                space,
+                query,
+                k,
+                ef,
+                candidates,
+                min_score,
+                GraphWalk::Filtered,
+            )?,
         };
         Ok(SearchOutcome { hits, path })
     }

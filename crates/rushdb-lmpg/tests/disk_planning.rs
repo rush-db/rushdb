@@ -171,7 +171,8 @@ fn malformed_durable_allocator_rejects_planning_without_allocating_duplicate_ids
         .unwrap();
     let error = lmpg.create_record("User", None, vec![]).unwrap_err();
     assert!(error.to_string().contains("invalid u64 metadata"));
-    assert_eq!(store.committed_version(), 1);
+    // The refused plan's aborted outcome is the only commit after the first.
+    assert_eq!(store.committed_version(), 2);
     let view = store.read_view().unwrap();
     let mut scan = view
         .scan(

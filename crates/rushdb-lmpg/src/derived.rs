@@ -6,8 +6,10 @@
 //! counters, array markers — is derived from them by [`LmpgDeriver`]: one
 //! deterministic function that turns a commit's base ops plus the state before
 //! it into materialized derived rows. Storage applies those rows in the same
-//! backend batch and at the same commit index as the base, never logs them,
-//! and never puts them in a conflict set. Publication, command replay and WAL
+//! backend batch and at the same commit index as the base and never logs
+//! them. Two commits writing the same derived row never conflict; the rows'
+//! keys join the conflict window only so a transaction that read through
+//! them is validated. Publication, command replay and WAL
 //! replay (crash recovery, PITR, replicas) all call this one function, so every
 //! node derives identical rows from the same base log.
 //!
@@ -16,7 +18,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rushdb_storage::{DeriveRead, Deriver, Op, StorageError};
+use rushdb_storage::{DeriveRead, Deriver, Op, Prepared, StorageError};
 use rushdb_types::ids::{OwnerKind, TenantId};
 use rushdb_types::keys::{self as k, TENANT_PREFIX_LEN};
 use rushdb_types::occurrence::{decode_occ_value, OccurrenceValue, RelationshipHeader};
@@ -406,18 +408,13 @@ fn rows_by_pid(rows: Vec<(Vec<u8>, Vec<u8>)>) -> Result<PidRows, StorageError> {
     Ok(grouped)
 }
 
-impl Deriver for LmpgDeriver {
-    fn derive(
-        &self,
-        _ci: u64,
-        ops: &[Op],
-        before: &dyn DeriveRead,
-    ) -> Result<Vec<Op>, StorageError> {
-        // Purge is a destructive tenant wipe that also erases the derived rows
-        // themselves; it derives nothing.
-        if ops.iter().any(|op| matches!(op, Op::Purge(_))) {
-            return Ok(Vec::new());
-        }
+impl LmpgDeriver {
+    /// Every change one commit makes to the derived rows, with counters and
+    /// dictionary refcounts as deltas: what [`materialize`] turns into final
+    /// rows. It reads the commit's own owners' rows, its index entries and a
+    /// re-derived label, never the shared counters and dictionary values
+    /// themselves, so it can run ahead of publication (W3).
+    fn changes(ops: &[Op], before: &dyn DeriveRead) -> Result<Changes, StorageError> {
         let after = After::new(ops, before);
         let mut changes = Changes::default();
         let touched = scan_base_ops(&after, before, &mut changes)?;
@@ -460,11 +457,67 @@ impl Deriver for LmpgDeriver {
                 }
             }
         }
-        materialize(changes, before)
+        Ok(changes)
+    }
+}
+
+/// Whether a commit derives nothing (a purge is a destructive tenant wipe
+/// that also erases the derived rows themselves).
+fn purges(ops: &[Op]) -> bool {
+    ops.iter().any(|op| matches!(op, Op::Purge(_)))
+}
+
+impl Deriver for LmpgDeriver {
+    fn derive(
+        &self,
+        _ci: u64,
+        ops: &[Op],
+        before: &dyn DeriveRead,
+    ) -> Result<Vec<Op>, StorageError> {
+        if purges(ops) {
+            return Ok(Vec::new());
+        }
+        materialize(Self::changes(ops, before)?, before)
+    }
+
+    fn prepare(
+        &self,
+        _ci: u64,
+        ops: &[Op],
+        before: &dyn DeriveRead,
+    ) -> Result<Option<Prepared>, StorageError> {
+        // A re-derive reads a whole label, which nearly every concurrent
+        // commit of the tenant writes: it derives at publication.
+        let rederives = ops.iter().any(|op| match op {
+            Op::Del(key) => k::parse_rederive_key(key).is_some(),
+            _ => false,
+        });
+        if purges(ops) || rederives {
+            return Ok(None);
+        }
+        Ok(Some(Box::new(Self::changes(ops, before)?)))
+    }
+
+    fn finish(
+        &self,
+        prepared: Prepared,
+        ci: u64,
+        ops: &[Op],
+        before: &dyn DeriveRead,
+    ) -> Result<Vec<Op>, StorageError> {
+        match prepared.downcast::<Changes>() {
+            Ok(changes) => materialize(*changes, before),
+            Err(_) => self.derive(ci, ops, before),
+        }
     }
 
     fn is_derived_key(&self, key: &[u8]) -> bool {
         k::parse_tenant(key).is_some() && is_derived_family(key.get(TENANT_PREFIX_LEN).copied())
+    }
+
+    /// A tenant's derived rows come from its own records and rows only.
+    fn derive_scope<'k>(&self, key: &'k [u8]) -> Option<&'k [u8]> {
+        k::parse_tenant(key).map(|_| &key[..TENANT_PREFIX_LEN])
     }
 
     fn prefix_reaches_derived(&self, prefix: &[u8]) -> bool {

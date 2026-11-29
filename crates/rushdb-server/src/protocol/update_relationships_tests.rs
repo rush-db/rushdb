@@ -318,7 +318,12 @@ fn a_denied_relationship_type_is_unauthorized_and_writes_nothing() {
     )
     .unwrap_err();
     assert_eq!(link_denied.code, ErrorCode::Unauthorized, "{link_denied:?}");
-    assert_eq!(lmpg.store.committed_version(), before, "nothing committed");
+    // Two aborted outcomes, each a commit of its own; no data.
+    assert_eq!(
+        lmpg.store.committed_version(),
+        before + 2,
+        "nothing but the aborted outcomes committed"
+    );
 }
 
 /// A graph-language `SET` on a relationship stages through the same batch

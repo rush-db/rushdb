@@ -25,7 +25,21 @@ use std::io;
 const WAL_MAGIC: [u8; 8] = *b"RDBWAL01";
 
 /// Current logical WAL framing format version.
-pub const WAL_FORMAT_VERSION: u32 = 2;
+///
+/// v3 (3.0.16): a record's command is a journal ([`crate::wal_journal`])
+/// that leaves out each vector its op-set already stores. A v3 binary still
+/// reads v2 records and segments; earlier binaries refuse v3.
+pub const WAL_FORMAT_VERSION: u32 = 3;
+
+/// The oldest framing version this build reads: its command is the plain
+/// encoded `CommitBatch`.
+pub const WAL_OLDEST_READ_VERSION: u32 = 2;
+
+/// Whether this build reads framing `version`.
+#[must_use]
+pub fn wal_version_readable(version: u32) -> bool {
+    (WAL_OLDEST_READ_VERSION..=WAL_FORMAT_VERSION).contains(&version)
+}
 
 /// Header size: magic(8) + version(4) + `shard_id(4)` + lsn(8) + length(4) + crc(4).
 const WAL_HEADER_LEN: usize = 8 + 4 + 4 + 8 + 4 + 4;
@@ -33,6 +47,8 @@ const WAL_HEADER_LEN: usize = 8 + 4 + 4 + 8 + 4 + 4;
 /// A decoded logical WAL record header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WalHeader {
+    /// Framing version the record was written with.
+    pub version: u32,
     /// Physical shard that produced the record.
     pub shard_id: u32,
     /// Log sequence number (commit index) of the record.
@@ -115,7 +131,7 @@ pub fn decode_wal_record(raw: &[u8]) -> Result<(WalHeader, &[u8]), WalDecodeErro
         return Err(WalDecodeError::BadMagic);
     }
     let version = u32::from_le_bytes(raw[8..12].try_into().expect("slice"));
-    if version != WAL_FORMAT_VERSION {
+    if !wal_version_readable(version) {
         return Err(WalDecodeError::UnsupportedVersion(version));
     }
     let shard_id = u32::from_le_bytes(raw[12..16].try_into().expect("slice"));
@@ -141,6 +157,7 @@ pub fn decode_wal_record(raw: &[u8]) -> Result<(WalHeader, &[u8]), WalDecodeErro
     }
     Ok((
         WalHeader {
+            version,
             shard_id,
             lsn,
             payload_len,
@@ -401,8 +418,7 @@ pub fn decode_ops_record(raw: &[u8]) -> Result<(WalHeader, Vec<Op>, Option<Commi
                 return Err("truncated combined WAL record op-set".into());
             }
             let ops = decode_op_set(&rest[4..4 + op_set_len])?;
-            let batch: CommitBatch = rushdb_types::command_codec::decode(&rest[4 + op_set_len..])
-                .map_err(|e| format!("invalid commit batch: {e}"))?;
+            let batch = crate::wal_journal::decode(header.version, &rest[4 + op_set_len..], &ops)?;
             Ok((header, ops, Some(batch)))
         }
         other => Err(format!("unknown WAL record kind {other}")),
@@ -558,10 +574,11 @@ pub fn decode_logical_body(
     let batch = if command_bytes.is_empty() {
         None
     } else {
-        Some(
-            rushdb_types::command_codec::decode(command_bytes)
-                .map_err(|e| format!("invalid commit batch: {e}"))?,
-        )
+        Some(crate::wal_journal::decode(
+            header.version,
+            command_bytes,
+            &ops,
+        )?)
     };
     Ok((header, ops, batch))
 }
@@ -950,7 +967,7 @@ pub fn read_snapshot_manifest<R: io::Read>(reader: &mut R) -> io::Result<Snapsho
             ),
         ));
     }
-    if manifest.format_version != WAL_FORMAT_VERSION {
+    if !wal_version_readable(manifest.format_version) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
@@ -1087,7 +1104,7 @@ pub fn read_wal_segment<R: io::Read>(
             "bad segment magic",
         ));
     }
-    if manifest.format_version != WAL_FORMAT_VERSION {
+    if !wal_version_readable(manifest.format_version) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "unsupported segment version",
@@ -1175,7 +1192,7 @@ mod tests {
             Op::Del(b"k3".to_vec()),
             Op::Purge(b"k4".to_vec()),
         ];
-        let command = rushdb_types::command_codec::encode(&sample_batch());
+        let command = crate::wal_journal::encode(&sample_batch(), &ops);
         for payload in [None, Some(command.as_slice())] {
             let record = encode_ops_record(3, 9, &ops, payload);
             // One exactly-sized allocation: nothing was re-encoded or grown.
@@ -1215,7 +1232,7 @@ mod tests {
             Op::Del(b"k2".to_vec()),
         ];
         let batch = sample_batch();
-        let command_payload = rushdb_types::command_codec::encode(&batch);
+        let command_payload = crate::wal_journal::encode(&batch, &ops);
         let plain = encode_ops_record(1, 5, &ops, Some(&command_payload));
         let chained =
             encode_chained_ops_record(1, 5, &ops, Some(&command_payload), 64 * 1024 * 1024);
@@ -1233,7 +1250,7 @@ mod tests {
             .map(|i| Op::Put(format!("key-{i}").into_bytes(), big_value(i, 1024)))
             .collect();
         let batch = sample_batch();
-        let command_payload = rushdb_types::command_codec::encode(&batch);
+        let command_payload = crate::wal_journal::encode(&batch, &ops);
         let max_record_bytes = 2048;
         let records =
             encode_chained_ops_record(7, 42, &ops, Some(&command_payload), max_record_bytes);
@@ -1431,7 +1448,7 @@ mod tests {
     fn op_set_with_command_round_trips_both() {
         let ops = vec![Op::Put(b"key".to_vec(), b"value".to_vec())];
         let batch = sample_batch();
-        let command_payload = rushdb_types::command_codec::encode(&batch);
+        let command_payload = crate::wal_journal::encode(&batch, &ops);
         let raw = encode_ops_record(2, 11, &ops, Some(&command_payload));
         let (header, decoded_ops, decoded_batch) = decode_ops_record(&raw).unwrap();
         assert_eq!(header.shard_id, 2);
@@ -1485,7 +1502,7 @@ mod tests {
     #[test]
     fn wal_segment_round_trip_and_manifest() {
         let batch = sample_batch();
-        let command_payload = rushdb_types::command_codec::encode(&batch);
+        let command_payload = crate::wal_journal::encode(&batch, &[]);
         let records: Vec<(u64, Vec<u8>)> = vec![
             (10, encode_ops_record(0, 10, &[], Some(&command_payload))),
             (11, encode_ops_record(0, 11, &[], Some(&command_payload))),

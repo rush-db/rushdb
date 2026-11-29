@@ -30,6 +30,12 @@ curl -s http://127.0.0.1:3000/ready
 | `free disk below threshold` | Free space below `disk-space-threshold-percent`. Writes get `unavailable` (HTTP 503). | Free disk space. |
 | `vector indexes are still warming` | Only with `--require-index-warmup`. | Wait. |
 
+A failing history GC or WAL archiver does not make the node unready: the
+node still serves and persists writes, and taking it out of a load balancer
+would not fix either job. Both retry once a period and report through
+`rushdb_job_failing_seconds{job}` and their log lines; alert on those (see
+[What to alert on](#what-to-alert-on)).
+
 Use `/health` for liveness probes (restarting a node that is busy recovering
 does not help) and `/ready` for load-balancer membership.
 
@@ -76,6 +82,7 @@ a subset.
 | Memory | `rushdb_allocator_resident_bytes`, `rushdb_budget_used_bytes{pool="managed"} / rushdb_budget_limit_bytes{pool="managed"}` | Approaching the host or container limit; managed budget exhaustion. |
 | Disk | `rushdb_storage_file_bytes`, `rushdb_wal_retained_bytes` | Growth; WAL held by a lagging consumer. |
 | Retention | `rushdb_retention_consumers`, `rushdb_retention_protected_floor`, `rushdb_retention_oldest_reader_commit` | A consumer or reader pinning history. |
+| Jobs | `rushdb_job_failing_seconds{job}`, `rushdb_job_consecutive_failures{job}` | A background job (GC, WAL archiver, compaction) failing; it does not affect `/ready`. |
 | Maintenance | `rushdb_gc_tick_seconds`, `rushdb_maintenance_step_seconds{step}`, `rushdb_storage_compactions_total` | Maintenance falling behind; a long tick's `step` names what held the writer (a slow `checkpoint` is a slow fsync). |
 | Writer | `rushdb_writer_hold_seconds{holder}` | Long writer holds delay materialization, and commits once the not-yet-materialized commits reach their bound; `holder` names the work (`materialize`, `history_gc`, `checkpoint`, `pause`). |
 | Search | `rushdb_text_pending`, `rushdb_ann_exact_fallbacks_total`, `rushdb_vector_searches_total{path,reason}` | Text index backlog; vector cache too small; vector searches answered exactly instead of by the ANN index. |
@@ -96,11 +103,10 @@ verbosity with `RUST_LOG`; the default is
 | `storage compaction complete` | info | Idle compaction ran; `before_bytes`, `after_bytes`. |
 | `compaction deferred` | info | Compaction could not run this time; retried next interval. |
 | `resident memory over watchdog limit; reclaiming` | warn | RSS above `--rss-max`. |
-| `WAL archiving failed` | warn | The archiver could not write a segment. |
+| `background job step failed; retrying` | error | A background job step failed and will be retried. Fields: `job` (for example `history-gc`, `wal-archiver`), `failures` (in a row), `failing_s` (seconds since the job last succeeded), `error` (`WAL archiving failed: ...`, `incremental GC tick failed: ...`). Logged on the first failure of a run, then every tenth. |
 | `WAL archive fell behind the retention cap` | error | The archive now has a gap; take a new base backup. |
 | `WAL archive byte cap removed segments inside the retention window` | warn | The PITR window shrank. |
 | `durability checkpoint failed` | warn | A periodic checkpoint failed. |
-| `incremental GC tick failed` | warn | A maintenance tick failed. |
 | `suppressing internal execution error detail` | warn / error | A client got `internal execution error`; this line has the real cause. |
 | `replication follower: ...` | warn / error | Follower progress problems; see [Replication](replication.md#monitoring-replication). |
 | `shutdown signal received; closing the store cleanly` | info | `SIGTERM`/`SIGINT` received. |
@@ -121,6 +127,8 @@ verbosity with `RUST_LOG`; the default is
 | Memory | `rushdb_allocator_resident_bytes` > 85% of the service's memory limit | warn |
 | WAL growth | `rushdb_wal_retained_bytes` > 75% of `tx-log-retention-bytes` | warn |
 | Archive gap | log `WAL archive fell behind the retention cap` | page |
+| WAL archiver failing | `rushdb_job_failing_seconds{job="wal-archiver"} > 900` | page: the PITR window is no longer advancing |
+| History GC failing | `rushdb_job_failing_seconds{job="history-gc"} > 1800` | warn: history and WAL are not reclaimed, so disk use grows |
 | Replica lag | leader `rushdb_commits_total` − follower `rushdb_commits_total` above your tolerance | warn |
 | Slow requests | rate of `slow protocol call` log lines, or p99 latency above target | warn |
 | Commit latency | p99 `rushdb_commit_latency_seconds` > 0.5 s | warn |

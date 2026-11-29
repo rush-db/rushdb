@@ -76,7 +76,9 @@ fn reopen_clears_process_local_poison_without_losing_durable_state() {
     {
         let store = Store::open(&path).unwrap();
         store
-            .persist_ops_local(&[Op::Put(b"key".to_vec(), b"value".to_vec())], 0)
+            .primary_backend()
+            .unwrap()
+            .apply(&[Op::Put(b"key".to_vec(), b"value".to_vec())], 0)
             .unwrap();
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _guard = store.admission_lock.lock().unwrap();
@@ -390,7 +392,9 @@ fn idle_compaction_retries_past_a_transient_unpinned_reader() {
     let path = crate::TempPath::store("compact-retry");
     let store = Store::open(&path).unwrap();
     store
-        .persist_ops_local(&[Op::Put(b"key".to_vec(), vec![7; 4096])], 0)
+        .primary_backend()
+        .unwrap()
+        .apply(&[Op::Put(b"key".to_vec(), vec![7; 4096])], 0)
         .unwrap();
     let backend = store.primary_backend().unwrap();
     let view = backend.read_view().unwrap();
@@ -420,7 +424,9 @@ fn idle_compaction_retries_past_a_transient_pinned_view() {
     let path = crate::TempPath::store("compact-pinned");
     let store = Arc::new(Store::open(&path).unwrap());
     store
-        .persist_ops_local(&[Op::Put(b"key".to_vec(), vec![7; 4096])], 0)
+        .primary_backend()
+        .unwrap()
+        .apply(&[Op::Put(b"key".to_vec(), vec![7; 4096])], 0)
         .unwrap();
     let view = store.read_view().unwrap();
     let reader = std::thread::spawn(move || {
@@ -449,7 +455,9 @@ fn idle_compaction_measures_growth_from_the_file_as_opened() {
     {
         let store = Store::open(&path).unwrap();
         store
-            .persist_ops_local(&[Op::Put(b"key".to_vec(), vec![7; 64 * 1024])], 0)
+            .primary_backend()
+            .unwrap()
+            .apply(&[Op::Put(b"key".to_vec(), vec![7; 64 * 1024])], 0)
             .unwrap();
         store.checkpoint().unwrap();
     }
@@ -467,7 +475,7 @@ fn idle_compaction_measures_growth_from_the_file_as_opened() {
     let grown: Vec<Op> = (0..64u32)
         .map(|index| Op::Put(index.to_be_bytes().to_vec(), vec![1; 64 * 1024]))
         .collect();
-    store.persist_ops_local(&grown, 0).unwrap();
+    store.primary_backend().unwrap().apply(&grown, 0).unwrap();
     assert!(matches!(
         store
             .compact_if_needed(std::time::Duration::ZERO, 150, None)

@@ -64,9 +64,28 @@ rule: an entry is used only while nothing it reflects has been written since
 it was made. `resident-caches: off` keeps none of them and gives the same
 results ([resident state](resident-state.md)).
 
+### Who gives way when the root is full
+
+Every pool belongs to one of three classes:
+
+| Class | Pools | When the root is full |
+|---|---|---|
+| `commit` | page cache, transaction staging, the commit gap and conflict window | evicts retained entries first |
+| `request` | query phases and their reserved tokens | evicts retained entries first |
+| `retained` | logical, vector, graph and column caches | refused (the entry is not cached) |
+
+A commit or a request that fits its own pool but not the root evicts cached
+entries, least recently used first across every cache, before it is refused.
+A cache in use at that moment is skipped rather than waited for, and nothing
+is evicted for a reservation that would not fit even with every cache empty.
+Retained caches still leave `managed-limit / 16` of the root free, and
+caches never evict each other. Evicted vector indexes keep their files: the
+next search reopens them.
+
 Configuration is validated before anything is opened: `storage-cache` must
-be at least 64 KiB, and `storage-cache` plus `transaction-pool` must fit
-inside `managed-limit` with room to spare. If you declare a
+be at least 64 KiB, and `storage-cache` plus `transaction-pool` plus the
+reserved request tokens (4 × 8 MiB) must fit inside `managed-limit` with
+room to spare. If you declare a
 `deployment-limit` (your container's memory), `managed-limit` plus
 `memory-headroom` (default 128 MiB) must fit inside it.
 
@@ -74,8 +93,11 @@ The `sql`, `graph` and `vector` children exist so each adapter's
 use is observable on its own; they share their parent's capacity rather
 than partitioning it. Usage is exported as `rushdb_budget_used_bytes`,
 `rushdb_budget_peak_bytes`, and `rushdb_budget_limit_bytes` with a `pool`
-label (`managed`, `transaction`, `vector`, `sql`, `graph`). Text indexes are
-not charged to a pool.
+label (`managed`, `transaction`, `vector`, `sql`, `graph`), and by class as
+`rushdb_budget_class_bytes` (`kind` `used` or `peak`),
+`rushdb_budget_class_refused_total` and
+`rushdb_budget_class_evicted_bytes_total`. Text indexes are not charged to a
+pool.
 
 ### What the phase pool means for concurrency
 
