@@ -1,0 +1,44 @@
+name: Docker Hub description
+
+# Pushes docker/DOCKERHUB.md to the rushdb/rushdb repository on Docker Hub.
+# publish.yml calls it after the image is published; run it by hand to update
+# the description without a release. The "an exact release" tag line is set
+# from the release tag (default: the latest published release).
+on:
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: false
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag for the version line (default: latest release)"
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  description:
+    runs-on: ubuntu-24.04
+    if: vars.DOCKER_HUB_USERNAME != ''
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set the version line
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          tag="${TAG:-$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)}"
+          version="${tag#v}"
+          sed -E "s/\`[0-9]+\.[0-9]+\.[0-9]+\`: an exact release/\`${version}\`: an exact release/" \
+            docker/DOCKERHUB.md > "$RUNNER_TEMP/DOCKERHUB.md"
+          grep -q "\`${version}\`: an exact release" "$RUNNER_TEMP/DOCKERHUB.md"
+      - uses: peter-evans/dockerhub-description@1b9a80c056b620d92cedb9d9b5a223409c68ddfa # v5.0.0
+        with:
+          username: ${{ vars.DOCKER_HUB_USERNAME }}
+          password: ${{ secrets.DOCKER_HUB_PASSWORD }}
+          repository: rushdb/rushdb
+          short-description: "The database for AI: graph, vector and analytics on the same records. SQL, Cypher, HTTP, MCP."
+          readme-filepath: ${{ runner.temp }}/DOCKERHUB.md

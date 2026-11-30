@@ -112,6 +112,15 @@ jobs:
             cosign sign --yes "$image@$DIGEST"
           done
 
+  # The Docker Hub page follows the release: docker/DOCKERHUB.md, with the
+  # tag line set to this release.
+  dockerhub-description:
+    needs: image
+    uses: ./.github/workflows/dockerhub-description.yml
+    with:
+      tag: ${{ github.event.release.tag_name || inputs.tag }}
+    secrets: inherit
+
   # The chart is versioned with the engine: version and appVersion come from
   # the tag, so `helm install` pulls the image of the same release.
   chart:
