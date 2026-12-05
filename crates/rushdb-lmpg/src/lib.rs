@@ -37,6 +37,10 @@ pub mod plan;
 /// Read-only accessors over committed LMPG state.
 pub mod reader;
 
+/// Label-scoped property rename and removal.
+pub mod label_schema;
+/// Required properties with defaults (label-scoped `NOT NULL`).
+pub mod required;
 /// Integrity checks that report LMPG invariant violations in a snapshot:
 /// the tests' oracle, compiled with the `test-support` feature only.
 #[cfg(feature = "test-support")]
@@ -391,6 +395,8 @@ impl Lmpg {
                 label: label_owned.clone(),
             });
 
+            let fields = required::with_defaults(pl.txn, tenant, label, fields)
+                .map_err(|e| e.to_string())?;
             for (name, change) in fields {
                 plan_field_write(&mut pl, OwnerKind::Record, ordinal, &name, &change)
                     .map_err(|e| e.to_string())?;
@@ -1078,6 +1084,11 @@ fn sort_rank(m: &Mutation) -> (u8, u64) {
         | Mutation::IndexDrop { .. }
         | Mutation::IndexApplied { .. } => (8, 9),
         Mutation::RecordAbortedOutcome { .. } | Mutation::SweepReceipts { .. } => (8, 12),
+        // After the definitions it may name, before any occurrence: a
+        // unique index then checks the renamed values under its new property.
+        Mutation::RetargetIndex { .. } => (2, u64::MAX),
+        Mutation::DropRequired { .. } => (8, 13),
+        Mutation::DeclareRequired { .. } => (8, 14),
     }
 }
 
@@ -1243,6 +1254,10 @@ pub enum BatchOp {
         /// Field writes applied to the new relationship.
         fields: Vec<(String, FieldChange)>,
     },
+    /// A label schema change committed with the batch's record writes:
+    /// [`Mutation::RetargetIndex`], [`Mutation::DeclareRequired`] or
+    /// [`Mutation::DropRequired`] (any other mutation is refused).
+    LabelSchema(Mutation),
     /// Create an edge by stable public record IDs. Unlike `CreateRelationship`,
     /// endpoints may be records created earlier in the same atomic batch.
     CreateRelationshipById {
@@ -1337,6 +1352,20 @@ impl Lmpg {
             None,
             Some((expected_commit_index, Some(reads))),
         )
+    }
+
+    /// Run `work` with this tenant's commits held: no other write to the
+    /// tenant commits until it returns, and a read view `work` opens sees
+    /// every earlier commit. A statement planned and committed inside cannot
+    /// lose to a concurrent write (see
+    /// [`rushdb_storage::Store::with_tenant_commits_held`]).
+    ///
+    /// # Errors
+    /// Returns [`LmpgError::Conflict`] if the store is fenced.
+    pub fn with_writes_held<R>(&self, work: impl FnOnce() -> R) -> Result<R, LmpgError> {
+        self.store
+            .with_tenant_commits_held(&self.tenant, work)
+            .map_err(|e| LmpgError::Conflict(e.to_string()))
     }
 
     /// Run a batch under a caller-chosen commit key so retries discover the
@@ -1487,6 +1516,7 @@ impl Lmpg {
             let mut created_records: Vec<RecordRef> = Vec::new();
             let mut created_relationships: Vec<RelationshipRef> = Vec::new();
             let mut created_record_ordinals = HashMap::<[u8; 16], u64>::new();
+            let mut checked_endpoints = std::collections::HashSet::<u64>::new();
 
             for op in ops {
                 match op {
@@ -1502,6 +1532,8 @@ impl Lmpg {
                         ));
                         let ordinal = pl
                             .next_owner(OwnerKind::Record)
+                            .map_err(|e| e.to_string())?;
+                        let fields = required::with_defaults(pl.txn, tenant, &label, fields)
                             .map_err(|e| e.to_string())?;
                         pl.mutations.push(Mutation::CreateRecordHeader {
                             record_id: rid,
@@ -1620,12 +1652,17 @@ impl Lmpg {
                         fields,
                     } => {
                         authorize_rel(&rel_type)?;
-                        pl.push_precondition(Precondition::exists(
-                            rushdb_types::keys::record_id_key(tenant, &source.record_id),
-                        ));
-                        pl.push_precondition(Precondition::exists(
-                            rushdb_types::keys::record_id_key(tenant, &target.record_id),
-                        ));
+                        // Each endpoint's header at the given ordinal still
+                        // exists (ordinals are never reused, so a record
+                        // deleted and created again under its id fails
+                        // too), checked once per endpoint and batch.
+                        for endpoint in [source.ordinal, target.ordinal] {
+                            if checked_endpoints.insert(endpoint) {
+                                pl.push_precondition(Precondition::exists(
+                                    rushdb_types::keys::record_hdr_key(tenant, endpoint),
+                                ));
+                            }
+                        }
                         let rid = *Uuid::now_v7().as_bytes();
                         let ordinal = pl
                             .next_owner(OwnerKind::Relationship)
@@ -1711,6 +1748,14 @@ impl Lmpg {
                             ordinal,
                         });
                     }
+                    BatchOp::LabelSchema(mutation) => match mutation {
+                        Mutation::RetargetIndex { .. }
+                        | Mutation::DeclareRequired { .. }
+                        | Mutation::DropRequired { .. } => pl.mutations.push(mutation),
+                        other => {
+                            return Err(format!("not a label schema change: {other:?}"));
+                        }
+                    },
                 }
             }
 

@@ -5,11 +5,8 @@
 use std::sync::Arc;
 
 use rushdb_lmpg::plan::FieldChange;
-use rushdb_lmpg::{BatchOp, BatchTx, Lmpg};
-use rushdb_sql::{
-    execute_sql, execute_sql_mutation, execute_sql_mutation_in_view_with_budget, SqlError,
-    MAX_SCAN_ROWS,
-};
+use rushdb_lmpg::{BatchOp, BatchTx, Lmpg, RequestLimits};
+use rushdb_sql::{execute_sql, execute_sql_mutation, SqlError, MAX_SCAN_ROWS};
 use rushdb_storage::Store;
 use rushdb_types::ids::TenantId;
 use serde_json::json;
@@ -125,28 +122,38 @@ fn dml_on_a_label_past_the_old_ceiling() {
 }
 
 #[test]
-fn dml_write_set_is_charged_to_the_request_budget() {
-    let lmpg = Lmpg::new(Arc::new(Store::new_in_memory()), TenantId::single());
+fn dml_write_set_is_charged_to_query_memory_max() {
+    let lmpg = Lmpg::new(Arc::new(Store::new_in_memory()), TenantId::single()).with_request_limits(
+        RequestLimits {
+            query_memory_max_bytes: Some(2_000),
+            ..RequestLimits::default()
+        },
+    );
     for i in 0..100 {
         lmpg.create_record("T", None, vec![("n".into(), FieldChange::Set(json!(i)))])
             .unwrap();
     }
     let version = lmpg.store.committed_version();
-    let snapshot = Arc::new(lmpg.store.read_view().unwrap());
-    let error = execute_sql_mutation_in_view_with_budget(
-        &lmpg,
-        snapshot,
-        "UPDATE t SET n = n + 1",
-        None,
-        Some(2_000),
-        None,
-    )
-    .expect_err("100 planned writes exceed 2,000 bytes");
-    assert!(
-        matches!(error, SqlError::ResultTooLarge(2_000)),
-        "{error:?}"
-    );
+    let error = execute_sql_mutation(&lmpg, "UPDATE t SET n = n + 1", None)
+        .expect_err("100 planned writes exceed 2,000 bytes");
+    assert!(matches!(error, SqlError::MemoryLimit(2_000)), "{error:?}");
     assert_eq!(lmpg.store.committed_version(), version);
+}
+
+#[test]
+fn dml_answers_with_the_affected_count_only() {
+    // Every row of the label past the old ceiling is updated; the answer
+    // stays one row, whatever the number of rows touched.
+    let lmpg = engine();
+    let result = execute_sql_mutation(&lmpg, "UPDATE big SET n = CAST(n AS VARCHAR)", None)
+        .expect("a label-wide UPDATE commits");
+    assert_eq!(result.affected, RECORDS as u64);
+    assert_eq!(result.rows.len(), 1);
+    assert_eq!(result.rows[0]["count"], json!(RECORDS));
+    assert_eq!(
+        count(&lmpg, "SELECT COUNT(*) AS c FROM big WHERE n = '7'"),
+        RECORDS as u64 / 10
+    );
 }
 
 #[test]

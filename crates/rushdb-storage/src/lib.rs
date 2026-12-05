@@ -21,6 +21,7 @@ pub use dependency_set::{DependencyIndex, DependencySet};
 pub use transaction_view::Txn;
 use transaction_view::TxnBase;
 mod commit;
+mod held_lane;
 pub use commit::SERIALIZABLE_CONFLICT;
 mod copy_on_write;
 pub use copy_on_write::CopyOnWrite;
@@ -85,6 +86,8 @@ pub use read_view::{
 mod derive_tests;
 #[cfg(test)]
 mod gap_tests;
+#[cfg(test)]
+mod held_lane_tests;
 #[cfg(test)]
 mod kill_point;
 #[cfg(test)]

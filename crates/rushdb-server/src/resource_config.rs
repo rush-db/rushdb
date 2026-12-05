@@ -183,6 +183,11 @@ pub struct ResourceConfig {
     /// little write latency for higher bulk throughput.
     #[arg(long, env = "RUSHDB_MAX_GROUP_DELAY_MS", default_value_t = 0)]
     pub max_group_delay_ms: u64,
+    /// Longest a write waits while another statement holds its tenant's
+    /// commits (a SQL or MongoDB statement re-run after a write conflict)
+    /// before it fails with a retryable `resource_exhausted`. 0 = no limit.
+    #[arg(long, env = "RUSHDB_HELD_COMMITS_WAIT_MS", default_value_t = 10_000)]
+    pub held_commits_wait_ms: u64,
     /// Bytes reserved for byte-accounted logical caches (decoded records,
     /// adjacency, property dictionary), charged to the shared budget tree.
     /// 0 disables them. Default 128 MiB.
@@ -544,6 +549,7 @@ impl Default for ResourceConfig {
             max_group_count: 0,
             max_group_bytes: 0,
             max_group_delay_ms: 0,
+            held_commits_wait_ms: storage.held_commits_wait_ms,
             logical_cache_bytes: ByteSize(128 * 1024 * 1024),
             vector_cache_bytes: ByteSize(storage.vector_cache_bytes),
             graph_cache_bytes: ByteSize(storage.graph_cache_bytes),
@@ -638,6 +644,7 @@ impl ResourceConfig {
             max_group_count: self.max_group_count,
             max_group_bytes: self.max_group_bytes,
             max_group_delay_ms: self.max_group_delay_ms,
+            held_commits_wait_ms: self.held_commits_wait_ms,
             logical_cache_bytes: self.logical_cache_bytes.0,
             vector_cache_bytes: self.vector_cache_bytes.0,
             graph_cache_bytes: self.graph_cache_bytes.0,

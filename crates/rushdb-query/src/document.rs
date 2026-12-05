@@ -761,6 +761,9 @@ pub fn parse_select(
                 match op.as_str() {
                     "$count" => {
                         let field = select_field(target)?;
+                        if distinct_modifier(ops)? && field != "*" {
+                            req.distinct_counts.insert(out.clone());
+                        }
                         req.counts.push((out.clone(), field));
                     }
                     "$sum" => {
@@ -832,7 +835,7 @@ pub fn parse_select(
                     "$collect" => {
                         req.collects.push(parse_collect(&out, target, aliases)?);
                     }
-                    "$precision" => {}
+                    "$precision" | "$distinct" => {}
                     other => {
                         return Err(QueryDocumentError::Unsupported(format!(
                             "select operator `{other}`"
@@ -846,6 +849,21 @@ pub fn parse_select(
         }
     }
     Ok(req)
+}
+
+/// The `$distinct` modifier of a `$count` (absent: `false`). Counting the
+/// roots (`"*"`) is already distinct.
+fn distinct_modifier(ops: &serde_json::Map<String, Json>) -> Result<bool, QueryDocumentError> {
+    match ops.get("$distinct") {
+        None => Ok(false),
+        Some(Json::Bool(distinct)) if ops.contains_key("$count") => Ok(*distinct),
+        Some(Json::Bool(_)) => Err(QueryDocumentError::Parse(
+            "`$distinct` modifies a `$count`".into(),
+        )),
+        Some(_) => Err(QueryDocumentError::Parse(
+            "`$distinct` must be true or false".into(),
+        )),
+    }
 }
 
 /// Lower post-aggregation arithmetic. Inline aggregate operands are assigned
@@ -943,7 +961,11 @@ fn lower_derived_operand(
             req.avg_precision.insert(alias.clone(), precision);
         }
     } else if let Some(target) = ops.get("$count") {
-        req.counts.push((alias.clone(), select_field(target)?));
+        let field = select_field(target)?;
+        if distinct_modifier(ops)? && field != "*" {
+            req.distinct_counts.insert(alias.clone());
+        }
+        req.counts.push((alias.clone(), field));
     } else if let Some(target) = ops.get("$min") {
         req.mins.push((alias.clone(), select_field(target)?));
     } else if let Some(target) = ops.get("$max") {

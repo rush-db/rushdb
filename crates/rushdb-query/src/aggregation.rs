@@ -5,7 +5,7 @@ use super::{
     related_specs_from_where, working_set_budget, AggregateRequest, Arc, Budget, Cap, GroupBucket,
     Json, Lmpg, Map, OutputExpr, PointFields, QueryError, QuerySnapshot, SearchRequest,
 };
-use crate::aggregate_catalog::dictionary_grouped_count;
+use crate::aggregate_catalog::{dictionary_distinct_count, dictionary_grouped_count};
 use crate::aggregate_rows::{row_bytes, Partial, RowCtx, RowPlan};
 use crate::aggregate_scan::{self, Mode, Rows, Scan};
 use crate::page::serialized_bytes;
@@ -132,7 +132,13 @@ fn aggregate_budgeted(
     }
     // Grouped counts over one property: the value dictionary holds the
     // exact owner count per value, so no record is read.
-    if let Some(buckets) = dictionary_grouped_count(lmpg, req, &snap, is_cancelled)? {
+    // Distinct counts of unfiltered properties: the number of dictionary
+    // entries, so no record is read either.
+    let dictionary = match dictionary_grouped_count(lmpg, req, &snap, is_cancelled)? {
+        Some(buckets) => Some(buckets),
+        None => dictionary_distinct_count(lmpg, req, &snap, is_cancelled)?,
+    };
+    if let Some(buckets) = dictionary {
         Budget::WorkingSet.check(
             budget,
             buckets.iter().fold(0usize, |sum, b| {

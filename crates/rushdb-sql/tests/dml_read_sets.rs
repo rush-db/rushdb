@@ -7,8 +7,7 @@ use std::sync::Arc;
 
 use rushdb_lmpg::{FieldChange, Lmpg};
 use rushdb_sql::{
-    execute_sql, execute_sql_mutation, execute_sql_mutation_in_view_with_budget, SqlError,
-    SqlMutationResult,
+    execute_sql, execute_sql_mutation, execute_sql_mutation_in_view, SqlError, SqlMutationResult,
 };
 use rushdb_storage::{ReadView, Store};
 use rushdb_types::ids::TenantId;
@@ -70,7 +69,7 @@ fn pinned(graph: &Lmpg) -> Arc<ReadView> {
 }
 
 fn at(graph: &Lmpg, view: &Arc<ReadView>, sql: &str) -> Result<SqlMutationResult, SqlError> {
-    execute_sql_mutation_in_view_with_budget(graph, Arc::clone(view), sql, None, None, None)
+    execute_sql_mutation_in_view(graph, Arc::clone(view), sql, None, None)
 }
 
 fn conflicted(result: &Result<SqlMutationResult, SqlError>) -> bool {
@@ -373,7 +372,7 @@ fn run(
 ) -> String {
     let sql = statement.sql();
     let snapshot = view.commit_index();
-    match execute_sql_mutation_in_view_with_budget(graph, view, &sql, None, None, None) {
+    match execute_sql_mutation_in_view(graph, view, &sql, None, None) {
         // A statement that wrote nothing (no row matched, or every new value
         // equals the old one) is read-only: it serializes at its snapshot,
         // and changes nothing in the serial run either.

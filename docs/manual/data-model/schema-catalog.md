@@ -305,11 +305,16 @@ rdb '{"protocolVersion":1,"operation":{"kind":"mutate","mutation":{
 Naming a property that does not exist is an error.
 
 A property name used both on records and on relationships is two separate
-properties; one call removes one of them. Repeat the call until it reports
-that the property does not exist to remove both.
+properties; one call removes both.
 
-> **Warning:** `deleteProperty` is tenant-wide and cannot be undone. To remove
-> a property from a single record, `replace` the record without it.
+To remove it from one label only, give `label`: the label's records lose it
+in one commit and other labels keep it (SQL `ALTER TABLE ... DROP COLUMN`).
+To rename it on one label, use `renameProperty` (SQL `ALTER TABLE ...
+RENAME COLUMN`); see [Writing data](../query/writing-data.md#rename-a-property-of-a-label).
+
+> **Warning:** `deleteProperty` without `label` is tenant-wide and cannot be
+> undone. To remove a property from a single record, `replace` the record
+> without it.
 
 ## See also
 

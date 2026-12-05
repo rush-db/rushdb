@@ -81,6 +81,16 @@ installs the newest `vX.Y.Z` release, so a release is installable as soon as it
 is published. Keep `install.sh` on the default branch compatible with the
 archive names of every release users may pin.
 
+## One-way format changes
+
+A release that bumps the store format, the WAL framing or the command
+format writes data the previous release refuses. Its CHANGELOG entry says so
+as **Breaking**, with the rollback: take a base backup before upgrading, and
+roll back by restoring it with the previous binary. The
+`upgrade-fixtures.py rollback` check exercises it. So far: 3.0.16 (store
+format 8, WAL framing 3, command format 2) and 3.0.17 (command format 3: a
+WAL or base backup written by 3.0.17 is not readable by 3.0.16).
+
 ## Removing or renaming a setting
 
 Every data directory's `config.yml` lists every setting its release knew,

@@ -815,12 +815,48 @@ pub enum Mutation {
         /// The query selecting records to delete.
         query: QueryDocument,
     },
-    /// Remove a property (field) from the tenant: every occurrence on records
-    /// and relationships, plus the family and definitions. `name` is matched
-    /// against the normalized property name.
+    /// Remove a property (field). Without `label`, from the tenant: every
+    /// occurrence on records and relationships, plus the family and
+    /// definitions. With `label`, from that label's records only, in one
+    /// commit; other labels keep it. `name` is matched against the
+    /// normalized property name.
     DeleteProperty {
         /// The normalized property name to delete.
         name: String,
+        /// Only this label's records.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+    },
+    /// Rename a property on the records of one label, in one commit: every
+    /// value moves to `to` with its type, and the label's indexes on `from`
+    /// answer for `to`. Other labels keep `from`.
+    RenameProperty {
+        /// The record label.
+        label: String,
+        /// The current property name.
+        from: String,
+        /// The new property name.
+        to: String,
+    },
+    /// Require a property on every record of a label, in one commit that
+    /// gives `default` to the records without a value. Later writes without
+    /// it get the default, or are refused when there is none. Declaring it
+    /// again replaces the default.
+    RequireProperty {
+        /// The record label.
+        label: String,
+        /// The property name.
+        property: String,
+        /// The value a record without the property is given.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        default: Option<serde_json::Value>,
+    },
+    /// Stop requiring a property on a label's records.
+    DropRequiredProperty {
+        /// The record label.
+        label: String,
+        /// The property name.
+        property: String,
     },
     /// Link records matched by label, key, and predicate.
     LinkRecords {

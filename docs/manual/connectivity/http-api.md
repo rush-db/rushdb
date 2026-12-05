@@ -110,7 +110,7 @@ specific action. The permission column is what a
 | `query` | `records`, `cursor`, `record`, `relationships`, `propertyValues`, `vector`, `text`, `hybrid`, `joinPairs`, `vectorIndexCandidates`, `statement`, `exportCsv` | `read` |
 | `describe` | `schema`, `labels`, `properties`, `queryLanguages`, `capabilities`, `buildInfo`, `explain`, `explainVector`, `indexes`, `vectorIndexes`, `vectorIndex` | `read` |
 | `backup` | logical backup of the request's tenant (`{"kind": "backup", "request": {"scopes": []}}`) | `read` |
-| `mutate` | `putRecord`, `deleteRecord`, `deleteRecords`, `retypeRecord`, `deleteProperty`, `linkRecords`, `unlinkRecords`, `linkRecordsById`, `unlinkRecordsById`, `updateRelationshipsById`, `linkRecordsPairs`, `retypeRelations`, `statement` | `write` |
+| `mutate` | `putRecord`, `deleteRecord`, `deleteRecords`, `retypeRecord`, `deleteProperty`, `renameProperty`, `requireProperty`, `dropRequiredProperty`, `linkRecords`, `unlinkRecords`, `linkRecordsById`, `unlinkRecordsById`, `updateRelationshipsById`, `linkRecordsPairs`, `retypeRelations`, `statement` | `write` |
 | `ingest` | `documents` (nested JSON import), `csv` (CSV rows) | `write` |
 | `index` | `create`, `drop`, `createVector`, `dropVector`, `upsertVectors`, `revalidateVector` | `write` |
 | `transaction` | `begin`, `stage`, `commit`, `rollback` | `write` |

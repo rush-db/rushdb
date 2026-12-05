@@ -710,6 +710,11 @@ impl TxCoordinator {
             B::DeleteRecord { record } => {
                 lmpg.delete_record_tx(record, Some(acc))?;
             }
+            B::LabelSchema(_) => {
+                return Err(rushdb_lmpg::LmpgError::Conflict(
+                    "a label schema change commits on its own, not inside a transaction".into(),
+                ));
+            }
             B::DeleteRelationship { rel } => {
                 lmpg.delete_relationship_tx(rel, Some(acc))?;
             }

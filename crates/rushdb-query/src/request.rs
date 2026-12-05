@@ -504,6 +504,11 @@ pub struct AggregateRequest {
     /// Distinct-root or distinct-entity counts keyed by output name;
     /// `"*"` counts root identity per document 19 semantics.
     pub counts: Vec<(String, String)>,
+    /// Count outputs (of `counts`) that count distinct values
+    /// (`{"$count": "$record.city", "$distinct": true}`, SQL
+    /// `COUNT(DISTINCT city)`): each value once, nulls not at all; for a
+    /// traversal alias, each related record once across the group's roots.
+    pub distinct_counts: std::collections::BTreeSet<String>,
     /// Min/max aggregates keyed by output name -> source field.
     pub mins: Vec<(String, String)>,
     /// `$max` aggregates keyed by output name -> source field.

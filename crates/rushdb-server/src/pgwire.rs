@@ -462,8 +462,8 @@ impl QueryParser for SqlQueryParser {
         let tenant = scope(client, self.multitenant);
         let bound = session_sql(sql, tenant.as_deref());
         let sql = bound.as_str();
-        if mutation_tag(sql).is_some_and(|tag| tag.ends_with("INDEX")) {
-            // Index DDL binds no parameters and returns no rows.
+        if mutation_tag(sql).is_some_and(|tag| tag.ends_with("INDEX") || tag == "ALTER TABLE") {
+            // Index and table DDL bind no parameters and return no rows.
             return Ok(PreparedSql {
                 sql: sql.to_owned(),
                 parameter_types: Vec::new(),
@@ -974,7 +974,7 @@ fn run(
 fn command_tag(tag: &str, affected: u64) -> Tag {
     let rows = usize::try_from(affected).unwrap_or(usize::MAX);
     match tag {
-        _ if tag.ends_with("INDEX") => Tag::new(tag),
+        _ if tag.ends_with("INDEX") || tag == "ALTER TABLE" => Tag::new(tag),
         // `INSERT oid rows`: the oid is always 0 since PostgreSQL 12, and
         // clients (psql, psycopg) parse only the three-part form.
         "INSERT" => Tag::new(tag).with_oid(0).with_rows(rows),
@@ -1000,8 +1000,8 @@ fn is_transaction_control(sql: &str) -> bool {
 }
 
 /// The command tag of a SQL statement that runs as a mutation: the DML
-/// subset backed by the native atomic SQL mutation path, and index DDL
-/// (`CREATE [VECTOR | UNIQUE] INDEX`, `DROP INDEX`). More complicated SQL remains a
+/// subset backed by the native atomic SQL mutation path, index DDL
+/// (`CREATE [VECTOR | UNIQUE] INDEX`, `DROP INDEX`) and `ALTER TABLE`. More complicated SQL remains a
 /// typed engine error; this classifier only chooses the canonical protocol
 /// operation.
 fn mutation_tag(sql: &str) -> Option<&'static str> {
@@ -1020,6 +1020,7 @@ fn mutation_tag(sql: &str) -> Option<&'static str> {
             Some("CREATE INDEX")
         }
         ("DROP", Some("INDEX")) => Some("DROP INDEX"),
+        ("ALTER", Some("TABLE")) => Some("ALTER TABLE"),
         _ => None,
     }
 }
@@ -1468,6 +1469,11 @@ mod tests {
         assert_eq!(tag("UPDATE", 2), "UPDATE 2");
         assert_eq!(tag("DELETE", 0), "DELETE 0");
         assert_eq!(tag("CREATE INDEX", 1), "CREATE INDEX");
+        assert_eq!(tag("ALTER TABLE", 20), "ALTER TABLE");
+        assert_eq!(
+            mutation_tag("alter table member rename column a to b"),
+            Some("ALTER TABLE")
+        );
     }
 
     #[test]

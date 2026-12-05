@@ -176,7 +176,7 @@ let tenant_b = connect(port, "tenant-b", &token).await?;   // dbname = tenant-b
 > **Note:** The bootstrap token is not bound to a tenant: whoever holds it
 > can open any tenant by changing `database`. A capability token is: it
 > logs in only with its own tenant as `database`, and a `read` capability
-> cannot run `INSERT`/`UPDATE`/`DELETE` or index DDL (SQLSTATE `42501`). On a
+> cannot run `INSERT`/`UPDATE`/`DELETE`, index DDL or `ALTER TABLE` (SQLSTATE `42501`). On a
 > multitenant server a non-loopback listener therefore requires TLS and
 > `--capability-secret`, or a trusted proxy that authenticates callers and
 > fixes the `database` value.
@@ -196,8 +196,8 @@ let tenant_b = connect(port, "tenant-b", &token).await?;   // dbname = tenant-b
   `float4`/`float8`, `text`, `bytea`, `date`, `time`, `timestamp`,
   `timestamptz`, `interval`, `point`, and `json`/`jsonb`.
 - `CommandComplete` tags with affected-row counts in PostgreSQL's form
-  (`INSERT 0 n`, `UPDATE n`, `DELETE n`), and `CREATE INDEX` / `DROP INDEX`
-  tags for index DDL.
+  (`INSERT 0 n`, `UPDATE n`, `DELETE n`), `CREATE INDEX` / `DROP INDEX`
+  tags for index DDL, and `ALTER TABLE` for table DDL.
 - Compatibility answers for `SELECT 1`, `SELECT version()`,
   `SHOW server_version`, and the session functions `current_database()`,
   `current_catalog`, `current_user`, `session_user`, `current_role`,
@@ -210,8 +210,9 @@ Each message carries **one** SQL statement:
 
 - Statements starting with `INSERT`, `UPDATE`, or `DELETE` run on the atomic
   SQL write path and commit on their own.
-- Index DDL (`CREATE INDEX`, `CREATE VECTOR INDEX`, `DROP INDEX`) runs as a
-  mutation, like `mutate.statement` over HTTP.
+- Index DDL (`CREATE INDEX`, `CREATE VECTOR INDEX`, `DROP INDEX`) and
+  `ALTER TABLE` ([table DDL](../languages/sql.md#table-ddl)) run as
+  mutations, like `mutate.statement` over HTTP.
 - Everything else runs as a read.
 
 Every DML statement is its own atomic commit, and every statement reads

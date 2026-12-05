@@ -213,9 +213,7 @@ impl Store {
     {
         self.check_health()?;
         let tenant_lock = self.tenant_lock(routed_tenant)?;
-        let lock_started = std::time::Instant::now();
-        let shard_guard = self.health.guard(crate::waiting::lock(&tenant_lock))?;
-        self.observe_phase(CommitPhase::TenantLockWait, lock_started);
+        let shard_guard = Some(self.tenant_commit_guard(routed_tenant, &tenant_lock)?);
         // Replication re-enters through apply_replicated_batch; do not hold
         // this mutex across the replication call. Local writes hold it through
         // planning + expansion + enqueue, then release it before the durability
@@ -466,7 +464,7 @@ impl Store {
             command_payload,
             Some(prepared),
             admission,
-            Some(shard_guard),
+            shard_guard,
         )?;
         Ok(CommitOutcome::Committed {
             commit_index: ci,
@@ -1072,6 +1070,8 @@ impl Store {
         // (a lost update). A replicator owns ordering, so admission is skipped
         // there exactly as in the autocommit path (holding it across the
         // synchronous replication call would deadlock the state-machine apply).
+        let tenant_lock = self.tenant_lock(Some(&tx.tenant))?; // as an autocommit takes it
+        let lane = Some(self.tenant_commit_guard(Some(&tx.tenant), &tenant_lock)?);
         let admission_started = std::time::Instant::now();
         let mut admission = if replicator.is_none() {
             Some(self.acquire_admission(Some(crate::fair_gate::tenant_lane(tx.tenant)))?)
@@ -1294,7 +1294,7 @@ impl Store {
         self.next_commit_index.store(ci + 1, Ordering::SeqCst);
         let shard =
             resources::physical_shard_for(Some(&batch.tenant), self.resource_config.shard_count);
-        self.enqueue_and_publish_prepared(ci, shard, ops, command_payload, None, admission, None)?;
+        self.enqueue_and_publish_prepared(ci, shard, ops, command_payload, None, admission, lane)?;
         Ok(ci)
     }
 }

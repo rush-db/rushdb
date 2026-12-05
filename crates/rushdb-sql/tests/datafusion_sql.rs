@@ -5,8 +5,8 @@ use std::sync::Arc;
 use rushdb_lmpg::plan::FieldChange;
 use rushdb_lmpg::Lmpg;
 use rushdb_sql::{
-    describe_sql, execute_sql, execute_sql_mutation, execute_sql_mutation_in_view_with_budget,
-    execute_sql_with_parameters, execute_sql_with_parameters_budget, SqlError, SqlType,
+    describe_sql, execute_sql, execute_sql_mutation, execute_sql_with_parameters,
+    execute_sql_with_parameters_budget, SqlError, SqlType,
 };
 use rushdb_storage::Store;
 use rushdb_types::ids::TenantId;
@@ -358,22 +358,6 @@ fn sql_result_budget_is_rejected_before_rows_are_retained() {
 }
 
 #[test]
-fn sql_mutation_result_budget_is_rejected_before_commit() {
-    let graph = fixture(Arc::new(Store::new_in_memory()), 1, "");
-    let snapshot = Arc::new(graph.store.read_view().unwrap());
-    let error = execute_sql_mutation_in_view_with_budget(
-        &graph,
-        snapshot,
-        "UPDATE person SET department = 'research'",
-        None,
-        Some(1),
-        None,
-    )
-    .expect_err("tiny SQL mutation result budget");
-    assert!(matches!(error, SqlError::ResultTooLarge(1)), "{error:?}");
-}
-
-#[test]
 fn prepared_statement_metadata_comes_from_the_datafusion_plan() {
     let graph = fixture(Arc::new(Store::new_in_memory()), 1, "");
     let description = describe_sql(
@@ -497,4 +481,52 @@ fn comparing_a_mixed_type_column_with_a_number_is_a_typed_error() {
     )
     .unwrap();
     assert_eq!(rows.len(), 1);
+}
+
+/// A column holding more than one type reads as text, so an unconverted
+/// integer reads as the text a CAST produces; the UPDATE still writes it.
+#[test]
+fn update_converts_values_a_mixed_column_reads_as_text() {
+    let graph = Lmpg::new(Arc::new(Store::new_in_memory()), TenantId::from_ordinal(41));
+    let records: Vec<_> = (0..4)
+        .map(|n| {
+            graph
+                .create_record(
+                    "Member",
+                    None,
+                    vec![
+                        ("n".into(), FieldChange::Set(json!(n))),
+                        ("year".into(), FieldChange::Set(json!(2000 + n))),
+                    ],
+                )
+                .unwrap()
+        })
+        .collect();
+    for range in ["n < 2", "n >= 2"] {
+        let updated = execute_sql_mutation(
+            &graph,
+            &format!("UPDATE \"Member\" SET year = CAST(year AS VARCHAR) WHERE {range}"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(updated.affected, 2);
+    }
+    let view = graph.store.read_view().unwrap();
+    for (n, record) in records.iter().enumerate() {
+        let stored =
+            rushdb_lmpg::reconstruct::reconstruct_record(&view, graph.tenant, record.ordinal)
+                .unwrap()
+                .unwrap();
+        assert_eq!(stored["year"], json!((2000 + n).to_string()), "record {n}");
+    }
+    // Values already stored as the new ones are not written again.
+    let before = graph.store.read_view().unwrap().commit_index();
+    let unchanged = execute_sql_mutation(
+        &graph,
+        "UPDATE \"Member\" SET year = CAST(year AS VARCHAR)",
+        None,
+    )
+    .unwrap();
+    assert_eq!(unchanged.affected, 4);
+    assert_eq!(unchanged.commit_index, before);
 }

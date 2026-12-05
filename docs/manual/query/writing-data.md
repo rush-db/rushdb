@@ -1,7 +1,8 @@
 # Writing data
 
 This page covers the native write operations: creating, updating, replacing,
-retyping and deleting records; removing a property everywhere; upserts;
+retyping and deleting records; removing or renaming a property; required
+properties with defaults; upserts;
 bulk deletes by query; and creating, removing and retyping relationships. It
 also explains which writes are atomic and how to retry writes safely.
 
@@ -20,7 +21,10 @@ need a token with write permission (see
 | `deleteRecord` | Delete one record and its relationships | `mutation` | One commit |
 | `deleteRecords` | Delete records matching a query | `mutation` | One commit per 500 records |
 | `retypeRecord` | Change a record's label, keeping id, properties and relationships | `record` | One commit |
-| `deleteProperty` | Remove a property from every record and relationship | `mutation` | One commit |
+| `deleteProperty` | Remove a property from every record and relationship, or (with `label`) from one label's records | `mutation` | One commit |
+| `renameProperty` | Rename a property on one label's records; its indexes follow | `mutation` | One commit |
+| `requireProperty` | Require a property on a label's records, with an optional default | `mutation` | One commit |
+| `dropRequiredProperty` | Stop requiring a property on a label | `mutation` | One commit |
 | `linkRecordsById` | Create relationships between records named by id (cross product) | `linked` | One commit |
 | `linkRecordsPairs` | Create relationships for explicit source/target pairs | `linked` | One commit |
 | `linkRecords` | Create relationships between records matched by label, property and predicate | `linked` | One commit |
@@ -257,6 +261,76 @@ number of values removed.
 ```json
 { "kind": "deleteProperty", "name": "legacyScore" }
 ```
+
+With `label`, it removes the property from that label's records only, in one
+commit; other labels keep it and their values. `affected` is the number of
+records that had it, and a label none of whose records has it is
+`not_found`. A [required](#required-properties) rule on it goes too; the
+label's index definitions on it stay (empty until the property is written
+again). SQL `ALTER TABLE ... DROP COLUMN` does the same.
+
+```json
+{ "kind": "deleteProperty", "name": "legacyScore", "label": "Member" }
+```
+
+## Rename a property of a label
+
+`renameProperty` moves every value of `from` to `to` on the records of
+`label`, in one commit:
+
+```json
+{ "kind": "renameProperty", "label": "Member", "from": "signup_year", "to": "joined_year" }
+```
+
+- Each value keeps its type (a datetime stays a datetime, an array stays an
+  array).
+- The label's indexes on `from` (ordered, unique and full-text) answer for
+  `to` from the same commit, with the same names and without a rebuild. A
+  [required](#required-properties) rule on `from` moves to `to`.
+- Other labels keep `from`: a property name belongs to the tenant, the
+  rename to one label's records.
+- `affected` is the number of records renamed. It is `not_found` when no
+  record of the label has `from`, and `conflict` when a record of the label
+  already has `to`.
+- Vector indexes are not moved: a vector index on `from` keeps reading
+  `from`. Drop it and create it on `to`.
+
+The rename takes the tenant's commits for its duration (other writers of the
+tenant wait; other tenants do not), as SQL `ALTER TABLE ... RENAME COLUMN`
+does; that statement is the same operation. A MongoDB `$rename` in
+`updateMany` renames per matched document and does not move indexes.
+
+## Required properties
+
+`requireProperty` requires a non-null value of `property` on every record of
+`label`. In the same commit, every existing record without one gets
+`default`:
+
+```json
+{ "kind": "requireProperty", "label": "Member", "property": "tier", "default": "basic" }
+```
+
+From then on:
+
+- A record of the label created without the property gets the default, on
+  every create path (native, ingest, SQL `INSERT`, MongoDB, graph languages,
+  transactions).
+- A write that leaves a record of the label without a non-null value is
+  refused with `conflict` (`required property conflict ...`, naming the
+  record, label and property): an explicit `null`, an update that removes
+  it, or a `retypeRecord` into the label of a record without it. An
+  explicit `null` is refused, not replaced by the default.
+- Without `default`, the declaration itself is refused (`conflict`, naming a
+  record) while a record of the label has no value; set one first.
+- Declaring it again replaces the default. `affected` is the number of
+  records given the default.
+
+`dropRequiredProperty` (`label`, `property`) removes the rule; `not_found`
+when the label does not require it. The rule is enforced where unique
+indexes are, in the commit itself, so no write path can skip it. SQL
+`ALTER TABLE ... ADD COLUMN ... NOT NULL [DEFAULT ...]`, `ALTER COLUMN ... SET
+NOT NULL`, `SET DEFAULT`, `DROP DEFAULT` and `DROP NOT NULL` are the same
+rule ([SQL table DDL](../languages/sql.md#table-ddl)).
 
 ## Relationships
 
@@ -502,6 +576,18 @@ sent as `mutate.statement`; each statement commits atomically and the
 response reports `affected` and the `commitIndex` it landed at. See
 [Query languages](../languages/README.md).
 
+A statement without `RETURN`/`RETURNING` answers with its count only, so the
+response size limit does not bound how many records it changes. A SQL or
+MongoDB statement outside a transaction that loses its commit to a
+concurrent write to what it read is run once more by the server, at a fresh
+snapshot with the tenant's other commits waiting until it commits: a long
+`UPDATE` or `updateMany` finishes under a steady trickle of small writes
+instead of failing with `write_conflict` on every attempt. A write that
+waits for such a re-run longer than `held-commits-wait-ms` (10 s) fails with
+a retryable `resource_exhausted` and writes nothing. Inside a
+[transaction](transactions.md), first-committer-wins is kept and the
+conflict is returned.
+
 ## Commit order and retries
 
 Every successful write is assigned a position in the tenant's commit
@@ -534,7 +620,7 @@ with a non-retryable `resource_exhausted`.
 |---|---|
 | `invalid_request` | Malformed envelope, missing `label` on create, missing `id` on merge/replace, malformed id, a reserved property name or `mergeBy` key, an upsert on a key without an index over the unindexed-walk limit. |
 | `not_found` | The record or an endpoint id does not exist. |
-| `conflict` | Create with an id that exists; `retypeRecord` with a stale `fromLabel`. |
+| `conflict` | Create with an id that exists; `retypeRecord` with a stale `fromLabel`; a write that leaves a record without a [required property](#required-properties); a rename to a name the label's records already have. |
 | `unauthorized` | The token cannot write, or a data-access policy denies the label. |
 | `resource_exhausted` | The write exceeds a server limit (request body, commit size) or the server is shedding load. |
 | `unavailable` | Maintenance mode, read-only replica, low disk space, or capacity limits; retry later or against the leader. |

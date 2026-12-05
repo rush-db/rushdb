@@ -1127,9 +1127,41 @@ fn operation_kind_labels_every_operation_for_metrics_and_slow_logs() {
         ),
         (
             Operation::Mutate {
-                mutation: Mutation::DeleteProperty { name: "p".into() },
+                mutation: Mutation::DeleteProperty {
+                    name: "p".into(),
+                    label: None,
+                },
             },
             "mutate.deleteProperty",
+        ),
+        (
+            Operation::Mutate {
+                mutation: Mutation::RenameProperty {
+                    label: "L".into(),
+                    from: "a".into(),
+                    to: "b".into(),
+                },
+            },
+            "mutate.renameProperty",
+        ),
+        (
+            Operation::Mutate {
+                mutation: Mutation::RequireProperty {
+                    label: "L".into(),
+                    property: "p".into(),
+                    default: None,
+                },
+            },
+            "mutate.requireProperty",
+        ),
+        (
+            Operation::Mutate {
+                mutation: Mutation::DropRequiredProperty {
+                    label: "L".into(),
+                    property: "p".into(),
+                },
+            },
+            "mutate.dropRequiredProperty",
         ),
         (
             Operation::Mutate {
@@ -4917,6 +4949,7 @@ fn delete_property_removes_occurrences_and_schema() {
             operation: Operation::Mutate {
                 mutation: rushdb_protocol::Mutation::DeleteProperty {
                     name: "nickname".into(),
+                    label: None,
                 },
             },
         })
@@ -6892,6 +6925,7 @@ fn delete_property_removes_it_from_records_and_relationships() {
         Operation::Mutate {
             mutation: rushdb_protocol::Mutation::DeleteProperty {
                 name: "since".into(),
+                label: None,
             },
         },
     ) else {
@@ -7172,6 +7206,7 @@ fn client_errors_carry_their_own_codes() {
             Operation::Mutate {
                 mutation: Mutation::DeleteProperty {
                     name: "nope".into(),
+                    label: None,
                 },
             },
             ErrorCode::NotFound,

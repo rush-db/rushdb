@@ -306,6 +306,20 @@ How DML is applied:
    DML statement depended on the whole tenant.) For high-throughput loads,
    batch rows into fewer statements or use the native ingest and write
    operations.
+4. A statement refused that way is run once more by the server before it
+   answers: at a fresh snapshot, with the tenant's other commits waiting
+   until it commits (other tenants keep committing). So a long statement,
+   such as an `UPDATE` of every record of a large label, finishes while
+   small writes to the same label keep arriving, instead of failing on
+   every attempt. Writers of the tenant wait until that second run commits,
+   at most `held-commits-wait-ms` (10 s by default); past it a write fails
+   with `resource_exhausted` (retryable) and writes nothing. The second run
+   itself is not cut short.
+
+The answer is the number of records the statement wrote (`affected`, and one
+row `count`), whatever that number is: a DML statement has no `RETURNING`, so
+the response size limit never bounds how many rows it may change. What it
+plans to write is held until the commit and charged to `query-memory-max`.
 
 Rules:
 
@@ -315,7 +329,8 @@ Rules:
   record, which you write through the native API, ingest, or a graph
   language.
 - Columns must already exist in the table (that is, some record of the label
-  already has the property). Add new properties with the native API.
+  already has the property). Add new properties with the native API, or
+  declare a required one with [`ALTER TABLE ... ADD COLUMN`](#table-ddl).
 - `__id` is stable. An `INSERT` may supply a UUID in `__id`; if omitted, a
   UUIDv7 is generated. An `UPDATE` that changes `__id` fails.
 - `UPDATE` with joins, and `DELETE` over several tables, are rejected.
@@ -356,6 +371,64 @@ The response `status` carries the created vector index's name. See
 > or gRPC. Over the PostgreSQL wire protocol it is recognised and run as a
 > mutation automatically.
 
+## Table DDL
+
+Tables follow labels and records are schemaless, so a column exists while
+some record of the label has the property. `ALTER TABLE` changes what the
+label's records hold and what the label requires, each in one commit. Send
+it with `mutate.statement`, like DML:
+
+```sql
+-- Move every value of a column to a new name. The label's indexes on the
+-- column (ordered, unique, full-text) answer for the new name from the same
+-- commit, and a NOT NULL rule moves with it. Other labels keep the old name.
+ALTER TABLE "Member" RENAME COLUMN signup_year TO joined_year;
+
+-- Remove a column from this label's records only (other labels keep it).
+-- Index definitions on it stay, empty until the property is written again.
+ALTER TABLE "Member" DROP COLUMN IF EXISTS legacy_score;
+
+-- Require a column: existing records without a value get the default in the
+-- same commit; later inserts and creates without it get the default.
+ALTER TABLE "Member" ADD COLUMN tier TEXT NOT NULL DEFAULT 'basic';
+
+-- Require it without a default: refused while a record lacks a value.
+ALTER TABLE "Member" ALTER COLUMN email SET NOT NULL;
+
+-- Change or remove the default of a required column, or stop requiring it.
+ALTER TABLE "Member" ALTER COLUMN tier SET DEFAULT 'gold';
+ALTER TABLE "Member" ALTER COLUMN tier DROP DEFAULT;
+ALTER TABLE "Member" ALTER COLUMN tier DROP NOT NULL;
+```
+
+How a required column (`NOT NULL`) behaves:
+
+- A write that leaves a record of the label without a non-null value is
+  refused with `conflict` (the message starts with `required property
+  conflict` and names the record, label and property): an explicit `NULL`, an `UPDATE` or
+  `$unset` that removes it, or a record retyped into the label without it.
+  This holds for every write path (SQL, the native API, ingest, Mongo, graph
+  languages, transactions), as a unique index does.
+- A record created without the property gets the default, on every create
+  path. As in PostgreSQL, an explicit `NULL` is refused, not replaced.
+- The default is evaluated once, when it is declared (`now()` is the time of
+  the `ALTER TABLE`), and cast to the column's type when `ADD COLUMN` gives
+  one, so `ADD COLUMN since TIMESTAMP NOT NULL DEFAULT '2024-01-01'` stores a
+  datetime.
+- The rule belongs to the label. The native operations are `requireProperty`
+  and `dropRequiredProperty` ([Writing data](../query/writing-data.md#required-properties)).
+
+Each statement takes the tenant's commits for its duration, like a
+PostgreSQL `ALTER TABLE` takes its table lock: other writers of the tenant
+wait (at most `held-commits-wait-ms`, then a retryable
+`resource_exhausted`), other tenants do not. The answer's count is the records the statement
+wrote (renamed, cleared or given the default).
+
+Only these forms run. A nullable `ADD COLUMN` declares nothing a schemaless
+label could keep and is refused, and so are `ALTER COLUMN ... TYPE` (change
+values with `UPDATE ... CAST`), `RENAME TO`, constraints other than
+`NOT NULL`, and several operations in one statement.
+
 ## Transactions
 
 Each SQL statement commits atomically on its own. There are no `BEGIN`,
@@ -368,7 +441,7 @@ transaction operations or a single DML statement that covers all of them.
 
 | Limit | Value | Error |
 |---|---|---|
-| Writes one `INSERT`, `UPDATE` or `DELETE` plans (ids and new values) | the request's response budget | `resource_exhausted` |
+| Writes one `INSERT`, `UPDATE` or `DELETE` plans (ids and new values) | `query-memory-max` (256 MiB) or the request's smaller cap (`query working set exceeded`); never the response size limit | `resource_exhausted` |
 | Result rows per statement | 100,000 (`SQL result exceeds the 100000 row safety limit`) | `resource_exhausted` |
 | Result bytes | the request's response budget, the body limit (16 MiB) (`response would exceed the response size limit`) | `resource_exhausted` |
 | Working memory of one statement (sorts, groups, joins, top-k) | `query-memory-max` (256 MiB; 256 MiB too when set to `0`) or the request's smaller cap (`work_mem` over pgwire), whatever the response budget (`query working set exceeded`) | `resource_exhausted` |
@@ -410,7 +483,9 @@ with `unauthorized`.
 | Unknown function | `not_found` | `42883` |
 | A value that does not cast (a mixed-type column compared with a number), division by zero, overflow | `invalid_request` | `22P02`, `22012`, `22003` |
 | Unsupported DML form (multi-statement, relationship table, non-DML on the write path, `RETURNING`, `ON CONFLICT`, `ORDER BY`/`LIMIT` in DML) | `unsupported` | `0A000` |
-| A statement that is neither a read nor DML/index DDL (`SET`, `PREPARE`, `LISTEN`/`NOTIFY`, cursors, `COPY`, `CREATE TABLE` and other table DDL), multiple statements, or a type or feature DataFusion does not implement (`::jsonb`) | `unsupported` | `0A000` |
+| Unsupported `ALTER TABLE` form (see [Table DDL](#table-ddl)) | `unsupported` | `0A000` |
+| A write that leaves a record of a label without a property the label requires, `SET NOT NULL` while a record lacks it, or a rename to a name the label's records already have | `conflict` | `23505` |
+| A statement that is neither a read nor DML/index or table DDL (`SET`, `PREPARE`, `LISTEN`/`NOTIFY`, cursors, `COPY`, `CREATE TABLE`), multiple statements, or a type or feature DataFusion does not implement (`::jsonb`) | `unsupported` | `0A000` |
 | Limit exceeded (the message names the limit: result rows, response size or working set) | `resource_exhausted` | `53200` |
 | The SQL working memory shared by concurrent statements is in use (retryable) | `resource_exhausted` | `53200` |
 | Cancelled or deadline elapsed | `cancelled` | `57014` |
@@ -422,7 +497,8 @@ with `unauthorized`.
 ## Not supported
 
 - Explicit SQL transactions, savepoints, and cursors.
-- `CREATE TABLE`, `ALTER TABLE`, and other schema DDL. Tables follow labels.
+- `CREATE TABLE`, `DROP TABLE`, and `ALTER TABLE` beyond the forms in
+  [Table DDL](#table-ddl). Tables follow labels.
 - Writes to relationship tables.
 - Vector or full-text search from SQL. Use the protocol's `vector`, `text`,
   and `hybrid` queries ([Vector search](../indexes-and-search/vector-search.md)).

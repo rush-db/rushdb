@@ -782,6 +782,12 @@ fn sort_key(m: &Mutation) -> String {
         Mutation::RecordAbortedOutcome { .. } | Mutation::SweepReceipts { .. } => {
             "z|store-metadata".into()
         }
+        // After the definitions it may name, before any occurrence.
+        Mutation::RetargetIndex { id, .. } => format!("g|retarget-index|{id:010}"),
+        Mutation::DropRequired { label, property } => format!("z|required|0|{label}|{property}"),
+        Mutation::DeclareRequired {
+            label, property, ..
+        } => format!("z|required|1|{label}|{property}"),
     }
 }
 

@@ -7,7 +7,9 @@
 //! streamed label tables of the read path, so its filter is planned on
 //! the indexes like any `SELECT`, and only the touched rows are decoded. The
 //! implied record writes are committed atomically at the snapshot version, as
-//! before; their size (not the label's) is charged to the request budget.
+//! before. Their size (not the label's) is charged to `query-memory-max`, the
+//! statement's working set: a DML statement answers with its affected count
+//! only, so the response size limit never bounds how many rows it may touch.
 //!
 //! The statement reads through a recording view, so its commit is refused
 //! only when a later commit wrote a key or range the statement read (its
@@ -92,7 +94,7 @@ fn unsupported(message: impl Into<String>) -> SqlError {
 
 /// The column an identifier names, as the planner resolves it: quoted
 /// identifiers keep their case, unquoted ones are lowercased.
-fn column_name(ident: &Ident) -> String {
+pub(crate) fn column_name(ident: &Ident) -> String {
     if ident.quote_style.is_some() {
         ident.value.clone()
     } else {
@@ -397,7 +399,7 @@ impl Writes<'_> {
         }
         self.charged = self.charged.saturating_add(bytes);
         match self.limit {
-            Some(limit) if self.charged > limit => Err(SqlError::ResultTooLarge(limit)),
+            Some(limit) if self.charged > limit => Err(SqlError::MemoryLimit(limit)),
             _ => Ok(()),
         }
     }
@@ -419,6 +421,42 @@ impl Writes<'_> {
         }
     }
 
+    /// The SET columns of an UPDATE row whose new value differs from the
+    /// stored one. The row shows a value as its column's type: a column
+    /// holding several types reads as text, so an integer and the text a
+    /// CAST makes of it look equal. A value that looks unchanged is
+    /// compared with the stored one.
+    fn changed_fields(
+        &self,
+        row: &Row,
+        ordinal: u64,
+    ) -> Result<Vec<(String, FieldChange)>, SqlError> {
+        let mut fields = Vec::new();
+        let mut document = None;
+        for (i, column) in self.plan.columns.iter().enumerate() {
+            let (old_name, new_name) = (format!("{OLD}{i}"), format!("{NEW}{i}"));
+            let old = row.get(&old_name).cloned().unwrap_or(Json::Null);
+            let new = row.get(&new_name).cloned().unwrap_or(Json::Null);
+            let old = self.stored(old, &old_name, column);
+            let new = self.stored(new, &new_name, column);
+            if old == new {
+                if document.is_none() {
+                    document = rushdb_lmpg::reconstruct::reconstruct_record(
+                        self.snapshot,
+                        self.lmpg.tenant,
+                        ordinal,
+                    )?;
+                }
+                let stored = document.as_ref().and_then(|doc| doc.get(column));
+                if stored.unwrap_or(&Json::Null) == &new {
+                    continue;
+                }
+            }
+            fields.push((column.clone(), FieldChange::Set(new)));
+        }
+        Ok(fields)
+    }
+
     fn row(&mut self, row: &Row, names: &[String]) -> Result<(), SqlError> {
         match self.plan.kind {
             DmlKind::Update => {
@@ -429,17 +467,7 @@ impl Writes<'_> {
                 self.affected += 1;
                 let record = record_of(self.lmpg, self.snapshot, &id)?
                     .ok_or_else(|| SqlError::InvalidIdentity(format!("record `{id}` vanished")))?;
-                let mut fields = Vec::new();
-                for (i, column) in self.plan.columns.iter().enumerate() {
-                    let (old_name, new_name) = (format!("{OLD}{i}"), format!("{NEW}{i}"));
-                    let old = row.get(&old_name).cloned().unwrap_or(Json::Null);
-                    let new = row.get(&new_name).cloned().unwrap_or(Json::Null);
-                    let old = self.stored(old, &old_name, column);
-                    let new = self.stored(new, &new_name, column);
-                    if old != new {
-                        fields.push((column.clone(), FieldChange::Set(new)));
-                    }
-                }
+                let fields = self.changed_fields(row, record.ordinal)?;
                 if !fields.is_empty() {
                     self.charge(&fields)?;
                     self.batch.ops.push(BatchOp::UpdateFields {
@@ -579,14 +607,13 @@ async fn target_columns(
 /// Execute one DML statement against a pinned view (see the module docs).
 ///
 /// # Errors
-/// Parse, planning, identity, resource (`max_result_bytes` bounds the
-/// statement's memory and its planned writes), storage and commit errors.
+/// Parse, planning, identity, resource (`query-memory-max` bounds the
+/// statement's planned writes), storage and commit errors.
 pub(crate) async fn execute(
     lmpg: &Lmpg,
     snapshot: Arc<ReadView>,
     sql: &str,
     parameters: Option<&Json>,
-    max_result_bytes: Option<usize>,
     text: Option<&Arc<TextIndexes>>,
 ) -> Result<SqlMutationResult, SqlError> {
     let plan = plan(sql)?;
@@ -651,7 +678,10 @@ pub(crate) async fn execute(
         seen: BTreeSet::new(),
         affected: 0,
         charged: 0,
-        limit: max_result_bytes,
+        limit: lmpg
+            .limits()
+            .query_memory_max_bytes()
+            .map(|bytes| usize::try_from(bytes).unwrap_or(usize::MAX)),
     };
     while let Some(batch) = stream.next().await {
         let batch = batch.map_err(|error| context.stream_error(&error))?;
