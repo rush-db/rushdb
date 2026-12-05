@@ -175,20 +175,29 @@ pub(crate) fn with_defaults<R: TryRead + ?Sized>(
     r: &R,
     t: TenantId,
     label: &str,
-    mut fields: Vec<(String, FieldChange)>,
+    fields: Vec<(String, FieldChange)>,
 ) -> Result<Vec<(String, FieldChange)>, StorageError> {
-    for rule in rules(r, t, Some(label))? {
-        let Some(default) = rule.default else {
+    Ok(apply_defaults(&rules(r, t, Some(label))?, fields))
+}
+
+/// `fields` with the default of every rule in `rules` (one label's) they do
+/// not name. A batch reads each label's rules once and applies them here.
+pub(crate) fn apply_defaults(
+    rules: &[RequiredRule],
+    mut fields: Vec<(String, FieldChange)>,
+) -> Vec<(String, FieldChange)> {
+    for rule in rules {
+        let Some(default) = &rule.default else {
             continue;
         };
         if !fields
             .iter()
             .any(|(name, _)| normalize_name(name) == rule.property)
         {
-            fields.push((rule.property, FieldChange::Set(default)));
+            fields.push((rule.property.clone(), FieldChange::Set(default.clone())));
         }
     }
-    Ok(fields)
+    fields
 }
 
 /// What [`Lmpg::declare_required`] did.

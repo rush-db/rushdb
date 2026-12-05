@@ -1517,6 +1517,9 @@ impl Lmpg {
             let mut created_relationships: Vec<RelationshipRef> = Vec::new();
             let mut created_record_ordinals = HashMap::<[u8; 16], u64>::new();
             let mut checked_endpoints = std::collections::HashSet::<u64>::new();
+            // Each label's required-property rules, read once per batch: the
+            // batch's own rule changes are mutations, not yet in the txn.
+            let mut label_rules = HashMap::<String, Vec<required::RequiredRule>>::new();
 
             for op in ops {
                 match op {
@@ -1533,8 +1536,14 @@ impl Lmpg {
                         let ordinal = pl
                             .next_owner(OwnerKind::Record)
                             .map_err(|e| e.to_string())?;
-                        let fields = required::with_defaults(pl.txn, tenant, &label, fields)
-                            .map_err(|e| e.to_string())?;
+                        let rules = match label_rules.entry(label.clone()) {
+                            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                            std::collections::hash_map::Entry::Vacant(e) => e.insert(
+                                required::rules(pl.txn, tenant, Some(&label))
+                                    .map_err(|e| e.to_string())?,
+                            ),
+                        };
+                        let fields = required::apply_defaults(rules, fields);
                         pl.mutations.push(Mutation::CreateRecordHeader {
                             record_id: rid,
                             ordinal,
