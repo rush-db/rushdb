@@ -62,6 +62,8 @@ ENV RUSHDB_LISTEN=0.0.0.0 \
     RUSHDB_DATA_DIR=/data \
     RUSHDB_ALLOW_INSECURE_LISTEN=true
 VOLUME ["/data"]
+# The distroless :nonroot user, named so it is visible without reading the base.
+USER 65532:65532
 # HTTP and PostgreSQL wire.
 EXPOSE 3000 5432
 HEALTHCHECK --interval=10s --timeout=5s --start-period=10s --retries=3 \
