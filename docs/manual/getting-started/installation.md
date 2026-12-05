@@ -107,9 +107,9 @@ cargo install rushdb-server --locked    # compiles from source
 compiled from C++ sources. Only `rushdb-server` is meant to be installed; the
 other `rushdb-*` crates are internal components with no stable API.
 
-> **Note:** 3.0.14, 3.0.15 and 3.0.16 are not on crates.io: they build on a
-> Grafeo revision that is not published there, so Cargo installs 3.0.13. Use
-> the installer, a release archive, Docker, Helm or Homebrew for them.
+> **Note:** 3.0.14 to 3.0.17 are not on crates.io: they build on a Grafeo
+> revision that is not published there, so Cargo installs 3.0.13. Use the
+> installer, a release archive, Docker, Helm or Homebrew for them.
 > Publishing to crates.io resumes with the first release on a published Grafeo.
 
 ## Release archive
