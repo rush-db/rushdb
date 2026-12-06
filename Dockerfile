@@ -14,7 +14,7 @@
 ARG BINARIES=source
 
 # The data directory, owned by the runtime's non-root user (uid 65532).
-FROM --platform=$BUILDPLATFORM busybox:1.37 AS data
+FROM --platform=$BUILDPLATFORM busybox:1.38 AS data
 RUN mkdir -p /data && chown 65532:65532 /data
 
 FROM rust:1.100.0-bookworm AS source
