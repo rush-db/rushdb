@@ -124,6 +124,9 @@ connect with `sslmode=disable` or `prefer`.
 | `import options` / `invalid import option` | `invalid_request` | Wrongly typed ingest or put options. |
 | `catalog detail does not support a predicate` | `invalid_request` | `detail: "catalog"` with a predicate. |
 | `property ... does not exist` | `not_found` | `deleteProperty` of an unknown name. |
+| `no record of ... has a property ...` | `not_found` | `deleteProperty` with `label`, or `renameProperty`, of a property no record of the label has. |
+| `property ... already exists on records of ...` | `conflict` | `renameProperty` (or `RENAME COLUMN`) to a name the label's records already have. |
+| `required property conflict` | `conflict` | A write that leaves a record without a property its label requires, or a requirement without a default while a record lacks the value. |
 | `record ... already exists` | `conflict` | `putRecord` create with the id of an existing record. |
 | `aggregate exceeds 1000 distinct groups` | `resource_exhausted` (not retryable) | Narrow the grouping or add filters. |
 

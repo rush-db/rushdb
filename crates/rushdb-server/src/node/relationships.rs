@@ -681,14 +681,15 @@ impl RequestScope<'_> {
                 skipped_existing += 1;
                 continue;
             }
-            batch
-                .ops
-                .push(rushdb_lmpg::BatchOp::CreateRelationshipById {
-                    rel_type: rel_type.clone(),
-                    source_id: a_ref.record_id,
-                    target_id: b_ref.record_id,
-                    fields: props.clone(),
-                });
+            // The endpoints are resolved above: the commit checks only that
+            // each header still exists, instead of resolving both ids again
+            // under the tenant's lock.
+            batch.ops.push(rushdb_lmpg::BatchOp::CreateRelationship {
+                rel_type: rel_type.clone(),
+                source: *a_ref,
+                target: *b_ref,
+                fields: props.clone(),
+            });
             created += 1;
         }
         if created > 0 {

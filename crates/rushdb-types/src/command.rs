@@ -14,7 +14,11 @@ use crate::occurrence::{EmbeddingBinding, EmbeddingSpaceInfo, OccurrenceRow};
 /// [`Mutation::SweepReceipts`]): from 3.0.16 an aborted outcome and a
 /// receipt sweep are commits of their own, replicated like any other. It
 /// also adds [`Mutation::RebuildIndex`].
-pub const COMMAND_VERSION: u32 = 2;
+///
+/// 3 adds the label schema mutations of 3.0.17: [`Mutation::RetargetIndex`]
+/// (a property rename carries its indexes along) and
+/// [`Mutation::DeclareRequired`] / [`Mutation::DropRequired`].
+pub const COMMAND_VERSION: u32 = 3;
 
 /// Oldest command format the expander still accepts: logs written before
 /// [`COMMAND_VERSION`] replay unchanged.
@@ -415,6 +419,36 @@ pub enum Mutation {
     RebuildIndex {
         /// Index id.
         id: u32,
+    },
+    /// (Command format 3.) Point index `id` at another property of its
+    /// label, keeping its state. Only a rename of the property writes it, in
+    /// the commit that moves every value of the label to the new name, so
+    /// the index's entries (keyed by value and record) stay exactly right.
+    RetargetIndex {
+        /// Index id.
+        id: u32,
+        /// The new normalized property name.
+        property: String,
+    },
+    /// (Command format 3.) Require `property` on every record of `label`:
+    /// a commit that leaves such a record without a non-null value is
+    /// refused. `default` (a JSON document value, as text) is what a record
+    /// created without the property is given.
+    DeclareRequired {
+        /// Record label.
+        label: String,
+        /// Normalized property name.
+        property: String,
+        /// The default value as JSON text, if any.
+        default: Option<String>,
+    },
+    /// (Command format 3.) Remove the rule [`Mutation::DeclareRequired`]
+    /// wrote.
+    DropRequired {
+        /// Record label.
+        label: String,
+        /// Normalized property name.
+        property: String,
     },
 }
 

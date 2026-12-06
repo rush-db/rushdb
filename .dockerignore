@@ -10,3 +10,7 @@ benchmarks/**/results
 **/*.redb.wal
 deploy
 charts
+.env
+.env.*
+**/*.pem
+**/*.key

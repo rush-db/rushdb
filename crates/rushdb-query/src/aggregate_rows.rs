@@ -9,7 +9,7 @@
 //! part order gives. Float sums are summed per part, then the part sums in
 //! part order.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use rushdb_types::occurrence::OccurrenceValue;
 
@@ -258,6 +258,8 @@ pub(crate) struct RowPlan<'r> {
     alias_specs: Vec<RelatedSpec>,
     counts: Vec<(usize, Source<'r>)>,
     count_names: Vec<String>,
+    /// Per count slot: whether it counts distinct values.
+    count_distinct: Vec<bool>,
     sums: Vec<(usize, Source<'r>)>,
     expr_sums: Vec<(usize, &'r OutputExpr)>,
     expr_avgs: Vec<(usize, usize, &'r OutputExpr)>,
@@ -364,6 +366,10 @@ impl<'r> RowPlan<'r> {
                 (slot_of(&mut count_names, out), source)
             })
             .collect();
+        let count_distinct = count_names
+            .iter()
+            .map(|name| req.distinct_counts.contains(name))
+            .collect();
         let (mut sum_names, mut avg_names) = (Vec::new(), Vec::new());
         let sums = req
             .sums
@@ -416,6 +422,7 @@ impl<'r> RowPlan<'r> {
             alias_specs,
             counts,
             count_names,
+            count_distinct,
             sums,
             expr_sums,
             expr_avgs,
@@ -436,7 +443,11 @@ impl<'r> RowPlan<'r> {
     /// output expression or per-root row): rows can then be folded from
     /// resident columns by code. `None`: fold built rows.
     pub(crate) fn coded(&self) -> Option<CodedPlan> {
-        if self.per_row || !self.expr_sums.is_empty() || !self.expr_avgs.is_empty() {
+        if self.per_row
+            || !self.expr_sums.is_empty()
+            || !self.expr_avgs.is_empty()
+            || self.count_distinct.contains(&true)
+        {
             return None;
         }
         let key_slots = self
@@ -646,6 +657,8 @@ struct Group {
     root: Option<u64>,
     count_roots: u64,
     counts: Vec<u64>,
+    /// The values a distinct count has seen (empty for other counts).
+    seen: Vec<HashSet<Key>>,
     sums: Vec<Option<f64>>,
     avg_n: Vec<Option<u64>>,
     mins: Vec<Extreme>,
@@ -659,6 +672,7 @@ impl Group {
             root: None,
             count_roots: 0,
             counts: vec![0; plan.count_names.len()],
+            seen: vec![HashSet::new(); plan.count_names.len()],
             sums: vec![None; plan.sum_names.len()],
             avg_n: vec![None; plan.avg_names.len()],
             mins: vec![Extreme::default(); plan.min_names.len()],
@@ -680,8 +694,19 @@ impl Group {
 
     fn absorb(&mut self, later: Self) {
         self.count_roots += later.count_roots;
-        for (a, b) in self.counts.iter_mut().zip(later.counts) {
-            *a += b;
+        for ((a, seen), (b, later_seen)) in self
+            .counts
+            .iter_mut()
+            .zip(&mut self.seen)
+            .zip(later.counts.into_iter().zip(later.seen))
+        {
+            if seen.is_empty() && later_seen.is_empty() {
+                *a += b;
+            } else {
+                // A distinct count: a value both parts saw counts once.
+                seen.extend(later_seen);
+                *a = seen.len() as u64;
+            }
         }
         for (a, b) in self.sums.iter_mut().zip(later.sums) {
             *a = match (*a, b) {
@@ -932,6 +957,17 @@ fn render_extremes(out: &mut Map<String, Json>, names: &[String], extremes: &[Ex
     }
 }
 
+/// Count `key` once in distinct count `slot`; returns the bytes newly held.
+fn see(group: &mut Group, slot: usize, key: Key) -> usize {
+    let bytes = key.bytes().saturating_add(std::mem::size_of::<u64>());
+    if group.seen[slot].insert(key) {
+        group.counts[slot] += 1;
+        bytes
+    } else {
+        0
+    }
+}
+
 /// Feed one row's metrics to its group; returns the bytes newly held.
 fn apply(
     group: &mut Group,
@@ -941,19 +977,30 @@ fn apply(
 ) -> Result<usize, QueryError> {
     // `$count: "*"` counts distinct roots; each row is one root.
     group.count_roots += 1;
+    let mut added = 0usize;
     for (slot, source) in &plan.counts {
+        let distinct = plan.count_distinct[*slot];
         match source {
             Source::Alias(alias) => {
                 if let Some(related) = ctx.related(plan, alias)? {
                     Budget::WorkingSet.check(ctx.alias_budget, related.len().saturating_mul(64))?;
-                    group.counts[*slot] += related.len() as u64;
+                    if distinct {
+                        for ord in related {
+                            added = added.saturating_add(see(group, *slot, Key::UInt(ord)));
+                        }
+                    } else {
+                        group.counts[*slot] += related.len() as u64;
+                    }
                 }
             }
-            Source::Slot(field) => {
-                if cell(row, *field).is_some() {
-                    group.counts[*slot] += 1;
+            Source::Slot(field) => match cell(row, *field) {
+                Some(Cell::Null) if distinct => {}
+                Some(value) if distinct => {
+                    added = added.saturating_add(see(group, *slot, Key::of(value)));
                 }
-            }
+                Some(_) => group.counts[*slot] += 1,
+                None => {}
+            },
         }
     }
     for (slot, source) in &plan.sums {
@@ -999,7 +1046,6 @@ fn apply(
         *sum = Some(sum.unwrap_or(0.0) + value);
         group.avg_n[*avg] = Some(group.avg_n[*avg].unwrap_or(0) + n);
     }
-    let mut added = 0usize;
     for (extremes, metrics, is_min) in [
         (&mut group.mins, &plan.mins, true),
         (&mut group.maxs, &plan.maxs, false),
@@ -1076,6 +1122,27 @@ mod tests {
         b.offer(&Cell::Int(2), true);
         a.absorb(b, true);
         assert_eq!(a.render(), Some(serde_json::json!(2.0)));
+    }
+
+    #[test]
+    fn a_distinct_count_counts_each_value_once_across_parts() {
+        let req = AggregateRequest {
+            counts: vec![("cities".into(), "city".into())],
+            distinct_counts: ["cities".to_owned()].into(),
+            ..AggregateRequest::default()
+        };
+        let plan = RowPlan::new(&req, Vec::new());
+        assert!(plan.coded().is_none(), "folded from built rows only");
+        let (mut first, mut later) = (Group::new(&plan, Vec::new()), Group::new(&plan, Vec::new()));
+        for city in ["a", "b", "a"] {
+            see(&mut first, 0, Key::of(&Cell::Str(city.into())));
+        }
+        for city in ["b", "c"] {
+            see(&mut later, 0, Key::of(&Cell::Str(city.into())));
+        }
+        assert_eq!((first.counts[0], later.counts[0]), (2, 2));
+        first.absorb(later);
+        assert_eq!(first.counts[0], 3);
     }
 
     #[test]

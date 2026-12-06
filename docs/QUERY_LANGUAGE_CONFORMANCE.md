@@ -119,6 +119,10 @@ multiple-label sets.
 - [x] Relational SQL `INSERT`, `UPDATE`, and `DELETE` target tenant-visible
       record tables through a write-authorized protocol operation and publish
       as one version-checked LMPG batch. Relationship tables remain read-only.
+- [x] SQL `ALTER TABLE` on a record table: `RENAME COLUMN`, `DROP COLUMN`,
+      `ADD COLUMN ... NOT NULL [DEFAULT]` and `ALTER COLUMN ... SET/DROP NOT
+      NULL` / `SET/DROP DEFAULT`, each one LMPG commit on the label's records
+      (`docs/manual/languages/sql.md#table-ddl`). Other table DDL is refused.
 - [x] Pgwire uses the community `pgwire` crate with planner-derived prepared
       metadata and typed positional bind values.
 - [x] Capability discovery (`describe.queryLanguages`) reports each

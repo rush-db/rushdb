@@ -58,6 +58,8 @@ Each key of `select` is an output name; its value defines the output.
 | `{ "$count": "*" }` | Number of matched root records in the group. |
 | `{ "$count": "$record.field" }` | Number of records in the group that have the property. |
 | `{ "$count": "$alias" }` | Number of distinct related records bound to the alias. |
+| `{ "$count": "$record.field", "$distinct": true }` | Number of distinct values of the property in the group (SQL `COUNT(DISTINCT field)`); a `null` is not counted. |
+| `{ "$count": "$alias", "$distinct": true }` | Number of distinct related records across the group's roots (a record related to two roots counts once). |
 | `{ "$sum": "$record.field" }` | Sum of the numeric values. |
 | `{ "$sum": { "$multiply": ["$record.price", "$record.qty"] } }` | Sum of a per-record expression. |
 | `{ "$avg": "$record.field" }` | Mean of the numeric values. |
@@ -89,6 +91,9 @@ Value rules:
 - Group keys are the stored values: an integer `15` and a float `15.0` are
   different groups, as are a missing property (`"__missing__"`) and an
   explicit `null`.
+- A distinct count compares values as group keys do: `15` and `15.0` are two
+  values, and so are `"15"` and `15`. Every distinct value of a group is held
+  while the aggregation runs and counts toward `query-memory-max`.
 
 ## How `select` and `groupBy` shape the rows
 
@@ -341,6 +346,7 @@ collected record above it.
 | Limit | Value | Error when exceeded |
 |---|---|---|
 | Distinct groups (rows before paging) in one grouped or rolled-up aggregation | 1,000 | `resource_exhausted` (not retryable): "aggregate exceeds 1000 distinct groups" |
+| Distinct values a `$distinct` count holds | `query-memory-max`, with the rest of the working set (there is no count limit) | `resource_exhausted` (not retryable), as below |
 | Aggregation working set (match ordinals, the row being aggregated, every part's groups) | `resources.query-memory-max` (default 256 MiB), tightened by `context.queryMemoryMaxBytes`; never the response size limit | `resource_exhausted` (not retryable): "query working set would exceed query-memory-max (N bytes); raise --query-memory-max or narrow the filter" |
 | Returned rows, collected arrays included | The response size limit (`--body-limit`, default 16 MiB): each row is charged by its serialized size as it is rendered | `resource_exhausted` (not retryable): "response would exceed the response size limit (N bytes); raise --body-limit or request a smaller page" |
 | `$avg` `$precision` | 15 | Clamped to 15 |
@@ -377,7 +383,12 @@ groups every part holds count toward `query-memory-max` together.
 Cancellation and the request deadline stop every part.
 
 > **Note:** A global `{ "$count": "*" }` with no predicate on a single label
-> is answered from the label catalog in constant time. Any other count
+> is answered from the label catalog in constant time. So is a distinct
+> count of a property (`"$distinct": true`) with no predicate and no
+> `groupBy` on a single label: it is the number of the property's entries in
+> the label's value dictionary, read without reading a record (unless the
+> property holds arrays, values of several types, or values too long for the
+> dictionary). A filtered or alias distinct count holds each value it sees. Any other count
 > evaluates the match set but never reconstructs record contents unless a
 > predicate requires it.
 

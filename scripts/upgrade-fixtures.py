@@ -219,7 +219,7 @@ def verify(directory, binary):
         port = int(args[args.index("--port") + 1])
         with tempfile.TemporaryDirectory() as scratch:
             data = os.path.join(scratch, "data")
-            shutil.copytree(os.path.join(directory, mode), data)
+            shutil.copytree(os.path.join(directory, mode), data, symlinks=True)
             env = dict(os.environ, RUSHDB_TOKEN=TOKEN, RUSHDB_DATA_DIR=data)
             for start in (1, 2):
                 log = open(os.path.join(scratch, f"start-{start}.log"), "w+")
@@ -426,7 +426,7 @@ def rollback_case(binary, version, work, w, stop):
         # stops cleanly, as the upgrading guide says (an offline base that
         # 3.0.15 or earlier takes right after an unclean stop can miss the
         # newest commits). The killed directory itself is what upgrades.
-        shutil.copytree(os.path.join(work, mode), os.path.join(work, f"{mode}-old"))
+        shutil.copytree(os.path.join(work, mode), os.path.join(work, f"{mode}-old"), symlinks=True)
         if stop == "killed":
             serve_image(version, work, f"{mode}-old", mode, lambda port: None)
         code, output = image_run(version, work, [
@@ -465,12 +465,14 @@ def rollback_case(binary, version, work, w, stop):
             port, "after a restore of a base the build under test took", 1, after_write),
             data=f"{mode}-restored-new")
 
-        # Back: the earlier release refuses the upgraded directory and
+        # Back: the earlier release refuses the upgraded directory (a newer
+        # store format at open, or a newer command format in the WAL) and
         # restores the base taken before the upgrade.
         code, output = image_run(version, work, [
             "--data-dir", f"/work/{mode}", *args,
         ], timeout=60)
-        if code == 0 or "unsupported storage format version" not in output:
+        refusals = ("unsupported storage format version", "malformed command: command version")
+        if code == 0 or not any(refusal in output for refusal in refusals):
             raise SystemExit(f"{case}: the upgraded directory was not refused "
                              f"({code})\n{output}")
         code, output = image_run(version, work, [

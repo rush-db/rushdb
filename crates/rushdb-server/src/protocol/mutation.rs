@@ -49,14 +49,35 @@ impl ProtocolExecutor<'_> {
                     }
                 }
                 if language == StatementLanguage::Sql {
-                    let result = rushdb_sql::execute_sql_mutation_in_view_with_budget(
-                        &self.node.lmpg(),
-                        std::sync::Arc::clone(execution_context.read_view()),
-                        &statement,
-                        parameters.as_ref(),
-                        execution_context.remaining_budget(),
-                        Some(self.node.text_indexes()),
+                    if let Some(ddl) =
+                        rushdb_sql::parse_table_ddl(&statement).map_err(sql_failed)?
+                    {
+                        let result = rushdb_sql::execute_table_ddl(&self.node.lmpg(), &ddl)
+                            .map_err(sql_failed)?;
+                        return Ok(Response::StatementMutation {
+                            total: 0,
+                            rows: vec![],
+                            affected: result.affected,
+                            commit_index: result.commit_index,
+                            status: None,
+                        });
+                    }
+                    let lmpg = self.node.lmpg();
+                    let result = statement_with_fallback(
+                        &lmpg,
+                        execution_context.read_view(),
+                        |view| {
+                            rushdb_sql::execute_sql_mutation_in_view(
+                                &lmpg,
+                                std::sync::Arc::clone(view),
+                                &statement,
+                                parameters.as_ref(),
+                                Some(self.node.text_indexes()),
+                            )
+                        },
+                        |error| matches!(error, rushdb_sql::SqlError::WriteConflict(_)),
                     )
+                    .map_err(|error| sql_failed(rushdb_sql::SqlError::Commit(error)))?
                     .map_err(sql_failed)?;
                     let rows = result
                         .rows
@@ -227,12 +248,18 @@ impl ProtocolExecutor<'_> {
                         }
                         let cancelled =
                             || is_cancelled() || execution_context.check_deadline().is_err();
-                        let affected = rushdb_mongodb::execute_mutation_in_view_with_cancel(
-                            &self.node.lmpg(),
+                        let lmpg = self.node.lmpg();
+                        let affected = statement_with_fallback(
+                            &lmpg,
                             execution_context.read_view(),
-                            &statement,
-                            &cancelled,
+                            |view| {
+                                rushdb_mongodb::execute_mutation_in_view_with_cancel(
+                                    &lmpg, view, &statement, &cancelled,
+                                )
+                            },
+                            |error: &String| error.contains(rushdb_storage::SERIALIZABLE_CONFLICT),
                         )
+                        .map_err(execution_failed)?
                         .map_err(execution_failed)?;
                         return Ok(Response::StatementMutation {
                             total: 0,
@@ -246,6 +273,9 @@ impl ProtocolExecutor<'_> {
                 execution_context
                     .check_deadline()
                     .map_err(|error| execution_failed(error.to_string()))?;
+                // Not re-run with the tenant's commits held: the statement
+                // runs on its own large-stack thread, which does not hold
+                // the lane, and it stages at most MUTATION_MAX_NODES.
                 let result = rushdb_language::execute_mutation_in_view_with_limits(
                     &self.node.lmpg(),
                     execution_context.read_view(),
@@ -253,10 +283,10 @@ impl ProtocolExecutor<'_> {
                     &statement,
                     parameters.as_ref(),
                     rushdb_language::MUTATION_MAX_NODES,
-                    execution_context
-                        .remaining_budget()
-                        .unwrap_or(rushdb_language::MUTATION_MAX_BYTES)
-                        .min(rushdb_language::MUTATION_MAX_BYTES),
+                    // The staging layer is the statement's working set, not
+                    // its answer: the response size limit bounds only the
+                    // rows a RETURN sends back.
+                    rushdb_language::MUTATION_MAX_BYTES,
                     &|| execution_context.check_active().is_err(),
                     Some(self.node.text_indexes()),
                 )
@@ -441,7 +471,67 @@ impl ProtocolExecutor<'_> {
                     .map_err(execution_failed)?;
                 Ok(Response::mutation(affected))
             }
-            Mutation::DeleteProperty { name } => {
+            Mutation::DeleteProperty {
+                name,
+                label: Some(label),
+            } => {
+                execution_context
+                    .check_deadline()
+                    .map_err(|error| execution_failed(error.to_string()))?;
+                let change = self
+                    .node
+                    .lmpg()
+                    .delete_label_property(&label, &name)
+                    .map_err(|error| execution_failed(error.to_reason()))?;
+                if change.records == 0 {
+                    return Err(ProtocolError::new(
+                        ErrorCode::NotFound,
+                        format!("no record of `{label}` has a property `{name}`"),
+                    ));
+                }
+                Ok(Response::mutation(change.records))
+            }
+            Mutation::RenameProperty { label, from, to } => {
+                execution_context
+                    .check_deadline()
+                    .map_err(|error| execution_failed(error.to_string()))?;
+                let change = self
+                    .node
+                    .lmpg()
+                    .rename_property(&label, &from, &to)
+                    .map_err(|error| execution_failed(error.to_reason()))?;
+                Ok(Response::mutation(change.records))
+            }
+            Mutation::RequireProperty {
+                label,
+                property,
+                default,
+            } => {
+                execution_context
+                    .check_deadline()
+                    .map_err(|error| execution_failed(error.to_string()))?;
+                let declared = self
+                    .node
+                    .lmpg()
+                    .declare_required(&label, &property, default.as_ref())
+                    .map_err(|error| execution_failed(error.to_reason()))?;
+                Ok(Response::mutation(declared.filled))
+            }
+            Mutation::DropRequiredProperty { label, property } => {
+                let dropped = self
+                    .node
+                    .lmpg()
+                    .drop_required(&label, &property)
+                    .map_err(|error| execution_failed(error.to_reason()))?;
+                if !dropped {
+                    return Err(ProtocolError::new(
+                        ErrorCode::NotFound,
+                        format!("`{label}` does not require `{property}`"),
+                    ));
+                }
+                Ok(Response::mutation(1))
+            }
+            Mutation::DeleteProperty { name, label: None } => {
                 let result = self
                     .node
                     .delete_property_with_execution_context(execution_context, &name)
@@ -561,4 +651,47 @@ pub(super) fn scalar_properties(properties: &serde_json::Value) -> Result<(), Pr
         }
     }
     Ok(())
+}
+
+/// Re-runs of a statement with the tenant's commits held before its
+/// conflict is returned. Inside the hold only commits admitted before it
+/// can still conflict, and each re-run's view includes the ones published
+/// so far, so a second attempt is the norm.
+const HELD_ATTEMPTS: usize = 4;
+
+/// Run an autocommit statement (one outside an explicit transaction)
+/// optimistically at the request's pinned `view`; if a concurrent write
+/// invalidated what it read, run it again at a fresh view with the tenant's
+/// commits held ([`rushdb_lmpg::Lmpg::with_writes_held`]).
+///
+/// Optimistic first, because most statements commit without contention
+/// and holding the lane makes other writers to the tenant wait. The
+/// fallback is what keeps a long statement (a label-wide `UPDATE`, an
+/// `updateMany` over a million records) from being refused forever by a
+/// trickle of small writes that each commit while it runs. Either way the
+/// statement is applied whole, at one snapshot, or not at all; a statement
+/// inside a transaction keeps first-committer-wins and is not re-run.
+///
+/// The outer error is a fenced store; the inner one is the statement's.
+fn statement_with_fallback<T, E>(
+    lmpg: &rushdb_lmpg::Lmpg,
+    view: &std::sync::Arc<rushdb_storage::ReadView>,
+    run: impl Fn(&std::sync::Arc<rushdb_storage::ReadView>) -> Result<T, E>,
+    conflicted: impl Fn(&E) -> bool,
+) -> Result<Result<T, E>, String> {
+    match run(view) {
+        Err(error) if conflicted(&error) => {}
+        outcome => return Ok(outcome),
+    }
+    lmpg.with_writes_held(|| {
+        let mut attempt = 1;
+        loop {
+            let view = std::sync::Arc::new(lmpg.store.read_view().map_err(|e| e.to_string())?);
+            match run(&view) {
+                Err(error) if conflicted(&error) && attempt < HELD_ATTEMPTS => attempt += 1,
+                outcome => return Ok(outcome),
+            }
+        }
+    })
+    .map_err(|error| error.to_string())?
 }

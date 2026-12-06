@@ -92,6 +92,15 @@ pub(crate) fn expand(
             txn.put(k::index_def_key(t, *id), encode_def(&def));
             Ok(())
         }
+        Mutation::RetargetIndex { id, property } => {
+            let mut def = def_by_id(txn, t, *id)?;
+            if property.is_empty() || matches!(def.state, IndexState::Dropping { .. }) {
+                return Err(builder(format!("index {} cannot be retargeted", def.name)));
+            }
+            def.property.clone_from(property);
+            txn.put(k::index_def_key(t, *id), encode_def(&def));
+            Ok(())
+        }
         Mutation::DropIndex { name } => {
             let id = id_by_name(txn, t, name)?
                 .ok_or_else(|| builder(format!("index {name} does not exist")))?;

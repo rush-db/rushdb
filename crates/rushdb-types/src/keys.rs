@@ -1155,6 +1155,41 @@ pub fn index_name_key(tenant: TenantId, name: &str) -> Vec<u8> {
     out
 }
 
+// ---- required properties ----------------------------------------------
+
+/// Prefix of every required-property rule of a tenant: `meta/required/`
+/// then the label and the normalized property name as length-prefixed
+/// strings. The value is the default as JSON text, empty for none.
+#[must_use]
+pub fn required_prefix(tenant: TenantId) -> Vec<u8> {
+    key(tenant, &[P_META, b"required", b""])
+}
+
+/// Prefix of the required-property rules of `label`.
+#[must_use]
+pub fn required_label_prefix(tenant: TenantId, label: &str) -> Vec<u8> {
+    let mut out = required_prefix(tenant);
+    push_str(&mut out, label);
+    out
+}
+
+/// Key of the rule requiring `property` on the records of `label`.
+#[must_use]
+pub fn required_key(tenant: TenantId, label: &str, property: &str) -> Vec<u8> {
+    let mut out = required_label_prefix(tenant, label);
+    push_str(&mut out, property);
+    out
+}
+
+/// The `(label, property)` of a [`required_key`].
+#[must_use]
+pub fn parse_required_key(tenant: TenantId, key: &[u8]) -> Option<(String, String)> {
+    let rest = key.strip_prefix(required_prefix(tenant).as_slice())?;
+    let (label, pos) = read_str(rest, 0)?;
+    let (property, end) = read_str(rest, pos)?;
+    (end == rest.len()).then(|| (label.to_owned(), property.to_owned()))
+}
+
 /// Prefix of one unique index's claims.
 #[must_use]
 pub fn unique_claim_prefix(tenant: TenantId, id: u32) -> Vec<u8> {

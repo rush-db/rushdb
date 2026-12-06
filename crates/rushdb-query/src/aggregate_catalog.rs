@@ -108,6 +108,114 @@ pub(crate) fn dictionary_grouped_count(
     Ok(Some(buckets))
 }
 
+/// Distinct counts (`{"$count": "$record.f", "$distinct": true}`, beside
+/// any `$count: "*"`), over one label with no filter, traversal or grouping:
+/// each is the number of the property's entries in the value dictionary
+/// under the label (explicit nulls are not entries), so no record is read.
+/// `None` when the shape needs the record loop, or when a counted property
+/// is stored in a way the dictionary does not count exactly (several typed
+/// definitions, arrays, values too long for it).
+///
+/// # Errors
+/// Returns storage errors, a corrupt dictionary row, or
+/// [`QueryError::Cancelled`] (polled per dictionary entry).
+pub(crate) fn dictionary_distinct_count(
+    lmpg: &Lmpg,
+    req: &AggregateRequest,
+    snap: &QuerySnapshot,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<Option<Vec<GroupBucket>>, QueryError> {
+    use rushdb_lmpg::derived;
+    use rushdb_types::ids::OwnerKind;
+    use rushdb_types::model::TypeState;
+    // Without a filter there is no traversal alias: every counted field is
+    // a property of the label's records.
+    let counted_fields = req
+        .counts
+        .iter()
+        .all(|(out, field)| field == "*" || req.distinct_counts.contains(out));
+    if req.distinct_counts.is_empty()
+        || !counted_fields
+        || !req.group_by.is_empty()
+        || req.labels.len() != 1
+        || req.where_.is_some()
+        || !req.related.is_empty()
+        || req.time_bucket.is_some()
+        || !req.plain_fields.is_empty()
+        || !req.collects.is_empty()
+        || !req.sums.is_empty()
+        || !req.mins.is_empty()
+        || !req.maxs.is_empty()
+        || !req.outputs.is_empty()
+        || !req.expr_sums.is_empty()
+        || !req.expr_avgs.is_empty()
+        || !req.avg_terms.is_empty()
+        || !req.hidden_outputs.is_empty()
+        || rushdb_lmpg::heal::untrusted(snap.as_ref(), lmpg.tenant, &req.labels)
+    {
+        return Ok(None);
+    }
+    let tenant = lmpg.tenant;
+    let label = &req.labels[0];
+    let labels = std::slice::from_ref(label);
+    let mut bucket = GroupBucket {
+        count_roots: derived::label_count(snap, tenant, label)?,
+        ..GroupBucket::default()
+    };
+    for (out, field) in &req.counts {
+        if field == "*" {
+            continue;
+        }
+        let norm = normalize(field);
+        if norm.is_empty() || rushdb_types::value::is_reserved_name(&norm) {
+            return Ok(None);
+        }
+        let held = match crate::planner::family_id(snap, tenant, &norm)? {
+            Some(fid) => definitions_held_under(snap, tenant, fid, label)?,
+            None => Vec::new(),
+        };
+        let distinct = match held[..] {
+            [] | [(TypeState::Unresolved, _, _)] => 0,
+            [(TypeState::Known(_), pid, _)] => {
+                let (_, array_labels) =
+                    derived::array_markers(snap, tenant, OwnerKind::Record, pid)?;
+                if array_labels.iter().any(|l| l == label)
+                    || derived::long_values(snap, tenant, OwnerKind::Record, pid, labels)? > 0
+                {
+                    return Ok(None);
+                }
+                let mut entries = 0u64;
+                let mut cancelled = false;
+                derived::for_each_dictionary_entry(
+                    snap,
+                    tenant,
+                    OwnerKind::Record,
+                    pid,
+                    labels,
+                    &mut |_, owners| {
+                        cancelled = is_cancelled();
+                        if owners > 0 {
+                            entries += 1;
+                        }
+                        !cancelled
+                    },
+                )?;
+                if cancelled {
+                    return Err(QueryError::Cancelled);
+                }
+                entries
+            }
+            // Type drift: a value of each type counts apart, as the record
+            // loop keys them; let it decide.
+            _ => return Ok(None),
+        };
+        bucket
+            .counts
+            .insert(out.clone(), Json::Number(distinct.into()));
+    }
+    Ok(Some(vec![bucket]))
+}
+
 /// The typed definitions of family `fid` that records of `label` hold:
 /// `(type state, pid, owners under the label)`.
 fn definitions_held_under(

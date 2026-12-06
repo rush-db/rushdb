@@ -135,7 +135,7 @@ def main():
         if any(b'"scalar"' in content for content in before.values()):
             raise SystemExit(f"{version}'s segment manifests already name a scalar")
         data = os.path.join(scratch, "under-test")
-        shutil.copytree(original, data)
+        shutil.copytree(original, data, symlinks=True)
         for start in (1, 2):
             log = open(os.path.join(scratch, f"start-{start}.log"), "w+")
             server = subprocess.Popen([binary, "serve", "--listen", "127.0.0.1", "--port", str(port),

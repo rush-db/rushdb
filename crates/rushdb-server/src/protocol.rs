@@ -833,6 +833,8 @@ mod request_bounds;
 pub(crate) use request_bounds::effective_deadline_ms;
 use request_bounds::request_limits;
 #[cfg(test)]
+mod bulk_statement_tests;
+#[cfg(test)]
 mod request_bounds_tests;
 #[cfg(test)]
 mod statement_text_search_tests;

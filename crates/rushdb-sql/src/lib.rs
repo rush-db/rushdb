@@ -47,9 +47,11 @@ mod lookup_join;
 mod pg_catalog;
 mod scan_provider;
 mod session;
+mod table_ddl;
 mod text_search;
 
 pub use session::bind_session_functions;
+pub use table_ddl::{execute_table_ddl, execute_table_ddl_async, parse_table_ddl, TableDdl};
 
 fn ensure_sync_context() -> Result<(), SqlError> {
     if tokio::runtime::Handle::try_current().is_ok() {
@@ -1019,46 +1021,41 @@ pub async fn execute_sql_mutation_async(
     parameters: Option<&Json>,
 ) -> Result<SqlMutationResult, SqlError> {
     let snapshot = Arc::new(lmpg.store.read_view()?);
-    execute_sql_mutation_async_in_view(lmpg, snapshot, sql, parameters, None, None).await
+    execute_sql_mutation_async_in_view(lmpg, snapshot, sql, parameters, None).await
 }
 
-/// Execute a SQL mutation against a caller-owned pinned view and cumulative
-/// result budget. The commit remains optimistic against that pinned version.
+/// Execute a SQL mutation against a caller-owned pinned view. The commit
+/// remains optimistic against that pinned version. The answer is the
+/// affected count, so no response budget applies; the planned writes are
+/// charged to `query-memory-max`.
 ///
 /// # Errors
 /// Returns the same parse, storage, resource, identity, and commit errors as
 /// [`execute_sql_mutation`].
-pub fn execute_sql_mutation_in_view_with_budget(
+pub fn execute_sql_mutation_in_view(
     lmpg: &Lmpg,
     snapshot: Arc<ReadView>,
     sql: &str,
     parameters: Option<&Json>,
-    max_result_bytes: Option<usize>,
     text: Option<&Arc<TextIndexes>>,
 ) -> Result<SqlMutationResult, SqlError> {
     block_on(execute_sql_mutation_async_in_view(
-        lmpg,
-        snapshot,
-        sql,
-        parameters,
-        max_result_bytes,
-        text,
+        lmpg, snapshot, sql, parameters, text,
     ))
 }
 
-/// Async form of [`execute_sql_mutation_in_view_with_budget`].
+/// Async form of [`execute_sql_mutation_in_view`].
 ///
 /// # Errors
-/// Returns the same errors as [`execute_sql_mutation_in_view_with_budget`].
+/// Returns the same errors as [`execute_sql_mutation_in_view`].
 pub async fn execute_sql_mutation_async_in_view(
     lmpg: &Lmpg,
     snapshot: Arc<ReadView>,
     sql: &str,
     parameters: Option<&Json>,
-    max_result_bytes: Option<usize>,
     text: Option<&Arc<TextIndexes>>,
 ) -> Result<SqlMutationResult, SqlError> {
-    dml::execute(lmpg, snapshot, sql, parameters, max_result_bytes, text).await
+    dml::execute(lmpg, snapshot, sql, parameters, text).await
 }
 
 /// Describe a read-only statement's parameter types and result columns.

@@ -798,6 +798,11 @@ pub struct StorageResources {
     /// concurrent commits a window to join one fsync (V2 WAL batching tuning).
     /// 0 = no linger (flush immediately).
     pub max_group_delay_ms: u64,
+    /// The longest a commit waits while another statement holds its
+    /// tenant's commits (a SQL or MongoDB statement re-run after a write
+    /// conflict) before it fails with a retryable resource error. 0 = no
+    /// limit.
+    pub held_commits_wait_ms: u64,
     /// Target size of one segmented WAL file before it is sealed and a new
     /// segment starts (log-first). Must be at least 64 KiB.
     pub log_segment_bytes: u64,
@@ -906,6 +911,7 @@ impl Default for StorageResources {
             max_group_count: 0,
             max_group_bytes: 0,
             max_group_delay_ms: 0,
+            held_commits_wait_ms: 10_000,
             log_segment_bytes: 64 * 1024 * 1024,
             // 128 MiB holds a useful ANN/Tantivy generation set; the previous
             // 32 MiB shared pool made ANN builds fail at a few thousand

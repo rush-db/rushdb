@@ -187,7 +187,9 @@ capability scope needed.
 | `deleteRecord` | Delete a record by id. | `mutate.deleteRecord` |
 | `retypeRecord` | Change a record's primary label. | `mutate.retypeRecord` |
 | `deleteRecords` | Delete every record matching a query. | `mutate.deleteRecords` |
-| `deleteProperty` | Remove a property from the whole tenant. | `mutate.deleteProperty` |
+| `deleteProperty` | Remove a property from the whole tenant, or from one `label`'s records. | `mutate.deleteProperty` |
+| `renameProperty` | Rename a property on one label's records; its indexes follow. | `mutate.renameProperty` |
+| `requireProperty` / `dropRequiredProperty` | Require a property on a label's records (optional `default`), or stop requiring it. | `mutate.requireProperty` / `mutate.dropRequiredProperty` |
 | `linkRecords` / `unlinkRecords` | Link or unlink records matched by label, key and predicate. | `mutate.linkRecords` / `mutate.unlinkRecords` |
 | `retypeRelations` | Rename a relationship type between two labels. | `mutate.retypeRelations` |
 | `linkRecordsById` / `unlinkRecordsById` | Link or unlink explicit record ids. | `mutate.linkRecordsById` / `mutate.unlinkRecordsById` |

@@ -214,11 +214,10 @@ fn dml_reads_the_pinned_version_and_refuses_a_stale_commit() {
         graph.store.gc(u64::MAX).unwrap();
         // The DML read runs on the pinned version: it finds the row by its old
         // name, and committing the delta at that stale version is refused.
-        let stale = execute_sql_mutation_in_view_with_budget(
+        let stale = execute_sql_mutation_in_view(
             graph,
             Arc::clone(&snapshot),
             "UPDATE person SET name = 'stale write' WHERE name = 'before'",
-            None,
             None,
             None,
         );

@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use rushdb_lmpg::plan::FieldChange;
 use rushdb_lmpg::{BatchOp, BatchTx, Lmpg};
-use rushdb_storage::ReadView;
+use rushdb_storage::{ReadRecorder, ReadView};
 use serde_json::{json, Map, Value};
 
 mod text;
@@ -745,7 +745,19 @@ fn execute_mutation_inner(
         // values. Matched updates are expanded per record below so `$inc`
         // reads the current numeric value and `$unset` removes the field.
         let upsert_fields = extract_update_fields(mutation, None)?;
-        let refs = matching_records(lmpg, source_view, &label, &filter, is_cancelled)?;
+        // Every update is computed from one snapshot and committed at once,
+        // only if no later commit wrote what it read (the matched records,
+        // the label and index ranges the filter scanned): all applied, or
+        // none. Writes to other records and labels do not refuse it.
+        let snap = match source_view {
+            Some(view) => Arc::clone(view),
+            None => Arc::new(lmpg.store.read_view().map_err(|e| e.to_string())?),
+        };
+        let reads = Arc::new(ReadRecorder::new(&rushdb_types::keys::tenant_prefix(
+            lmpg.tenant,
+        )));
+        let view = snap.recording(Arc::clone(&reads));
+        let refs = matching_records(lmpg, Some(&view), &label, &filter, is_cancelled)?;
         if refs.is_empty() {
             if upd.get("upsert").and_then(Value::as_bool).unwrap_or(false) {
                 let mut doc_map = Map::new();
@@ -768,19 +780,13 @@ fn execute_mutation_inner(
             }
             return Ok(0);
         }
-        // Every update is computed from one snapshot and committed at once,
-        // only if the tenant has not changed since: all applied, or none.
-        let snap = match source_view {
-            Some(view) => Arc::clone(view),
-            None => Arc::new(lmpg.store.read_view().map_err(|e| e.to_string())?),
-        };
         let mut batch = lmpg.begin_batch();
         for (rr, _id) in refs.into_iter().take(if is_many { usize::MAX } else { 1 }) {
             if is_cancelled() {
                 return Err("mongo: mutation cancelled".into());
             }
             let current =
-                rushdb_lmpg::reconstruct::reconstruct_record(&snap, lmpg.tenant, rr.ordinal)
+                rushdb_lmpg::reconstruct::reconstruct_record(&view, lmpg.tenant, rr.ordinal)
                     .map_err(|e| e.to_string())?
                     .ok_or("mongo: record vanished")?;
             batch.ops.push(BatchOp::UpdateFields {
@@ -790,7 +796,7 @@ fn execute_mutation_inner(
                 fields: extract_update_fields(mutation, current.as_object())?,
             });
         }
-        return run_counted(lmpg, batch, Some(snap.commit_index()));
+        return run_counted(lmpg, batch, Some((snap.commit_index(), &reads)));
     }
 
     if let Some(del) = obj.get("deleteOne").or_else(|| obj.get("deleteMany")) {
@@ -813,13 +819,20 @@ fn execute_mutation_inner(
     Err("mongo: unsupported write command (expected insertOne/insertMany/updateOne/updateMany/deleteOne/deleteMany)".into())
 }
 
-/// Commit `batch` as one atomic commit (at `snapshot` when given: refused
-/// if the tenant changed since) and return its operation count.
-fn run_counted(lmpg: &Lmpg, batch: BatchTx, snapshot: Option<u64>) -> Result<u64, String> {
+/// Commit `batch` as one atomic commit (planned at `snapshot` when given:
+/// refused if a later commit wrote what the recorder saw it read) and return
+/// its operation count.
+fn run_counted(
+    lmpg: &Lmpg,
+    batch: BatchTx,
+    snapshot: Option<(u64, &ReadRecorder)>,
+) -> Result<u64, String> {
     let affected = batch.ops.len() as u64;
     if affected > 0 {
         match snapshot {
-            Some(version) => lmpg.run_batch_at_version(batch, version),
+            Some((version, reads)) => {
+                lmpg.run_batch_at_version_with_reads(batch, version, reads.dependencies())
+            }
             None => lmpg.run_batch(batch),
         }
         .map_err(|e| e.to_reason())?;
@@ -955,6 +968,29 @@ fn extract_update_fields(
                     out.push((k.clone(), FieldChange::Delete));
                 }
             }
+            "$rename" => {
+                // Per document: the value moves to the new name with its
+                // type. A label-wide rename that also moves the label's
+                // indexes is `ALTER TABLE ... RENAME COLUMN` (or the native
+                // `renameProperty`).
+                let spec = spec.as_object().ok_or("mongo: $rename must be an object")?;
+                for (from, to) in spec {
+                    let to = to.as_str().ok_or("mongo: $rename values must be strings")?;
+                    if to == from {
+                        return Err(format!("mongo: $rename of `{from}` to itself"));
+                    }
+                    let Some(value) = current.and_then(|doc| doc.get(from)) else {
+                        continue;
+                    };
+                    let moved = if value.is_null() {
+                        FieldChange::ExplicitNull
+                    } else {
+                        FieldChange::Set(value.clone())
+                    };
+                    out.push((to.to_owned(), moved));
+                    out.push((from.clone(), FieldChange::Delete));
+                }
+            }
             _ => return Err(format!("mongo: unsupported update operator {op}")),
         }
     }
@@ -1004,10 +1040,11 @@ fn matching_records(
     filter: &Value,
     is_cancelled: &dyn Fn() -> bool,
 ) -> Result<Vec<(rushdb_lmpg::RecordRef, String)>, String> {
+    // Every match (no page limit): the read is bounded by
+    // `query-memory-max`, never cut to a prefix.
     let query = json!({
         "labels": [label],
         "where": filter_literals(filter),
-        "limit": 1_000_000,
     });
     let parsed = rushdb_query::document::parse_document(&query).map_err(|e| e.to_string())?;
     let snap = match source_view {

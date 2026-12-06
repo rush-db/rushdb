@@ -543,12 +543,16 @@ pub fn expand_commit(ci: u64, batch: &CommitBatch, txn: &mut Txn) -> Result<(), 
             }
             Mutation::DefineIndex { .. }
             | Mutation::RebuildIndex { .. }
+            | Mutation::RetargetIndex { .. }
             | Mutation::IndexBackfill { .. }
             | Mutation::DropIndex { .. }
             | Mutation::IndexDrop { .. }
             | Mutation::IndexApplied { .. } => {
                 crate::index::expand(t, ci, m, txn)?;
                 unique.reset();
+            }
+            Mutation::DeclareRequired { .. } | Mutation::DropRequired { .. } => {
+                crate::required::expand(t, m, txn);
             }
             // The store writes these itself, in batches of store metadata
             // only, which never reach the expander.
@@ -663,6 +667,8 @@ pub fn expand_commit(ci: u64, batch: &CommitBatch, txn: &mut Txn) -> Result<(), 
             }
         }
     }
+    // Every record whose occurrences or header the commit changed.
+    crate::required::enforce(txn, t, text_owners.keys().copied())?;
     crate::index::mark_text_pending(t, ci, &text_owners, txn)?;
     crate::index::mark_structural_pending(t, ci, &topology, txn)?;
     Ok(())

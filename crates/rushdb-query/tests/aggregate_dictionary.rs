@@ -181,3 +181,95 @@ fn a_grouped_count_orders_and_pages_its_rows() {
     assert_eq!(rows[0].keys["hour"], json!(1));
     assert_eq!(rows[0].count_roots, 10);
 }
+
+/// `{"$count": property, "$distinct": true}` over the label, with a
+/// field-counting metric beside it when `by_records` (which the dictionary
+/// cannot answer, so the record loop does).
+fn distinct_count(property: &str, by_records: bool) -> AggregateRequest {
+    let mut counts = vec![("n".into(), "*".into()), ("d".into(), property.into())];
+    if by_records {
+        counts.push(("m".into(), "zzz".into()));
+    }
+    AggregateRequest {
+        labels: vec!["Trip".into()],
+        counts,
+        distinct_counts: ["d".to_owned()].into(),
+        ..Default::default()
+    }
+}
+
+fn distinct_of(buckets: &[GroupBucket]) -> u64 {
+    buckets[0]
+        .counts
+        .get("d")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+}
+
+#[test]
+fn distinct_counts_from_the_dictionary_equal_the_record_loop() {
+    let (store, lmpg) = store();
+    for i in 0..60u32 {
+        let mut fields: Vec<(&str, Value)> = vec![
+            ("vendor", json!(if i % 3 == 0 { "A" } else { "B" })),
+            ("hour", json!(i % 5)),
+            ("fare", json!(f64::from(i % 4) * 2.5)),
+            ("paid", json!(i % 2 == 0)),
+            ("at", json!(format!("2026-01-{:02}T00:00:00Z", i % 3 + 1))),
+            // Type drift: an integer on some records, text on others.
+            ("code", if i % 2 == 0 { json!(i % 3) } else { json!("x") }),
+        ];
+        if i % 7 == 0 {
+            fields.push(("tip", Value::Null));
+        } else if i % 7 < 4 {
+            fields.push(("tip", json!(i % 2)));
+        }
+        put(&lmpg, "Trip", fields);
+    }
+    for i in 0..9 {
+        put(
+            &lmpg,
+            "Other",
+            vec![("vendor", json!("C")), ("hour", json!(i + 10))],
+        );
+    }
+    for (property, expected) in [
+        ("vendor", 2),
+        ("hour", 5),
+        ("fare", 4),
+        ("paid", 2),
+        ("at", 3),
+        ("tip", 2),
+        ("code", 4),
+        ("nowhere", 0),
+    ] {
+        let (catalog, total) = run(&store, &lmpg, &distinct_count(property, false));
+        let (records, _) = run(&store, &lmpg, &distinct_count(property, true));
+        assert_eq!(distinct_of(&catalog), expected, "{property}");
+        assert_eq!(distinct_of(&catalog), distinct_of(&records), "{property}");
+        assert_eq!(catalog[0].count_roots, 60, "{property}");
+        assert_eq!(total, 60, "{property}");
+    }
+}
+
+#[test]
+fn an_unfiltered_distinct_count_reads_no_record() {
+    let (store, lmpg) = store();
+    for i in 0..200u32 {
+        put(
+            &lmpg,
+            "Trip",
+            vec![("vendor", json!(format!("v{}", i % 3)))],
+        );
+    }
+    let view = Arc::new(store.read_view().unwrap());
+    read_accounting::enable(true);
+    let _ = read_accounting::take_local();
+    let (buckets, _) =
+        aggregate_with_cancel_in_view(&lmpg, &distinct_count("vendor", false), &|| false, view)
+            .unwrap();
+    let reads: u64 = read_accounting::take_local().values().sum();
+    read_accounting::enable(false);
+    assert!(reads < 50, "{reads} backend reads for 200 records");
+    assert_eq!(distinct_of(&buckets), 3);
+}

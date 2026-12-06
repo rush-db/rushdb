@@ -119,7 +119,8 @@ jobs:
     uses: ./.github/workflows/dockerhub-description.yml
     with:
       tag: ${{ github.event.release.tag_name || inputs.tag }}
-    secrets: inherit
+    secrets:
+      DOCKER_HUB_PASSWORD: ${{ secrets.DOCKER_HUB_PASSWORD }}
 
   # The chart is versioned with the engine: version and appVersion come from
   # the tag, so `helm install` pulls the image of the same release.
