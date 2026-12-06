@@ -115,13 +115,14 @@ pub(super) async fn ready(State(state): State<AppState>) -> Response {
             }),
         );
     }
-    if !state.node.disk_space_ok() {
+    if let Some((free, threshold)) = state.node.disk_space_short() {
         return json(
             StatusCode::SERVICE_UNAVAILABLE,
             &serde_json::json!({
                 "status": "not_ready",
                 "reason": "free disk below threshold",
-                "diskSpaceThresholdPercent": state.node.disk_space_threshold_percent(),
+                "diskFreePercent": free,
+                "diskSpaceThresholdPercent": threshold,
             }),
         );
     }

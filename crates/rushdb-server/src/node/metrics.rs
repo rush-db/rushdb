@@ -15,6 +15,7 @@ pub struct Metrics {
     tenants_resident: prometheus::IntGauge,
     ann_exact_fallbacks: prometheus::IntCounter,
     unindexed_walks: prometheus::IntCounter,
+    disk_guard_rejections: prometheus::IntCounter,
     tenant_resident_bytes: prometheus::IntGauge,
     budget_used: prometheus::IntGaugeVec,
     budget_peak: prometheus::IntGaugeVec,
@@ -184,6 +185,13 @@ impl Metrics {
         advance(
             &self.unindexed_walks,
             i64::try_from(rushdb_query::unindexed_walks_total()).unwrap_or(i64::MAX),
+        );
+        advance(
+            &self.disk_guard_rejections,
+            i64::try_from(
+                super::settings::DISK_GUARD_REJECTIONS.load(std::sync::atomic::Ordering::Relaxed),
+            )
+            .unwrap_or(i64::MAX),
         );
         self.tenants_resident
             .set(i64::try_from(tenants).unwrap_or(i64::MAX));
@@ -409,6 +417,11 @@ impl Metrics {
             "rushdb_unindexed_walks_total",
             "Queries whose unindexed predicate walked more owners than the threshold \
              (declare an ordered index; EXPLAIN names it)",
+        )
+        .expect("valid Prometheus metric");
+        let disk_guard_rejections = prometheus::IntCounter::new(
+            "rushdb_disk_guard_rejections_total",
+            "Writes refused because free disk was below disk-space-threshold-percent",
         )
         .expect("valid Prometheus metric");
         let tenants_resident = prometheus::IntGauge::new(
@@ -756,6 +769,7 @@ impl Metrics {
             Box::new(tenants_resident.clone()),
             Box::new(ann_exact_fallbacks.clone()),
             Box::new(unindexed_walks.clone()),
+            Box::new(disk_guard_rejections.clone()),
             Box::new(tenant_resident_bytes.clone()),
             Box::new(budget_used.clone()),
             Box::new(budget_peak.clone()),
@@ -843,6 +857,7 @@ impl Metrics {
             tenants_resident,
             ann_exact_fallbacks,
             unindexed_walks,
+            disk_guard_rejections,
             tenant_resident_bytes,
             budget_used,
             budget_peak,
@@ -1083,22 +1098,20 @@ impl Metrics {
     }
 }
 
-/// Free-space decision for the readiness disk guard, factored out for tests.
+/// Free space as a whole percentage of the filesystem (rounded down); `None`
+/// for a filesystem that reports no size.
 #[expect(
     clippy::cast_possible_truncation,
     reason = "avail/total is a fraction in 0..=100 after integer division, so the u8 conversion cannot truncate a meaningful value"
 )]
-pub(super) fn free_percent_ok(total: u128, avail: u128, threshold_percent: u8) -> bool {
-    if total == 0 {
-        return true;
-    }
-    (avail * 100 / total) as u8 >= threshold_percent
+pub(super) fn free_percent(total: u128, avail: u128) -> Option<u8> {
+    (total != 0).then(|| (avail * 100 / total) as u8)
 }
 
-/// Read filesystem free space and compare it to `threshold_percent`. `None`
-/// means the platform/filesystem could not report usage.
+/// The free-space percentage of the filesystem holding `path`. `None` means
+/// the platform/filesystem could not report usage.
 #[cfg(unix)]
-pub(super) fn disk_free_ok(path: &std::path::Path, threshold_percent: u8) -> Option<bool> {
+pub(super) fn disk_free_percent(path: &std::path::Path) -> Option<u8> {
     use std::ffi::CString;
     let c = CString::new(path.as_os_str().as_encoded_bytes()).ok()?;
     // SAFETY: the buffer is zero-initialized and `c` is a valid NUL-terminated
@@ -1111,12 +1124,12 @@ pub(super) fn disk_free_ok(path: &std::path::Path, threshold_percent: u8) -> Opt
         let block = u128::from(stat.f_frsize.max(1));
         let total = block.checked_mul(u128::from(stat.f_blocks))?;
         let avail = block.checked_mul(u128::from(stat.f_bavail))?;
-        Some(free_percent_ok(total, avail, threshold_percent))
+        free_percent(total, avail)
     }
 }
 
 #[cfg(not(unix))]
-pub(super) fn disk_free_ok(_path: &std::path::Path, _threshold_percent: u8) -> Option<bool> {
+pub(super) fn disk_free_percent(_path: &std::path::Path) -> Option<u8> {
     None
 }
 

@@ -6422,6 +6422,14 @@ fn writes_are_refused_below_the_disk_threshold_on_every_transport() {
         .expect_err("a write below the disk threshold");
     assert_eq!(error.code, ErrorCode::Unavailable);
     assert!(error.message.contains("free disk"), "{}", error.message);
+    // The refusal names the measured free space and the threshold, and is
+    // counted for rushdb_disk_guard_rejections_total.
+    assert!(
+        error.message.contains("threshold of 100%"),
+        "{}",
+        error.message
+    );
+    assert!(crate::node::settings_disk_guard_rejections() > 0);
     executor
         .execute(RequestEnvelope {
             protocol_version: PROTOCOL_VERSION,

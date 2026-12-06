@@ -140,6 +140,7 @@ gauges. The allocator gauges stay 0 in builds without jemalloc.
 | `rushdb_text_pending` | gauge | `index` | Changes not yet applied to each text index. In multitenant mode, summed by index name over the resident tenants. |
 | `rushdb_ann_exact_fallbacks_total` | counter | — | Vector searches answered exactly because the cache budget could not admit the ANN index. |
 | `rushdb_vector_searches_total` | counter | `path`, `reason` | Vector searches by the path that answered (`ann`, `exact`) and why (`none`, or the fallback: `annWarming`, `budget`, `metric`, `lowConfidence`, `smallCandidateSet`). An `exact` answer with `annWarming` scanned every vector while the ANN index was built. |
+| `rushdb_disk_guard_rejections_total` | counter | — | Writes refused because free disk was below `disk-space-threshold-percent`. |
 | `rushdb_unindexed_walks_total` | counter | — | Queries whose unindexed predicate leaf walked more than 10,000 owners; `describe.explain` names the ordered index to declare. |
 
 ## Startup

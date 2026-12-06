@@ -1,6 +1,6 @@
 //! The node's settings, as the request path reads them.
 
-use super::{disk_free_ok, Node, READ_LEASE_FLOOR_MS, READ_LEASE_GRACE_MS};
+use super::{disk_free_percent, Node, READ_LEASE_FLOOR_MS, READ_LEASE_GRACE_MS};
 
 impl Node {
     /// Slow-call log threshold in milliseconds (0 = disabled).
@@ -45,17 +45,50 @@ impl Node {
     /// configured free percentage (or the guard is disabled / unsupported).
     /// An in-memory node writes no store, so the host's disk does not gate it.
     pub fn disk_space_ok(&self) -> bool {
-        if self.disk_space_threshold_percent == 0 {
-            return true;
+        self.disk_space_short().is_none()
+    }
+
+    /// The guard tripped: `(free percent, threshold percent)` of the data
+    /// filesystem. `None` while writes may proceed.
+    pub fn disk_space_short(&self) -> Option<(u8, u8)> {
+        let threshold = self.disk_space_threshold_percent;
+        if threshold == 0 {
+            return None;
         }
-        let Some(path) = self.data_dir.as_deref() else {
-            return true;
-        };
-        disk_free_ok(path, self.disk_space_threshold_percent).unwrap_or(true)
+        let free = disk_free_percent(self.data_dir.as_deref()?)?;
+        (free < threshold).then_some((free, threshold))
     }
 
     /// The startup language-enablement set (`searchquery` is always on).
     pub fn languages(&self) -> rushdb_protocol::LanguageSet {
         self.languages
+    }
+}
+
+/// Writes the free-disk guard refused, for `rushdb_disk_guard_rejections_total`.
+pub(crate) static DISK_GUARD_REJECTIONS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Count a write the free-disk guard refused, and say so in the log at most
+/// once a minute: a node refusing writes for want of disk must not be
+/// silent, nor flood the log with one line per write.
+pub(crate) fn disk_guard_refused(free: u8, threshold: u8) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST_WARNED_SECS: AtomicU64 = AtomicU64::new(0);
+    DISK_GUARD_REJECTIONS.fetch_add(1, Ordering::Relaxed);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    let last = LAST_WARNED_SECS.load(Ordering::Relaxed);
+    if now.saturating_sub(last) >= 60
+        && LAST_WARNED_SECS
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        tracing::warn!(
+            free_percent = free,
+            threshold_percent = threshold,
+            "free disk below the threshold: writes are refused until space is freed"
+        );
     }
 }

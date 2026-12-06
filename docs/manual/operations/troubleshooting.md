@@ -78,10 +78,15 @@ must not be empty, TLS needs both files, and so on. The full list is in
 | 403 `scope must be omitted in single-tenant mode` | `context.scope` sent to a single-tenant server. | Remove it. |
 | pgwire `3D000 database is required as tenant scope` | No database name on a multitenant server. | Connect with `dbname=<tenant>`. |
 
-### "free disk below the configured threshold"
+### "free disk N% is below the configured threshold"
 
 Free space on the data filesystem is below `disk-space-threshold-percent`
-(10%). Writes are refused and `/ready` fails; reads continue.
+(10%). Writes are refused with HTTP 503 `unavailable`, `/ready` fails, and
+the log says so once a minute; reads continue. The message gives the free
+space and the threshold, and `rushdb_disk_guard_rejections_total` counts the
+refused writes. A 503 that says `node is starting` instead is a request sent
+before the node was ready: wait for `/ready` (see
+[Monitoring](monitoring.md#health-and-readiness)).
 
 1. Free space: remove old exports and backups from the data disk, move the
    WAL archive elsewhere, or grow the volume.

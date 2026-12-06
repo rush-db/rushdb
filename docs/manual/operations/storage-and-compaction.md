@@ -167,8 +167,11 @@ When free space on the data directory's filesystem drops below
 `disk-space-threshold-percent` (default 10%):
 
 - write operations on every transport are refused with `unavailable`
-  ("free disk below the configured threshold; writes rejected"; HTTP 503);
-- `/ready` returns 503 with reason `free disk below threshold`;
+  ("free disk N% is below the configured threshold of T%
+  (disk-space-threshold-percent); writes rejected"; HTTP 503), counted by
+  `rushdb_disk_guard_rejections_total` and logged at most once a minute;
+- `/ready` returns 503 with reason `free disk below threshold`,
+  `diskFreePercent` and `diskSpaceThresholdPercent`;
 - reads keep working.
 
 Writes resume automatically once space is freed. Set the threshold to `0`
