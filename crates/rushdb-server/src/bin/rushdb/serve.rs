@@ -16,7 +16,7 @@ pub struct ServeArgs {
     pub pgwire_port: u16,
     /// gRPC transport port (0 = disabled).
     #[arg(long, default_value_t = 0)]
-    grpc_port: u16,
+    pub grpc_port: u16,
     /// Bolt (Neo4j wire) transport port (0 = disabled; requires cypher/gql).
     #[arg(long, default_value_t = 0)]
     pub bolt_port: u16,
@@ -151,6 +151,13 @@ pub struct ServeArgs {
     /// Removed in 3.0.11 (see `config::REMOVED_KEYS`); ignored with a warning.
     #[arg(long, env = "RUSHDB_PLANNER_STATS_MAX_AGE_COMMITS", hide = true)]
     planner_stats_max_age_commits: Option<String>,
+}
+
+impl ServeArgs {
+    /// HTTP is served over TLS.
+    pub fn uses_tls(&self) -> bool {
+        self.tls_cert.is_some()
+    }
 }
 
 #[expect(

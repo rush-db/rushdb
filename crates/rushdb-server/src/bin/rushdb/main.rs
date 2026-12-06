@@ -2,6 +2,7 @@
 //! persistent local node, and `rushdb health` probes a running node (its
 //! liveness, or with `--ready` its readiness).
 mod serve;
+mod welcome;
 
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use std::io::{Read, Write};
@@ -23,9 +24,10 @@ enum Commands {
     /// Run the database server. Without `--data-dir` the node is in memory.
     Serve(serve::ServeArgs),
     /// Run a persistent local node: `serve` with a `./.rushdb` data directory
-    /// (`./.rushdb/data` when `./.rushdb` holds this binary) and a startup
-    /// summary. Takes every `serve` option.
-    Up(serve::ServeArgs),
+    /// (`./.rushdb/data` when `./.rushdb` holds this binary) and, once it
+    /// is ready, a welcome with its addresses and next steps. Takes every
+    /// `serve` option.
+    Up(UpArgs),
     /// Check that a node is up: exits 0 when `GET /health` answers 200
     /// (liveness: also while the node starts). With `--ready`, exits 0 only
     /// when `GET /ready` answers 200: the store is open and accepts writes.
@@ -37,6 +39,15 @@ enum Commands {
         #[arg(long)]
         ready: bool,
     },
+}
+
+#[derive(Debug, clap::Args)]
+struct UpArgs {
+    #[command(flatten)]
+    serve: serve::ServeArgs,
+    /// Print one line instead of the welcome once the node is ready.
+    #[arg(long)]
+    quiet: bool,
 }
 
 /// The CLI with `up`'s own data-directory default.
@@ -64,8 +75,13 @@ fn main() {
     };
     match cli.command {
         Commands::Serve(args) => serve::run(args, explicit_flags("serve")),
-        Commands::Up(mut args) => {
-            let explicit = explicit_flags("up");
+        Commands::Up(UpArgs {
+            serve: mut args,
+            quiet,
+        }) => {
+            let mut explicit = explicit_flags("up");
+            // `--quiet` is `up`'s own, not a server setting.
+            explicit.remove("quiet");
             if !explicit.contains("data-dir") {
                 let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
                 let exe = std::env::current_exe().ok();
@@ -80,7 +96,9 @@ fn main() {
                     ),
                 }
             }
-            print_summary(&args);
+            // The probe speaks plain HTTP to a known port; otherwise print at once.
+            let wait = !args.uses_tls() && args.port != 0;
+            welcome::print_when_ready(welcome::Welcome::of(&args), quiet, wait);
             serve::run(args, explicit);
         }
         Commands::Health { url, ready } => {
@@ -133,31 +151,6 @@ fn up_data_dir(cwd: &std::path::Path, exe: Option<&std::path::Path>) -> UpDataDi
     } else {
         UpDataDir::BesideBinary(local.join(UP_DATA_SUBDIR))
     }
-}
-
-/// What `rushdb up` prints before the node starts.
-fn print_summary(args: &serve::ServeArgs) {
-    println!("RushDB {}", env!("CARGO_PKG_VERSION"));
-    println!("  HTTP     http://{}:{}", args.listen, args.port);
-    if args.pgwire_port != 0 {
-        println!(
-            "  Postgres postgresql://{}:{}",
-            args.listen, args.pgwire_port
-        );
-    }
-    if args.bolt_port != 0 {
-        println!("  Bolt     bolt://{}:{}", args.listen, args.bolt_port);
-    }
-    if let Some(data_dir) = &args.data_dir {
-        println!("  Data     {}", data_dir.display());
-    }
-    if args.token == rushdb_server::DEFAULT_TOKEN {
-        println!(
-            "  Token    {} (local default; set --token or RUSHDB_TOKEN)",
-            rushdb_server::DEFAULT_TOKEN
-        );
-    }
-    println!("Press Ctrl+C to stop.");
 }
 
 /// `GET {url}{path}` over plain HTTP/1.0; the body when the status is 200.
@@ -295,9 +288,12 @@ mod tests {
 
     #[test]
     fn up_keeps_data_in_a_local_directory_and_serve_in_memory() {
-        let Commands::Up(args) = parse(&["rushdb", "up", "--bolt-port", "7687"]) else {
+        let Commands::Up(super::UpArgs { serve: args, quiet }) =
+            parse(&["rushdb", "up", "--bolt-port", "7687"])
+        else {
             panic!("expected up")
         };
+        assert!(!quiet);
         assert_eq!(
             args.data_dir.as_deref(),
             Some(std::path::Path::new("./.rushdb"))

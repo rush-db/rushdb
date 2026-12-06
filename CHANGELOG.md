@@ -6,11 +6,19 @@ in [`docs/manual/operations/upgrading-from-2x.md`](docs/manual/operations/upgrad
 
 ## 3.0.18 — unreleased
 
-A patch release: clearer readiness and disk-guard signals, exact float sums,
-and fixes for dropping a text index and binding to IPv6.
+A patch release: a welcome from `rushdb up`, clearer readiness and disk-guard
+signals, exact float sums, no scan for filters on absent values, and fixes
+for dropping a text index and binding to IPv6.
 
 ### Added
 
+- **`rushdb up` welcomes you once the node is ready.** Instead of a summary
+  printed before the node opened its store, `up` waits for `/ready` and then
+  prints the addresses that are on, the data directory, whether the default
+  token is in use (a custom token is never printed), links to connect an
+  agent and to the quickstart, and a setup prompt to paste into a coding
+  agent with the node's URL. Output that is not a terminal gets plain text;
+  `rushdb up --quiet` prints one line.
 - **`rushdb health --ready`.** Probes `GET /ready` instead of `GET /health`
   and exits `0` only once the node accepts requests. `/health` is liveness and
   answers `200` (`"status":"starting"`) while the node boots, when a request

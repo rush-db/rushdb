@@ -20,7 +20,7 @@ Usage: rushdb <COMMAND>
 
 Commands:
   serve   Run the database server. Without `--data-dir` the node is in memory
-  up      Run a persistent local node: `serve` with a `./.rushdb` data directory (`./.rushdb/data` when `./.rushdb` holds this binary) and a startup summary. Takes every `serve` option
+  up      Run a persistent local node: `serve` with a `./.rushdb` data directory (`./.rushdb/data` when `./.rushdb` holds this binary) and, once it is ready, a welcome with its addresses and next steps. Takes every `serve` option
   health  Check that a node is up: exits 0 when `GET /health` answers 200
   help    Print this message or the help of the given subcommand(s)
 
@@ -34,21 +34,48 @@ Options:
 Starts a persistent, single-node server in the foreground. It is
 `rushdb serve` with two differences: the data directory defaults to
 `./.rushdb` instead of memory (`./.rushdb/data` when `./.rushdb` holds the
-`rushdb` binary itself, as `~/.rushdb` does after `install.sh`), and it
-prints where the node listens before it starts. It takes every `rushdb serve` option and environment variable.
+`rushdb` binary itself, as `~/.rushdb` does after `install.sh`), and once
+the node answers `/ready` it prints a welcome: where the node listens, next
+steps, and a setup prompt to paste into a coding agent. It takes every `rushdb serve` option and environment variable.
 
 ```bash
 rushdb up --data-dir ~/rushdb-data
 ```
 
 ```text
-RushDB 3.0.0
-  HTTP     http://127.0.0.1:3000
-  Postgres postgresql://127.0.0.1:5432
-  Data     /home/me/rushdb-data
-  Token    local-token (local default; set --token or RUSHDB_TOKEN)
-Press Ctrl+C to stop.
+   ____            _     ____  ____
+  |  _ \ _   _ ___| |__ |  _ \| __ )
+  | |_) | | | / __| '_ \| | | |  _ \
+  |  _ <| |_| \__ \ | | | |_| | |_) |
+  |_| \_\\__,_|___/_| |_|____/|____/   3.0.18 · up and running
+
+  HTTP      http://127.0.0.1:3000          Data   /home/me/rushdb-data
+  Postgres  postgresql://127.0.0.1:5432    Token  local-token (default)
+
+  → Connect your agent    https://docs.rushdb.com/connect/mcp/
+  → Quickstart            https://docs.rushdb.com/engine/getting-started/quickstart/
+  → Check it's ready      rushdb health --ready
+
+  Paste this into your coding agent:
+
+  ┌───────────────────────────────────────────────────────────────┐
+  │ Use RushDB as this project's database.                        │
+  │ 1. Install the MCP server @rushdb/mcp-server in direct mode:  │
+  │    RUSHDB_MODE=direct                                         │
+  │    RUSHDB_ENGINE_URL=http://127.0.0.1:3000                    │
+  │    RUSHDB_ENGINE_TOKEN=local-token                            │
+  │ 2. Read the schema catalog before writing any query; use only │
+  │    labels and fields that exist.                              │
+  │ 3. Docs: https://docs.rushdb.com/                             │
+  └───────────────────────────────────────────────────────────────┘
+
+  Ctrl+C to stop                            Resist the entropy. (c)
 ```
+
+With a token other than `local-token`, the welcome shows `Token  set` and the
+prompt refers to `$RUSHDB_TOKEN`; the token itself is never printed. When
+output is not a terminal, the welcome is plain text without the logo or the
+box. `--quiet` prints one line instead.
 
 The server listens on `127.0.0.1:3000` with the default settings. Check it:
 

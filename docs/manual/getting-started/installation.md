@@ -14,7 +14,7 @@ RushDB is one binary, `rushdb`, with three commands:
 | Command | Purpose |
 |---|---|
 | `rushdb serve` | The database server. Every option is a command-line flag or an environment variable; `rushdb serve --help` lists them all. |
-| `rushdb up` | The server for a local node: a persistent `./.rushdb` data directory by default (`./.rushdb/data` when `./.rushdb` holds the binary) and a startup summary. Takes every `serve` option. |
+| `rushdb up` | The server for a local node: a persistent `./.rushdb` data directory by default (`./.rushdb/data` when `./.rushdb` holds the binary) and, once it is ready, a welcome with its addresses and next steps. Takes every `serve` option. |
 | `rushdb health` | Check that a node is up. |
 
 ## Install script (Linux and macOS)
@@ -163,8 +163,9 @@ Copy the binary to a directory on your `PATH`, or build an image with
 rushdb up
 ```
 
-`rushdb up` runs the server with a persistent data directory, prints where
-it is listening, and waits; stop the node with `Ctrl+C`. With no other
+`rushdb up` runs the server with a persistent data directory and, once the
+node is ready, prints where it listens, next steps and a setup prompt for a
+coding agent; stop the node with `Ctrl+C`. With no other
 settings the node:
 
 - serves the native HTTP protocol on `http://127.0.0.1:3000` (loopback only);

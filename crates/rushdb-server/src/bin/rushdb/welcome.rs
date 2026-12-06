@@ -1,0 +1,249 @@
+//! What `rushdb up` prints once the node answers `/ready`: where it listens,
+//! what to do next, and a prompt to paste into a coding agent.
+
+use std::io::IsTerminal;
+
+const LOGO: &str = r"   ____            _     ____  ____
+  |  _ \ _   _ ___| |__ |  _ \| __ )
+  | |_) | | | / __| '_ \| | | |  _ \
+  |  _ <| |_| \__ \ | | | |_| | |_) |
+  |_| \_\\__,_|___/_| |_|____/|____/";
+const QUOTE: &str = "Resist the entropy. (c)";
+const AGENT_DOCS: &str = "https://docs.rushdb.com/connect/mcp/";
+const QUICKSTART: &str = "https://docs.rushdb.com/engine/getting-started/quickstart/";
+const DOCS: &str = "https://docs.rushdb.com/";
+
+/// The node `up` started, as the welcome shows it.
+pub struct Welcome {
+    /// Base URL of the HTTP endpoint.
+    pub http: String,
+    /// Other transports that are on: `(name, url)`.
+    pub transports: Vec<(&'static str, String)>,
+    pub data_dir: Option<String>,
+    /// The node runs on a token other than the local default.
+    pub custom_token: bool,
+}
+
+impl Welcome {
+    pub fn of(args: &crate::serve::ServeArgs) -> Self {
+        let host = local_host(&args.listen);
+        let scheme = if args.uses_tls() { "https" } else { "http" };
+        let mut transports = Vec::new();
+        if args.pgwire_port != 0 {
+            transports.push((
+                "Postgres",
+                format!("postgresql://{host}:{}", args.pgwire_port),
+            ));
+        }
+        if args.bolt_port != 0 {
+            transports.push(("Bolt", format!("bolt://{host}:{}", args.bolt_port)));
+        }
+        if args.grpc_port != 0 {
+            transports.push(("gRPC", format!("{host}:{}", args.grpc_port)));
+        }
+        Self {
+            http: format!("{scheme}://{host}:{}", args.port),
+            transports,
+            data_dir: args.data_dir.as_ref().map(|d| d.display().to_string()),
+            custom_token: args.token != rushdb_server::DEFAULT_TOKEN,
+        }
+    }
+
+    /// The full welcome; `fancy` (a terminal) adds the logo and the box
+    /// around the agent prompt.
+    pub fn render(&self, fancy: bool) -> String {
+        let version = env!("CARGO_PKG_VERSION");
+        let mut out = Vec::new();
+        if fancy {
+            out.push(format!("{LOGO}   {version} · up and running"));
+        } else {
+            out.push(format!("RushDB {version} · up and running"));
+        }
+        out.push(String::new());
+        let token = if self.custom_token {
+            "set (--token or RUSHDB_TOKEN)".to_owned()
+        } else {
+            format!("{} (default)", rushdb_server::DEFAULT_TOKEN)
+        };
+        let left: Vec<(&str, &str)> = std::iter::once(("HTTP", self.http.as_str()))
+            .chain(self.transports.iter().map(|(n, u)| (*n, u.as_str())))
+            .collect();
+        let right: Vec<(&str, &str)> = self
+            .data_dir
+            .iter()
+            .map(|d| ("Data", d.as_str()))
+            .chain(std::iter::once(("Token", token.as_str())))
+            .collect();
+        for row in 0..left.len().max(right.len()) {
+            let mut line = match left.get(row) {
+                Some((name, value)) => format!("  {name:<9} {value:<29}"),
+                None => " ".repeat(41),
+            };
+            if let Some((name, value)) = right.get(row) {
+                line.push_str(&format!("  {name:<6} {value}"));
+            }
+            out.push(line.trim_end().to_owned());
+        }
+        out.push(String::new());
+        let arrow = if fancy { "→" } else { "-" };
+        for (what, where_) in [
+            ("Connect your agent", AGENT_DOCS),
+            ("Quickstart", QUICKSTART),
+            ("Check it's ready", "rushdb health --ready"),
+        ] {
+            out.push(format!("  {arrow} {what:<21} {where_}"));
+        }
+        out.push(String::new());
+        out.push("  Paste this into your coding agent:".to_owned());
+        out.push(String::new());
+        let prompt = self.agent_prompt();
+        let width = prompt.iter().map(|l| l.chars().count()).max().unwrap_or(0) + 2;
+        if fancy {
+            out.push(format!("  ┌{}┐", "─".repeat(width)));
+            for line in &prompt {
+                let pad = width - 2 - line.chars().count();
+                out.push(format!("  │ {line}{} │", " ".repeat(pad)));
+            }
+            out.push(format!("  └{}┘", "─".repeat(width)));
+        } else {
+            out.extend(prompt.iter().map(|line| format!("    {line}")));
+        }
+        out.push(String::new());
+        let stop = "Ctrl+C to stop";
+        let gap = (width + 2).saturating_sub(stop.len() + QUOTE.len()).max(2);
+        out.push(format!("  {stop}{}{QUOTE}", " ".repeat(gap)));
+        out.join("\n")
+    }
+
+    /// One line, for `up --quiet`.
+    pub fn render_quiet(&self) -> String {
+        format!(
+            "RushDB {} up · {} · {QUOTE}",
+            env!("CARGO_PKG_VERSION"),
+            self.http
+        )
+    }
+
+    /// The setup prompt for a coding agent, with this node's URL. A custom
+    /// token is referred to by its variable, never printed.
+    fn agent_prompt(&self) -> Vec<String> {
+        let token = if self.custom_token {
+            "$RUSHDB_TOKEN"
+        } else {
+            rushdb_server::DEFAULT_TOKEN
+        };
+        vec![
+            "Use RushDB as this project's database.".to_owned(),
+            "1. Install the MCP server @rushdb/mcp-server in direct mode:".to_owned(),
+            "   RUSHDB_MODE=direct".to_owned(),
+            format!("   RUSHDB_ENGINE_URL={}", self.http),
+            format!("   RUSHDB_ENGINE_TOKEN={token}"),
+            "2. Read the schema catalog before writing any query; use only".to_owned(),
+            "   labels and fields that exist.".to_owned(),
+            format!("3. Docs: {DOCS}"),
+        ]
+    }
+}
+
+/// The address a local client reaches a node listening on `listen` at: a
+/// wildcard address becomes loopback, an IPv6 address gets brackets.
+fn local_host(listen: &str) -> String {
+    match listen {
+        "" | "0.0.0.0" => "127.0.0.1".to_owned(),
+        "::" | "[::]" => "[::1]".to_owned(),
+        ip if ip.contains(':') && !ip.starts_with('[') => format!("[{ip}]"),
+        other => other.to_owned(),
+    }
+}
+
+/// Print the welcome from a background thread, after the node answers
+/// `/ready` when `wait`, so the addresses it shows already accept requests.
+pub fn print_when_ready(welcome: Welcome, quiet: bool, wait: bool) {
+    let probe_url = welcome.http.clone();
+    std::thread::spawn(move || {
+        if wait {
+            while crate::probe(&probe_url, "/ready").is_err() {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+        let text = if quiet {
+            welcome.render_quiet()
+        } else {
+            welcome.render(std::io::stdout().is_terminal())
+        };
+        println!("{text}");
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{local_host, Welcome};
+
+    fn node(custom_token: bool) -> Welcome {
+        Welcome {
+            http: "http://127.0.0.1:3000".to_owned(),
+            transports: vec![("Postgres", "postgresql://127.0.0.1:5432".to_owned())],
+            data_dir: Some("./.rushdb".to_owned()),
+            custom_token,
+        }
+    }
+
+    #[test]
+    fn the_welcome_shows_the_node_next_steps_and_an_agent_prompt() {
+        let text = node(false).render(true);
+        for expected in [
+            "up and running",
+            "  HTTP      http://127.0.0.1:3000          Data   ./.rushdb",
+            "  Postgres  postgresql://127.0.0.1:5432    Token  local-token (default)",
+            "→ Connect your agent    https://docs.rushdb.com/connect/mcp/",
+            "→ Check it's ready      rushdb health --ready",
+            "│    RUSHDB_ENGINE_URL=http://127.0.0.1:3000",
+            "│    RUSHDB_ENGINE_TOKEN=local-token",
+            "Resist the entropy. (c)",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?} in\n{text}");
+        }
+        // Every boxed line has the same width.
+        let widths: Vec<usize> = text
+            .lines()
+            .filter(|l| l.trim_start().starts_with(['┌', '│', '└']))
+            .map(|l| l.chars().count())
+            .collect();
+        assert!(
+            widths.len() > 2 && widths.iter().all(|w| *w == widths[0]),
+            "{widths:?}"
+        );
+    }
+
+    #[test]
+    fn a_custom_token_is_never_printed() {
+        let text = node(true).render(true);
+        assert!(
+            text.contains("Token  set (--token or RUSHDB_TOKEN)"),
+            "{text}"
+        );
+        assert!(text.contains("RUSHDB_ENGINE_TOKEN=$RUSHDB_TOKEN"), "{text}");
+        assert!(!text.contains("local-token"), "{text}");
+    }
+
+    #[test]
+    fn piped_output_is_plain_and_quiet_is_one_line() {
+        let text = node(false).render(false);
+        assert!(text.starts_with("RushDB "), "{text}");
+        assert!(!text.contains(['┌', '│', '→', '\\']), "{text}");
+        assert!(text.contains("    RUSHDB_MODE=direct"), "{text}");
+        let quiet = node(false).render_quiet();
+        assert_eq!(quiet.lines().count(), 1);
+        assert!(quiet.contains("http://127.0.0.1:3000") && quiet.contains("Resist the entropy"));
+    }
+
+    #[test]
+    fn wildcard_and_ipv6_listen_addresses_become_reachable_hosts() {
+        assert_eq!(local_host("127.0.0.1"), "127.0.0.1");
+        assert_eq!(local_host("0.0.0.0"), "127.0.0.1");
+        assert_eq!(local_host("::"), "[::1]");
+        assert_eq!(local_host("[::]"), "[::1]");
+        assert_eq!(local_host("::1"), "[::1]");
+        assert_eq!(local_host("192.168.1.5"), "192.168.1.5");
+    }
+}
