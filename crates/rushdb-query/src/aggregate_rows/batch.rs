@@ -151,8 +151,7 @@ impl Partial {
             let (slot, avg, column) = sums[metric];
             if let Some(value) = super::coded::number_at(column, at) {
                 let group: &mut Group = &mut groups[position];
-                let sum = &mut group.sums[slot];
-                *sum = Some(sum.unwrap_or(0.0) + value?);
+                super::add_to(&mut group.sums[slot], value?);
                 if let Some(avg) = avg {
                     group.avg_n[avg] = Some(group.avg_n[avg].unwrap_or(0) + 1);
                 }

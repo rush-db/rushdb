@@ -198,6 +198,21 @@ fn integer_and_float_values_group_apart() {
     assert_eq!(rows.len(), 3);
 }
 
+/// Float sums are compensated: ten records of 0.1 sum to 1, not to
+/// 0.9999999999999999, and their average is 0.1.
+#[test]
+fn float_sums_and_averages_carry_no_rounding_artifacts() {
+    let lmpg = engine(0);
+    for _ in 0..10 {
+        rushdb_lmpg::import::import_document(&lmpg, "Pay", &json!({"amount": 0.1})).unwrap();
+    }
+    let req = request(&json!({"labels": ["Pay"],
+        "select": {"total": {"$sum": "$record.amount"}, "mean": {"$avg": "$record.amount"}}}));
+    let (rows, _) = rows(&lmpg, &req).unwrap();
+    assert_eq!(rows[0]["total"], json!(1.0));
+    assert_eq!(rows[0]["mean"], json!(0.1));
+}
+
 #[test]
 fn the_caller_is_polled_between_parts() {
     let _serial = THREADS

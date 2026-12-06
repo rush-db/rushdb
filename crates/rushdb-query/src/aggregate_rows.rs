@@ -7,7 +7,7 @@
 //! and merges into the partial of the parts before it, so the groups, their
 //! order of first appearance, counts, minima and maxima are what one pass in
 //! part order gives. Float sums are summed per part, then the part sums in
-//! part order.
+//! part order, each with Neumaier compensation ([`Sum`]).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -652,6 +652,48 @@ impl Extreme {
 }
 
 /// One group's accumulators.
+/// A float sum with Neumaier compensation: `hi` is the running sum and `lo`
+/// the rounding error its additions dropped. A long sum of decimals (amounts
+/// in cents, say) stays the correctly rounded total instead of drifting into
+/// artifacts such as `96253.03000000013`.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Sum {
+    hi: f64,
+    lo: f64,
+}
+
+impl Sum {
+    pub(crate) fn add(&mut self, x: f64) {
+        let t = self.hi + x;
+        if self.hi.abs() >= x.abs() {
+            self.lo += (self.hi - t) + x;
+        } else {
+            self.lo += (x - t) + self.hi;
+        }
+        self.hi = t;
+    }
+
+    fn absorb(&mut self, later: Self) {
+        self.add(later.hi);
+        self.lo += later.lo;
+    }
+
+    /// The compensated total; an overflow to infinity (or a NaN) is the
+    /// running sum as it is, its compensation meaningless.
+    pub(crate) fn value(self) -> f64 {
+        if self.hi.is_finite() {
+            self.hi + self.lo
+        } else {
+            self.hi
+        }
+    }
+}
+
+/// Add `x` to a sum slot, opening it at the first value.
+pub(crate) fn add_to(slot: &mut Option<Sum>, x: f64) {
+    slot.get_or_insert_with(Sum::default).add(x);
+}
+
 struct Group {
     key: Vec<Key>,
     root: Option<u64>,
@@ -659,7 +701,7 @@ struct Group {
     counts: Vec<u64>,
     /// The values a distinct count has seen (empty for other counts).
     seen: Vec<HashSet<Key>>,
-    sums: Vec<Option<f64>>,
+    sums: Vec<Option<Sum>>,
     avg_n: Vec<Option<u64>>,
     mins: Vec<Extreme>,
     maxs: Vec<Extreme>,
@@ -682,7 +724,7 @@ impl Group {
 
     fn bytes(&self) -> usize {
         let slots = self.counts.len() * 8
-            + self.sums.len() * std::mem::size_of::<Option<f64>>()
+            + self.sums.len() * std::mem::size_of::<Option<Sum>>()
             + self.avg_n.len() * std::mem::size_of::<Option<u64>>()
             + (self.mins.len() + self.maxs.len()) * std::mem::size_of::<Extreme>();
         self.key
@@ -709,10 +751,11 @@ impl Group {
             }
         }
         for (a, b) in self.sums.iter_mut().zip(later.sums) {
-            *a = match (*a, b) {
-                (Some(a), Some(b)) => Some(a + b),
-                (a, b) => a.or(b),
-            };
+            match (a.as_mut(), b) {
+                (Some(a), Some(b)) => a.absorb(b),
+                (None, b) => *a = b,
+                (Some(_), None) => {}
+            }
         }
         for (a, b) in self.avg_n.iter_mut().zip(later.avg_n) {
             *a = match (*a, b) {
@@ -767,18 +810,17 @@ fn lossy() -> QueryError {
     QueryError::InvalidPredicate("aggregate integer is not exactly representable as f64".into())
 }
 
-/// The sum of an alias's numeric values (other values are skipped) and how
-/// many there were.
-fn sum_numbers(values: &[Json], start: f64) -> Result<(f64, u64), QueryError> {
-    let mut sum = start;
+/// Add an alias's numeric values (other values are skipped) to `sum`;
+/// returns how many there were.
+fn sum_numbers(values: &[Json], sum: &mut Sum) -> Result<u64, QueryError> {
     let mut n = 0u64;
     for value in values {
         if let Some(number) = Cell::from_json(value.clone()).number() {
-            sum += number?;
+            sum.add(number?);
             n += 1;
         }
     }
-    Ok((sum, n))
+    Ok(n)
 }
 
 /// The key of an alias field's `values` across a root's bound records: the
@@ -930,7 +972,9 @@ impl Partial {
                 }
                 for (name, sum) in plan.sum_names.iter().zip(group.sums) {
                     if let Some(sum) = sum {
-                        bucket.sums.insert(name.clone(), serde_json::json!(sum));
+                        bucket
+                            .sums
+                            .insert(name.clone(), serde_json::json!(sum.value()));
                     }
                 }
                 render_extremes(&mut bucket.mins, &plan.min_names, &group.mins);
@@ -1008,42 +1052,42 @@ fn apply(
         match source {
             Source::Alias(field) => {
                 if let Some(values) = ctx.values(plan, field)? {
-                    *sum = Some(sum_numbers(&values, sum.unwrap_or(0.0))?.0);
+                    sum_numbers(&values, sum.get_or_insert_with(Sum::default))?;
                 }
             }
             Source::Slot(field) => {
                 if let Some(value) = cell(row, *field).and_then(Cell::number) {
-                    *sum = Some(sum.unwrap_or(0.0) + value?);
+                    add_to(sum, value?);
                 }
             }
         }
     }
     for (slot, expr) in &plan.expr_sums {
         if let Some(value) = plan.eval(expr, row) {
-            let sum = &mut group.sums[*slot];
-            *sum = Some(sum.unwrap_or(0.0) + value);
+            add_to(&mut group.sums[*slot], value);
         }
     }
     for (slot, avg, expr) in &plan.expr_avgs {
         if let Some(value) = plan.eval(expr, row) {
-            let sum = &mut group.sums[*slot];
-            *sum = Some(sum.unwrap_or(0.0) + value);
+            add_to(&mut group.sums[*slot], value);
             group.avg_n[*avg] = Some(group.avg_n[*avg].unwrap_or(0) + 1);
         }
     }
     for (slot, avg, source) in &plan.avgs {
-        let (value, n) = match source {
+        let sum = &mut group.sums[*slot];
+        let n = match source {
             Source::Alias(field) => match ctx.values(plan, field)? {
-                Some(values) => sum_numbers(&values, 0.0)?,
+                Some(values) => sum_numbers(&values, sum.get_or_insert_with(Sum::default))?,
                 None => continue,
             },
             Source::Slot(field) => match cell(row, *field).and_then(Cell::number) {
-                Some(value) => (value?, 1),
+                Some(value) => {
+                    add_to(sum, value?);
+                    1
+                }
                 None => continue,
             },
         };
-        let sum = &mut group.sums[*slot];
-        *sum = Some(sum.unwrap_or(0.0) + value);
         group.avg_n[*avg] = Some(group.avg_n[*avg].unwrap_or(0) + n);
     }
     for (extremes, metrics, is_min) in [
@@ -1072,6 +1116,32 @@ fn apply(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_compensated_sum_keeps_the_correctly_rounded_total() {
+        let plain: f64 = std::iter::repeat_n(0.1, 10).sum();
+        assert_ne!(plain, 1.0, "the plain sum drifts");
+        let mut sum = Sum::default();
+        (0..10).for_each(|_| sum.add(0.1));
+        assert_eq!(sum.value(), 1.0);
+        // Two parts merged in order give the same total.
+        let (mut first, mut second) = (Sum::default(), Sum::default());
+        (0..5).for_each(|_| first.add(0.1));
+        (0..5).for_each(|_| second.add(0.1));
+        first.absorb(second);
+        assert_eq!(first.value(), 1.0);
+        // A large term does not swallow the small ones.
+        let mut sum = Sum::default();
+        for x in [1e16, 1.0, -1e16, 1.0] {
+            sum.add(x);
+        }
+        assert_eq!(sum.value(), 2.0);
+        // Overflow stays infinite instead of turning into NaN.
+        let mut sum = Sum::default();
+        sum.add(f64::MAX);
+        sum.add(f64::MAX);
+        assert_eq!(sum.value(), f64::INFINITY);
+    }
     use super::*;
 
     #[test]
