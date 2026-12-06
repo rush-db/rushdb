@@ -39,6 +39,27 @@ would not fix either job. Both retry once a period and report through
 Use `/health` for liveness probes (restarting a node that is busy recovering
 does not help) and `/ready` for load-balancer membership.
 
+**Waiting for a node to start.** A script, test harness or deploy step that
+sends requests once the node is up must wait for `/ready`, not `/health`:
+while the node boots, `/health` already answers `200` with
+`{"status":"starting",…}`, and a request sent then gets a retryable
+`unavailable` (HTTP 503, `node is starting`). `rushdb health --ready` exits
+`0` only when `/ready` answers `200`:
+
+```bash
+until rushdb health --ready >/dev/null 2>&1; do sleep 1; done
+```
+
+A `200` from `/ready` means the store is open (the WAL is replayed) and
+accepts writes. Index builds that you start yourself run in the background
+and are not part of readiness: wait for an index with `describe indexes`
+until its `state` is `ready`.
+
+Keep a container's health check on liveness (`rushdb health`, as the image
+does): readiness also fails while free disk is below the threshold, and an
+orchestrator that restarts unhealthy containers would restart a node that
+only needs disk space.
+
 > **Warning:** In maintenance mode `/health` also returns 503
 > (`{"status":"maintenance"}`). If your orchestrator restarts on a failed
 > liveness probe, treat that body as alive, or disable the liveness probe

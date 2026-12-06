@@ -44,11 +44,16 @@ rushdb up --port 3100 --pgwire-port 5433 --languages sql,cypher --bolt-port 7687
 
 Sends `GET /health` over plain HTTP and prints the response body. Exits `0`
 when the node answers `200`, `1` otherwise (connection refused, timeout,
-maintenance mode, or any other status). Use `curl` for HTTPS nodes.
+maintenance mode, or any other status). `/health` is liveness: it answers
+`200` while the node is still starting. With `--ready` it sends `GET /ready`
+instead and exits `0` only once the node accepts requests; wait on that
+before sending any (see [Monitoring](../operations/monitoring.md#health-and-readiness)).
+Use `curl` for HTTPS nodes.
 
 | Option | Environment | Default | Description |
 |---|---|---|---|
 | `--url <URL>` | `RUSHDB_URL` | `http://127.0.0.1:3000` | Base URL of the node. |
+| `--ready` | | off | Probe readiness (`/ready`) instead of liveness (`/health`). |
 
 The Docker image uses it as its health check.
 

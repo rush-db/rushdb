@@ -1,5 +1,6 @@
 //! `rushdb`: `rushdb serve` runs the database server, `rushdb up` runs it as a
-//! persistent local node, and `rushdb health` probes a running node.
+//! persistent local node, and `rushdb health` probes a running node (its
+//! liveness, or with `--ready` its readiness).
 mod serve;
 
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
@@ -25,11 +26,16 @@ enum Commands {
     /// (`./.rushdb/data` when `./.rushdb` holds this binary) and a startup
     /// summary. Takes every `serve` option.
     Up(serve::ServeArgs),
-    /// Check that a node is up: exits 0 when `GET /health` answers 200.
+    /// Check that a node is up: exits 0 when `GET /health` answers 200
+    /// (liveness: also while the node starts). With `--ready`, exits 0 only
+    /// when `GET /ready` answers 200: the store is open and accepts writes.
     Health {
         /// Base URL of the node (plain HTTP).
         #[arg(long, default_value = "http://127.0.0.1:3000", env = "RUSHDB_URL")]
         url: String,
+        /// Probe readiness (`/ready`) instead of liveness (`/health`).
+        #[arg(long)]
+        ready: bool,
     },
 }
 
@@ -77,13 +83,15 @@ fn main() {
             print_summary(&args);
             serve::run(args, explicit);
         }
-        Commands::Health { url } => match health(&url) {
-            Ok(body) => println!("{body}"),
-            Err(error) => {
-                eprintln!("rushdb health: {error}");
-                std::process::exit(1);
+        Commands::Health { url, ready } => {
+            match probe(&url, if ready { "/ready" } else { "/health" }) {
+                Ok(body) => println!("{body}"),
+                Err(error) => {
+                    eprintln!("rushdb health: {error}");
+                    std::process::exit(1);
+                }
             }
-        },
+        }
     }
 }
 
@@ -152,8 +160,8 @@ fn print_summary(args: &serve::ServeArgs) {
     println!("Press Ctrl+C to stop.");
 }
 
-/// `GET {url}/health` over plain HTTP/1.0; the body when the status is 200.
-fn health(url: &str) -> Result<String, String> {
+/// `GET {url}{path}` over plain HTTP/1.0; the body when the status is 200.
+fn probe(url: &str, path: &str) -> Result<String, String> {
     let rest = url.strip_prefix("http://").ok_or_else(|| {
         format!("`{url}` is not a plain http:// URL; probe HTTPS nodes with curl")
     })?;
@@ -175,7 +183,7 @@ fn health(url: &str) -> Result<String, String> {
         .map_err(|error| error.to_string())?;
     write!(
         stream,
-        "GET /health HTTP/1.0\r\nHost: {authority}\r\nConnection: close\r\n\r\n"
+        "GET {path} HTTP/1.0\r\nHost: {authority}\r\nConnection: close\r\n\r\n"
     )
     .map_err(|error| format!("cannot send the request: {error}"))?;
     let mut response = String::new();
@@ -199,6 +207,18 @@ mod tests {
     fn parse(args: &[&str]) -> Commands {
         let matches = command().try_get_matches_from(args).unwrap();
         Cli::from_arg_matches(&matches).unwrap().command
+    }
+
+    #[test]
+    fn health_probes_liveness_unless_asked_for_readiness() {
+        let Commands::Health { ready, .. } = parse(&["rushdb", "health"]) else {
+            panic!("expected health")
+        };
+        assert!(!ready);
+        let Commands::Health { ready, .. } = parse(&["rushdb", "health", "--ready"]) else {
+            panic!("expected health")
+        };
+        assert!(ready);
     }
 
     #[test]
