@@ -4,6 +4,54 @@ This project follows [Semantic Versioning](https://semver.org/). Release notes
 describe observable engine and protocol changes; migration instructions belong
 in [`docs/manual/operations/upgrading-from-2x.md`](docs/manual/operations/upgrading-from-2x.md).
 
+## 3.0.18 — unreleased
+
+A patch release: clearer readiness and disk-guard signals, exact float sums,
+and fixes for dropping a text index and binding to IPv6.
+
+### Added
+
+- **`rushdb health --ready`.** Probes `GET /ready` instead of `GET /health`
+  and exits `0` only once the node accepts requests. `/health` is liveness and
+  answers `200` (`"status":"starting"`) while the node boots, when a request
+  still gets a retryable `unavailable` (HTTP 503, `node is starting`); scripts
+  and test harnesses should wait on `/ready`. The image's health check stays
+  on liveness. The manual's monitoring page now states the readiness contract.
+- **`rushdb_disk_guard_rejections_total`** counts the writes refused because
+  free disk was below `disk-space-threshold-percent`.
+
+### Changed
+
+- **A write refused by the free-disk guard says how much is free.** The
+  `unavailable` error reads `free disk N% is below the configured threshold
+  of T% (disk-space-threshold-percent); writes rejected`, `/ready` adds
+  `diskFreePercent` next to `diskSpaceThresholdPercent`, and the node logs a
+  warning at most once a minute while it refuses writes. Before, the refusal
+  named neither number and the log said nothing.
+- **An equality or `$in` filter on values no record holds no longer reads
+  every record of the property.** Without a declared index on the property,
+  such a filter checked each owner's value even when the value dictionary
+  already counted no owners of the values; it now returns the empty result
+  from the dictionary.
+
+### Fixed
+
+- **`$sum` and `$avg` no longer show float rounding artifacts.** Float sums
+  are compensated (Neumaier), per part and across parts, so a sum of amounts
+  such as `0.1` ten times is `1`, not `0.9999999999999999`, and a long sum of
+  prices no longer ends in digits like `96253.03000000013`. Integer sums are
+  unchanged.
+- **Dropping a text index while it applies logged `text apply failed ... No
+  such file or directory`.** The background applier could write into the
+  index's files while the drop deleted them, and an applier that had read
+  the catalog before the drop recreated an empty directory for the dropped
+  index. Removing a text index now waits for an apply in progress, and a
+  dropped index is never opened again.
+- **An IPv6 listen address broke the restart.** `config.yml` stored
+  `listen-addr` unquoted, so `::` or `[::]` did not read back as an address
+  and the node refused to start on its own config file. The address is now
+  written quoted.
+
 ## 3.0.17 — 2026-12-05
 
 A release for label-wide writes and schema changes: bulk statements that
