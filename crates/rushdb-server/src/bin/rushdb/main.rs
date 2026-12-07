@@ -74,7 +74,7 @@ fn main() {
         serve::explicit_flags(subcommand, sub_matches)
     };
     match cli.command {
-        Commands::Serve(args) => serve::run(args, explicit_flags("serve")),
+        Commands::Serve(args) => serve::run(args, explicit_flags("serve"), |_| {}),
         Commands::Up(UpArgs {
             serve: mut args,
             quiet,
@@ -96,10 +96,9 @@ fn main() {
                     ),
                 }
             }
-            // The probe speaks plain HTTP to a known port; otherwise print at once.
-            let wait = !args.uses_tls() && args.port != 0;
-            welcome::print_when_ready(welcome::Welcome::of(&args), quiet, wait);
-            serve::run(args, explicit);
+            serve::run(args, explicit, |at| {
+                welcome::print(&welcome::Welcome::of(at), quiet);
+            });
         }
         Commands::Health { url, ready } => {
             match probe(&url, if ready { "/ready" } else { "/health" }) {

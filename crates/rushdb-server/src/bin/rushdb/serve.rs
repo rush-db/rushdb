@@ -16,7 +16,7 @@ pub struct ServeArgs {
     pub pgwire_port: u16,
     /// gRPC transport port (0 = disabled).
     #[arg(long, default_value_t = 0)]
-    pub grpc_port: u16,
+    grpc_port: u16,
     /// Bolt (Neo4j wire) transport port (0 = disabled; requires cypher/gql).
     #[arg(long, default_value_t = 0)]
     pub bolt_port: u16,
@@ -153,18 +153,31 @@ pub struct ServeArgs {
     planner_stats_max_age_commits: Option<String>,
 }
 
-impl ServeArgs {
-    /// HTTP is served over TLS.
-    pub fn uses_tls(&self) -> bool {
-        self.tls_cert.is_some()
-    }
+/// Where a node that has opened its store listens: the effective
+/// configuration (flags and a stored `config.yml`) and the ports it bound.
+pub struct Listening {
+    pub listen: String,
+    pub tls: bool,
+    pub http_port: u16,
+    /// 0 for a transport that is off.
+    pub pgwire_port: u16,
+    pub grpc_port: u16,
+    pub bolt_port: u16,
+    pub data_dir: Option<std::path::PathBuf>,
+    /// The token is not the local default.
+    pub custom_token: bool,
 }
 
+/// Run the node; `on_listening` is called once it listens with its store open.
 #[expect(
     clippy::too_many_lines,
     reason = "the CLI dispatch keeps all mutually exclusive maintenance exits together"
 )]
-pub fn run(args: ServeArgs, explicit_flags: std::collections::BTreeSet<String>) {
+pub fn run(
+    args: ServeArgs,
+    explicit_flags: std::collections::BTreeSet<String>,
+    on_listening: impl FnOnce(&Listening),
+) {
     rushdb_server::allocator::configure();
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -290,6 +303,9 @@ pub fn run(args: ServeArgs, explicit_flags: std::collections::BTreeSet<String>) 
         None
     };
     let listen = cfg.listen_addr.clone();
+    let tls = cfg.tls_cert.is_some();
+    let data_dir = cfg.data_dir.clone();
+    let custom_token = cfg.token != rushdb_server::DEFAULT_TOKEN;
     let (mut router, bound, mut pgwire, bound_pgwire, mut grpc, bound_grpc, mut bolt, bound_bolt) =
         match rushdb_server::pgwire::new_gateway_with_boot_listener(
             cfg,
@@ -318,6 +334,16 @@ pub fn run(args: ServeArgs, explicit_flags: std::collections::BTreeSet<String>) 
         tenancy = if args.multitenant { "multitenant" } else { "single" },
         "rushdb listening"
     );
+    on_listening(&Listening {
+        listen,
+        tls,
+        http_port: bound,
+        pgwire_port: bound_pgwire,
+        grpc_port: bound_grpc,
+        bolt_port: bound_bolt,
+        data_dir,
+        custom_token,
+    });
     let node = router.node();
     let http_outcome = router.serve_forever();
     let transport_outcome = transports.shutdown();

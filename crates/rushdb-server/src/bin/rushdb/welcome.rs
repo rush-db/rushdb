@@ -1,5 +1,5 @@
-//! What `rushdb up` prints once the node answers `/ready`: where it listens,
-//! what to do next, and a prompt to paste into a coding agent.
+//! What `rushdb up` prints once the node listens with its store open: where
+//! it listens, what to do next, and a prompt to paste into a coding agent.
 
 use std::io::IsTerminal;
 
@@ -25,27 +25,27 @@ pub struct Welcome {
 }
 
 impl Welcome {
-    pub fn of(args: &crate::serve::ServeArgs) -> Self {
-        let host = local_host(&args.listen);
-        let scheme = if args.uses_tls() { "https" } else { "http" };
+    pub fn of(at: &crate::serve::Listening) -> Self {
+        let host = local_host(&at.listen);
+        let scheme = if at.tls { "https" } else { "http" };
         let mut transports = Vec::new();
-        if args.pgwire_port != 0 {
+        if at.pgwire_port != 0 {
             transports.push((
                 "Postgres",
-                format!("postgresql://{host}:{}", args.pgwire_port),
+                format!("postgresql://{host}:{}", at.pgwire_port),
             ));
         }
-        if args.bolt_port != 0 {
-            transports.push(("Bolt", format!("bolt://{host}:{}", args.bolt_port)));
+        if at.bolt_port != 0 {
+            transports.push(("Bolt", format!("bolt://{host}:{}", at.bolt_port)));
         }
-        if args.grpc_port != 0 {
-            transports.push(("gRPC", format!("{host}:{}", args.grpc_port)));
+        if at.grpc_port != 0 {
+            transports.push(("gRPC", format!("{host}:{}", at.grpc_port)));
         }
         Self {
-            http: format!("{scheme}://{host}:{}", args.port),
+            http: format!("{scheme}://{host}:{}", at.http_port),
             transports,
-            data_dir: args.data_dir.as_ref().map(|d| d.display().to_string()),
-            custom_token: args.token != rushdb_server::DEFAULT_TOKEN,
+            data_dir: at.data_dir.as_ref().map(|d| d.display().to_string()),
+            custom_token: at.custom_token,
         }
     }
 
@@ -156,23 +156,15 @@ fn local_host(listen: &str) -> String {
     }
 }
 
-/// Print the welcome from a background thread, after the node answers
-/// `/ready` when `wait`, so the addresses it shows already accept requests.
-pub fn print_when_ready(welcome: Welcome, quiet: bool, wait: bool) {
-    let probe_url = welcome.http.clone();
-    std::thread::spawn(move || {
-        if wait {
-            while crate::probe(&probe_url, "/ready").is_err() {
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
-        }
-        let text = if quiet {
-            welcome.render_quiet()
-        } else {
-            welcome.render(std::io::stdout().is_terminal())
-        };
-        println!("{text}");
-    });
+/// Print the welcome: the full one on a terminal, plain when piped, one line
+/// when `quiet`.
+pub fn print(welcome: &Welcome, quiet: bool) {
+    let text = if quiet {
+        welcome.render_quiet()
+    } else {
+        welcome.render(std::io::stdout().is_terminal())
+    };
+    println!("{text}");
 }
 
 #[cfg(test)]
@@ -235,6 +227,30 @@ mod tests {
         let quiet = node(false).render_quiet();
         assert_eq!(quiet.lines().count(), 1);
         assert!(quiet.contains("http://127.0.0.1:3000") && quiet.contains("Resist the entropy"));
+    }
+
+    #[test]
+    fn the_welcome_shows_the_bound_node_not_the_flags() {
+        // As `serve::run` reports it after a stored config.yml moved the
+        // node to port 4000 and only Bolt is on.
+        let at = crate::serve::Listening {
+            listen: "0.0.0.0".to_owned(),
+            tls: true,
+            http_port: 4000,
+            pgwire_port: 0,
+            grpc_port: 0,
+            bolt_port: 7687,
+            data_dir: Some("/srv/rushdb".into()),
+            custom_token: true,
+        };
+        let welcome = Welcome::of(&at);
+        assert_eq!(welcome.http, "https://127.0.0.1:4000");
+        assert_eq!(
+            welcome.transports,
+            vec![("Bolt", "bolt://127.0.0.1:7687".to_owned())]
+        );
+        assert_eq!(welcome.data_dir.as_deref(), Some("/srv/rushdb"));
+        assert!(welcome.custom_token);
     }
 
     #[test]

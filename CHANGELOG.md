@@ -13,12 +13,13 @@ for dropping a text index and binding to IPv6.
 ### Added
 
 - **`rushdb up` welcomes you once the node is ready.** Instead of a summary
-  printed before the node opened its store, `up` waits for `/ready` and then
-  prints the addresses that are on, the data directory, whether the default
-  token is in use (a custom token is never printed), links to connect an
-  agent and to the quickstart, and a setup prompt to paste into a coding
-  agent with the node's URL. Output that is not a terminal gets plain text;
-  `rushdb up --quiet` prints one line.
+  printed before the node opened its store, `up` prints, once the store is
+  open and every listener is bound, the addresses that are on (as bound,
+  with ports and listen address from a stored `config.yml`), the data
+  directory, whether the default token is in use (a custom token is never
+  printed), links to connect an agent and to the quickstart, and a setup
+  prompt to paste into a coding agent with the node's URL. Output that is
+  not a terminal gets plain text; `rushdb up --quiet` prints one line.
 - **`rushdb health --ready`.** Probes `GET /ready` instead of `GET /health`
   and exits `0` only once the node accepts requests. `/health` is liveness and
   answers `200` (`"status":"starting"`) while the node boots, when a request

@@ -34,9 +34,10 @@ Options:
 Starts a persistent, single-node server in the foreground. It is
 `rushdb serve` with two differences: the data directory defaults to
 `./.rushdb` instead of memory (`./.rushdb/data` when `./.rushdb` holds the
-`rushdb` binary itself, as `~/.rushdb` does after `install.sh`), and once
-the node answers `/ready` it prints a welcome: where the node listens, next
-steps, and a setup prompt to paste into a coding agent. It takes every `rushdb serve` option and environment variable.
+`rushdb` binary itself, as `~/.rushdb` does after `install.sh`), and once the node
+has opened its store and listens it prints a welcome: where the node
+listens, next steps, and a setup prompt to paste into a coding agent. It
+takes every `rushdb serve` option and environment variable.
 
 ```bash
 rushdb up --data-dir ~/rushdb-data
