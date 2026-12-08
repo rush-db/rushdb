@@ -158,7 +158,7 @@ fn config_yml_renders_tls_and_listen() {
         explicit_flags: std::collections::BTreeSet::new(),
     };
     let rendered = rushdb_server::config::ConfigFile::render(&cfg);
-    assert!(rendered.contains("listen-addr: 0.0.0.0"), "{rendered}");
+    assert!(rendered.contains("listen-addr: \"0.0.0.0\""), "{rendered}");
     assert!(rendered.contains("tls-cert:"), "{rendered}");
     assert!(rendered.contains("tls-key:"), "{rendered}");
 }

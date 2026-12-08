@@ -1,5 +1,6 @@
 //! What `rushdb up` prints once the node listens with its store open: where
 //! it listens, what to do next, and a prompt to paste into a coding agent.
+//! `rushdb serve` prints the banner alone: the logo and where it listens.
 
 use std::io::IsTerminal;
 
@@ -60,30 +61,7 @@ impl Welcome {
             out.push(format!("RushDB {version} · up and running"));
         }
         out.push(String::new());
-        let token = if self.custom_token {
-            "set (--token or RUSHDB_TOKEN)".to_owned()
-        } else {
-            format!("{} (default)", rushdb_server::DEFAULT_TOKEN)
-        };
-        let left: Vec<(&str, &str)> = std::iter::once(("HTTP", self.http.as_str()))
-            .chain(self.transports.iter().map(|(n, u)| (*n, u.as_str())))
-            .collect();
-        let right: Vec<(&str, &str)> = self
-            .data_dir
-            .iter()
-            .map(|d| ("Data", d.as_str()))
-            .chain(std::iter::once(("Token", token.as_str())))
-            .collect();
-        for row in 0..left.len().max(right.len()) {
-            let mut line = match left.get(row) {
-                Some((name, value)) => format!("  {name:<9} {value:<29}"),
-                None => " ".repeat(41),
-            };
-            if let Some((name, value)) = right.get(row) {
-                line.push_str(&format!("  {name:<6} {value}"));
-            }
-            out.push(line.trim_end().to_owned());
-        }
+        out.extend(self.rows());
         out.push(String::new());
         let arrow = if fancy { "→" } else { "-" };
         for (what, where_) in [
@@ -113,6 +91,49 @@ impl Welcome {
         let gap = (width + 2).saturating_sub(stop.len() + QUOTE.len()).max(2);
         out.push(format!("  {stop}{}{QUOTE}", " ".repeat(gap)));
         out.join("\n")
+    }
+
+    /// The banner `serve` prints: the logo, the version and where the node
+    /// listens. No next steps: `serve` runs under supervisors and in
+    /// containers, where its output is a log read later.
+    pub fn render_banner(&self) -> String {
+        let mut out = vec![
+            format!("{LOGO}   {} · listening", env!("CARGO_PKG_VERSION")),
+            String::new(),
+        ];
+        out.extend(self.rows());
+        out.join("\n")
+    }
+
+    /// The addresses on the left, the data directory and token on the right.
+    fn rows(&self) -> Vec<String> {
+        let token = if self.custom_token {
+            "set (--token or RUSHDB_TOKEN)".to_owned()
+        } else {
+            format!("{} (default)", rushdb_server::DEFAULT_TOKEN)
+        };
+        let left: Vec<(&str, &str)> = std::iter::once(("HTTP", self.http.as_str()))
+            .chain(self.transports.iter().map(|(n, u)| (*n, u.as_str())))
+            .collect();
+        let right: Vec<(&str, &str)> = self
+            .data_dir
+            .iter()
+            .map(|d| ("Data", d.as_str()))
+            .chain(std::iter::once(("Token", token.as_str())))
+            .collect();
+        (0..left.len().max(right.len()))
+            .map(|row| {
+                let line = match left.get(row) {
+                    Some((name, value)) => format!("  {name:<9} {value:<29}"),
+                    None => " ".repeat(41),
+                };
+                let line = match right.get(row) {
+                    Some((name, value)) => format!("{line}  {name:<6} {value}"),
+                    None => line,
+                };
+                line.trim_end().to_owned()
+            })
+            .collect()
     }
 
     /// One line, for `up --quiet`.
@@ -165,6 +186,11 @@ pub fn print(welcome: &Welcome, quiet: bool) {
         welcome.render(std::io::stdout().is_terminal())
     };
     println!("{text}");
+}
+
+/// Print the banner of `serve`.
+pub fn print_banner(welcome: &Welcome) {
+    println!("{}", welcome.render_banner());
 }
 
 #[cfg(test)]
@@ -227,6 +253,27 @@ mod tests {
         let quiet = node(false).render_quiet();
         assert_eq!(quiet.lines().count(), 1);
         assert!(quiet.contains("http://127.0.0.1:3000") && quiet.contains("Resist the entropy"));
+    }
+
+    #[test]
+    fn the_serve_banner_is_the_logo_and_the_addresses_alone() {
+        let text = node(false).render_banner();
+        assert!(text.starts_with(super::LOGO), "{text}");
+        for expected in [
+            " · listening",
+            "  HTTP      http://127.0.0.1:3000          Data   ./.rushdb",
+            "  Postgres  postgresql://127.0.0.1:5432    Token  local-token (default)",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?} in\n{text}");
+        }
+        assert!(
+            !text.contains("Paste this") && !text.contains("Ctrl+C"),
+            "{text}"
+        );
+        assert!(
+            !node(true).render_banner().contains("local-token"),
+            "a custom token is never printed"
+        );
     }
 
     #[test]

@@ -74,7 +74,9 @@ fn main() {
         serve::explicit_flags(subcommand, sub_matches)
     };
     match cli.command {
-        Commands::Serve(args) => serve::run(args, explicit_flags("serve"), |_| {}),
+        Commands::Serve(args) => serve::run(args, explicit_flags("serve"), |at| {
+            welcome::print_banner(&welcome::Welcome::of(at));
+        }),
         Commands::Up(UpArgs {
             serve: mut args,
             quiet,

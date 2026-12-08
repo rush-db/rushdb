@@ -76,7 +76,8 @@ rushdb up --data-dir ~/rushdb-data
 With a token other than `local-token`, the welcome shows `Token  set` and the
 prompt refers to `$RUSHDB_TOKEN`; the token itself is never printed. When
 output is not a terminal, the welcome is plain text without the logo or the
-box. `--quiet` prints one line instead.
+box. `--quiet` prints one line instead. `rushdb serve` prints the logo and
+the address lines once it listens, without the next steps or the prompt.
 
 The server listens on `127.0.0.1:3000` with the default settings. Check it:
 
