@@ -90,11 +90,11 @@ Staged mutations:
 
 | `mutation.kind` | Fields | Effect |
 |---|---|---|
-| `createRecord` | `label`, optional `id`, `properties`, optional `options` | Create a record. Pass an explicit `id` so later stages and other services can reference the record before commit. `options` types values as `putRecord` does (`suggestTypes`, `convertNumericValuesToNumbers`, ...). |
-| `updateRecord` | `record`, `properties`, optional `replace` | Set the given properties (`null` stores an explicit null). With `replace: true`, also delete every property not named, as `putRecord` mode `replace` does. |
+| `createRecord` | `label`, optional `id`, `properties`, optional `options` | Create a record. Pass an explicit `id` so later stages and other services can reference the record before commit. `options` types values as `putRecord` does (`suggestTypes`, `propertyTypes`, ...). |
+| `updateRecord` | `record`, `properties`, optional `replace`, optional `options` | Set the given properties (`null` stores an explicit null). With `replace: true`, also delete every property not named, as `putRecord` mode `replace` does. `options` types values as `putRecord` does. |
 | `retypeRecord` | `record`, `fromLabel`, `toLabel` | Change the record's label. |
 | `deleteRecord` | `record` | Delete the record. |
-| `createRelationship` | `relationType`, `source`, `target`, `properties` | Create a relationship `source → target`. |
+| `createRelationship` | `relationType`, `source`, `target`, `properties`, optional `options` | Create a relationship `source → target`. `options` types its property values as `putRecord` does. |
 | `statement` | `language` (`gql`, `cypher`, or `gremlin`), `statement`, optional `parameters` | Run a graph-language write; its exact changes are staged. |
 | `ingest` | `ingest`: an import as for the `ingest` operation (`documents` or `csv`) | Stage the import's records (each with its id pinned) and the relationships between them. An import with `mergeBy`/`mergeStrategy` matches against committed records and the records the transaction staged before it, updates the matched ones and creates the rest, as a [merge import](../data-model/nested-import.md#upserts-merge) does; its lookups are read dependencies, so a concurrent write that creates or changes a matched key aborts the commit (retryable). Each staged operation counts toward the transaction's operation and byte limits; a merge that fails leaves the transaction as it was. The response is `transactionIngested` with `count` and `relationships`. An import with inline vectors is refused with `unsupported`. |
 | `getRecord` | `record` | Read a record inside the transaction (see below). |
@@ -138,13 +138,21 @@ at `begin` plus this transaction's staged writes.
 {
   "kind": "transactionGet",
   "transactionId": "0192f1f0a4c27b3e9d5f1a2b3c4d5e6f",
-  "record": { "__id": "00000000000000000000000000000001", "__label": "Person", "properties": { "name": "Ada" } }
+  "record": {
+    "__id": "00000000000000000000000000000001", "__label": "Person",
+    "properties": { "name": "Ada", "born": "1815-12-10" },
+    "propertyTypes": { "name": "string", "born": "date" }
+  }
 }
 ```
 
-The record has the shape `{ "_id", "__label", "properties" }`, with the id in
-compact hex form. A record the tenant's data-access policy hides returns
-`unauthorized`. Every record you read this way becomes part of the
+The record has the shape `{ "__id", "__label", "properties", "propertyTypes" }`,
+with the id in compact hex form. Values and types are as `getRecord` outside
+a transaction returns them, so a value read here can be written back with
+`updateRecord`, its type kept by passing `propertyTypes` back in `options`.
+A record the tenant's data-access policy hides returns `unauthorized`. A
+`query` operation reads committed state only, never a transaction's staged
+writes. Every record you read this way becomes part of the
 transaction's read set, checked again at commit (see [Isolation](#isolation)).
 
 ### 4. Commit

@@ -652,3 +652,325 @@ fn queries_answer_with_warnings_for_names_and_values_no_record_holds() {
         "{venue}"
     );
 }
+
+fn get(node: &Node, id: &str) -> Value {
+    let response = run(
+        node,
+        &json!({"kind": "query", "query": {"kind": "record", "id": id}}),
+    )
+    .unwrap();
+    assert_public(&response);
+    response["record"].clone()
+}
+
+fn put(node: &Node, mutation: Value) -> Result<Value, ProtocolError> {
+    let mut operation = json!({"kind": "mutate"});
+    operation["mutation"] = mutation;
+    run(node, &operation).map(|response| response["record"].clone())
+}
+
+fn begin(node: &Node) -> String {
+    run(
+        node,
+        &json!({"kind": "transaction", "transaction": {"kind": "begin"}}),
+    )
+    .unwrap()["transactionId"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+fn stage(node: &Node, tx: &str, mutation: Value) -> Result<Value, ProtocolError> {
+    let mut operation =
+        json!({"kind": "transaction", "transaction": {"kind": "stage", "transactionId": tx}});
+    operation["transaction"]["mutation"] = mutation;
+    run(node, &operation)
+}
+
+fn tx_get(node: &Node, tx: &str, id: &str) -> Value {
+    let response = stage(node, tx, json!({"kind": "getRecord", "record": {"id": id}})).unwrap();
+    assert_public(&response);
+    response["record"].clone()
+}
+
+fn commit(node: &Node, tx: &str) {
+    let outcome = run(
+        node,
+        &json!({"kind": "transaction", "transaction": {"kind": "commit", "transactionId": tx}}),
+    )
+    .unwrap();
+    assert_eq!(outcome["status"], "committed", "{outcome}");
+}
+
+#[test]
+fn a_transaction_reads_values_in_their_public_form() {
+    let node = node();
+    // A record staged in the transaction.
+    let tx = begin(&node);
+    let id = "0190f5d0-0000-7000-8000-000000000001";
+    stage(
+        &node,
+        &tx,
+        json!({"kind": "createRecord", "label": "Event", "id": id, "properties": event()}),
+    )
+    .unwrap();
+    let staged = tx_get(&node, &tx, id);
+    assert_eq!(staged["properties"], event(), "{staged}");
+    assert_eq!(staged["propertyTypes"], types(), "{staged}");
+    assert_eq!(staged["__label"], "Event", "{staged}");
+    assert!(staged["__id"].is_string(), "{staged}");
+    commit(&node, &tx);
+
+    // A committed record reads as `getRecord` reads it, a null and an empty
+    // array typed by the catalog.
+    put(
+        &node,
+        json!({"kind": "putRecord", "mode": "merge", "id": id,
+            "properties": {"note": null, "tags": []}}),
+    )
+    .unwrap();
+    put(
+        &node,
+        json!({"kind": "putRecord", "mode": "create", "label": "Event",
+            "properties": {"note": "n", "tags": ["a"]}}),
+    )
+    .unwrap();
+    let outside = get(&node, id);
+    let tx = begin(&node);
+    let inside = tx_get(&node, &tx, id);
+    assert_eq!(inside["properties"], outside["properties"], "{inside}");
+    assert_eq!(
+        inside["propertyTypes"], outside["propertyTypes"],
+        "{inside}"
+    );
+    assert_eq!(inside["propertyTypes"]["note"], "string", "{inside}");
+    assert_eq!(inside["propertyTypes"]["tags"], "string", "{inside}");
+}
+
+#[test]
+fn a_record_read_then_rewritten_keeps_every_type() {
+    let node = node();
+    let mut properties = event();
+    // Text that reads as a date, kept as text by its named type.
+    properties["code"] = json!("2024-05-01");
+    let mut expected = types();
+    expected["code"] = json!("string");
+    let created = put(
+        &node,
+        json!({"kind": "putRecord", "mode": "create", "label": "Event",
+            "properties": properties, "options": {"propertyTypes": {"code": "string"}}}),
+    )
+    .unwrap();
+    let id = created["id"].as_str().unwrap().to_owned();
+    assert_eq!(created["propertyTypes"], expected, "{created}");
+
+    // Outside a transaction: read, then replace with what was read.
+    let read = get(&node, &id);
+    put(
+        &node,
+        json!({"kind": "putRecord", "mode": "replace", "id": id,
+            "properties": read["properties"],
+            "options": {"propertyTypes": read["propertyTypes"]}}),
+    )
+    .unwrap();
+    let again = get(&node, &id);
+    assert_eq!(again["properties"], read["properties"]);
+    assert_eq!(again["propertyTypes"], expected);
+
+    // Inside one: read, change one value, write back, commit.
+    let tx = begin(&node);
+    let read = tx_get(&node, &tx, &id);
+    let mut changed = read["properties"].clone();
+    changed["day"] = json!("2024-06-01");
+    stage(
+        &node,
+        &tx,
+        json!({"kind": "updateRecord", "record": {"id": id}, "replace": true,
+            "properties": changed, "options": {"propertyTypes": read["propertyTypes"]}}),
+    )
+    .unwrap();
+    commit(&node, &tx);
+    let after = get(&node, &id);
+    assert_eq!(after["properties"], changed);
+    assert_eq!(after["propertyTypes"], expected);
+}
+
+#[test]
+fn merge_and_replace_honour_the_typing_options() {
+    let node = node();
+    let created = put(
+        &node,
+        json!({"kind": "putRecord", "mode": "create", "label": "Doc",
+            "properties": {"code": "2024-05-01"}, "options": {"suggestTypes": false}}),
+    )
+    .unwrap();
+    let id = created["id"].as_str().unwrap().to_owned();
+    assert_eq!(created["propertyTypes"]["code"], "string");
+    for mode in ["merge", "replace"] {
+        let written = put(
+            &node,
+            json!({"kind": "putRecord", "mode": mode, "id": id,
+                "properties": {"code": "2024-05-02"}, "options": {"suggestTypes": false}}),
+        )
+        .unwrap();
+        assert_eq!(
+            written["propertyTypes"]["code"], "string",
+            "{mode}: {written}"
+        );
+        assert_eq!(written["properties"]["code"], "2024-05-02", "{mode}");
+    }
+    // A transaction update and relationship take the same options.
+    let other = put(
+        &node,
+        json!({"kind": "putRecord", "mode": "create", "label": "Doc", "properties": {"n": 1}}),
+    )
+    .unwrap();
+    let tx = begin(&node);
+    stage(
+        &node,
+        &tx,
+        json!({"kind": "updateRecord", "record": {"id": id},
+            "properties": {"code": "2024-05-03"}, "options": {"suggestTypes": false}}),
+    )
+    .unwrap();
+    stage(
+        &node,
+        &tx,
+        json!({"kind": "createRelationship", "relationType": "LINKS",
+            "source": {"id": id}, "target": {"id": other["id"]},
+            "properties": {"since": "2024-05-03"}, "options": {"propertyTypes": {"since": "string"}}}),
+    )
+    .unwrap();
+    commit(&node, &tx);
+    assert_eq!(get(&node, &id)["propertyTypes"]["code"], "string");
+    let links = run(
+        &node,
+        &json!({"kind": "query", "query": {"kind": "relationships", "query": {
+            "relationType": "LINKS"}}}),
+    )
+    .unwrap();
+    assert_public(&links);
+    assert_eq!(
+        links["relationships"][0]["properties"]["since"], "2024-05-03",
+        "{links}"
+    );
+}
+
+#[test]
+fn named_types_apply_on_ingest_and_csv() {
+    let node = node();
+    run(
+        &node,
+        &json!({"kind": "ingest", "ingest": {"kind": "documents", "label": "Named",
+            "documents": [{"d": "2024-05-01", "s": "2024-05-01T08:00:00Z",
+                "days": ["2024-05-01", "2024-05-02"], "n": 3, "other": "2024-05-01"}],
+            "options": {"suggestTypes": false, "propertyTypes": {
+                "d": "date", "s": "string", "days": "date", "n": "number"}}}}),
+    )
+    .unwrap();
+    let records = query(&node, &json!({"labels": ["Named"]}));
+    assert_eq!(
+        records["records"][0]["propertyTypes"],
+        json!({"d": "date", "s": "string", "days": "date", "n": "number", "other": "string"}),
+        "{records}"
+    );
+
+    // A CSV column named `string` is not typed by `dynamicTyping`; one
+    // named `number` is, even with it off.
+    run(
+        &node,
+        &json!({"kind": "ingest", "ingest": {"kind": "csv", "label": "Sheet",
+            "data": "zip,amount,when\n00123,5,2024-05-01\n",
+            "parseConfig": {"dynamicTyping": false},
+            "options": {"propertyTypes": {"zip": "string", "amount": "number", "when": "date"}}}}),
+    )
+    .unwrap();
+    let records = query(&node, &json!({"labels": ["Sheet"]}));
+    let record = &records["records"][0];
+    assert_eq!(
+        record["properties"],
+        json!({"zip": "00123", "amount": 5, "when": "2024-05-01"}),
+        "{record}"
+    );
+    assert_eq!(
+        record["propertyTypes"],
+        json!({"zip": "string", "amount": "number", "when": "date"}),
+        "{record}"
+    );
+}
+
+#[test]
+fn a_value_not_of_its_named_type_is_refused_and_nothing_is_written() {
+    let node = node();
+    for (properties, types, expected) in [
+        (
+            json!({"d": "not a date"}),
+            json!({"d": "date"}),
+            "property `d`",
+        ),
+        (json!({"n": "5"}), json!({"n": "number"}), "property `n`"),
+        (
+            json!({"d": ["2024-05-01", "no"]}),
+            json!({"d": "date"}),
+            "property `d`",
+        ),
+        (
+            json!({"x": 1}),
+            json!({"x": "float"}),
+            "property `x` names an unknown type",
+        ),
+        (
+            json!({"x": 1}),
+            json!("x"),
+            "`propertyTypes` must be object",
+        ),
+    ] {
+        for mutation in [
+            json!({"kind": "putRecord", "mode": "create", "label": "Bad",
+                "properties": properties, "options": {"propertyTypes": types}}),
+            json!({"kind": "ingest", "ingest": {"kind": "documents", "label": "Bad",
+                "documents": [properties], "options": {"propertyTypes": types}}}),
+        ] {
+            let operation = if mutation["kind"] == "ingest" {
+                mutation
+            } else {
+                json!({"kind": "mutate", "mutation": mutation})
+            };
+            let error = run(&node, &operation).unwrap_err();
+            assert_eq!(
+                error.code,
+                ErrorCode::InvalidRequest,
+                "{operation}: {error:?}"
+            );
+            assert!(error.message.contains(expected), "{operation}: {error:?}");
+        }
+    }
+    assert_eq!(query(&node, &json!({"labels": ["Bad"]}))["total"], 0);
+
+    // The internal tagged form is never accepted from a client.
+    let error = put(
+        &node,
+        json!({"kind": "putRecord", "mode": "create", "label": "Bad",
+            "properties": {"day": {"__date": "2024-05-01"}}}),
+    )
+    .unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidRequest, "{error:?}");
+}
+
+#[test]
+fn a_merge_key_with_a_named_type_compares_as_that_type() {
+    let node = node();
+    for (at, n) in [("2024-05-01T00:00:00Z", 1), ("2024-05-01T00:00:00.000Z", 2)] {
+        run(
+            &node,
+            &json!({"kind": "ingest", "ingest": {"kind": "documents", "label": "Instant",
+                "documents": {"at": at, "n": n},
+                "options": {"mergeBy": ["at"], "propertyTypes": {"at": "datetime"}}}}),
+        )
+        .unwrap();
+    }
+    let records = query(&node, &json!({"labels": ["Instant"]}));
+    assert_eq!(records["total"], 1, "{records}");
+    assert_eq!(records["records"][0]["properties"]["n"], 2);
+    assert_eq!(records["records"][0]["propertyTypes"]["at"], "datetime");
+}

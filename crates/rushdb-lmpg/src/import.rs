@@ -342,6 +342,40 @@ pub struct ImportOptions {
     pub merge_strategy: Option<String>,
     /// When true, importers return the created records in their result.
     pub return_result: bool,
+    /// Types the write names for its properties (`propertyTypes`), by
+    /// normalized name: such a value is stored as that type, never inferred.
+    pub property_types: std::collections::BTreeMap<String, PropertyType>,
+}
+
+/// A type a write names for a property (`propertyTypes`), by the public
+/// name reads report it under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PropertyType {
+    /// `number`: an integer or a float, as the JSON number is.
+    Number,
+    /// Any other public type (`string`, `boolean`, `date`, `point`, ...).
+    Of(LogicalType),
+}
+
+impl PropertyType {
+    /// The type a public name names; `None` for an unknown name.
+    #[must_use]
+    pub fn of_api_name(name: &str) -> Option<Self> {
+        match LogicalType::of_api_name(name).as_slice() {
+            [] => None,
+            [only] => Some(PropertyType::Of(*only)),
+            _ => Some(PropertyType::Number),
+        }
+    }
+
+    /// The public name.
+    #[must_use]
+    pub const fn api_name(self) -> &'static str {
+        match self {
+            PropertyType::Number => "number",
+            PropertyType::Of(ty) => ty.api_name(),
+        }
+    }
 }
 
 impl Default for ImportOptions {
@@ -356,6 +390,7 @@ impl Default for ImportOptions {
             merge_by: None,
             merge_strategy: None,
             return_result: false,
+            property_types: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -405,6 +440,18 @@ impl ImportOptions {
                 return Err("import option `mergeBy` values must be strings".into());
             }
         }
+        if let Some(value) = object.get("propertyTypes") {
+            let map = value
+                .as_object()
+                .ok_or_else(|| "import option `propertyTypes` must be object".to_string())?;
+            for (name, ty) in map {
+                if ty.as_str().and_then(PropertyType::of_api_name).is_none() {
+                    return Err(format!(
+                        "import option `propertyTypes`: property `{name}` names an unknown type {ty}; use string, number, boolean, datetime, date, localdatetime, localtime, duration or point"
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -448,6 +495,17 @@ impl ImportOptions {
                 .and_then(|x| x.as_str())
                 .map(std::string::ToString::to_string),
             return_result: get("returnResult"),
+            property_types: v
+                .get("propertyTypes")
+                .and_then(|x| x.as_object())
+                .map_or_default(|map| {
+                    map.iter()
+                        .filter_map(|(name, ty)| {
+                            let ty = PropertyType::of_api_name(ty.as_str()?)?;
+                            Some((normalize_name(name), ty))
+                        })
+                        .collect()
+                }),
         };
         // `merge: true` is a shorthand for "match on all incoming keys" — the
         // same as `mergeBy: []` with the append strategy. Without this a bare
@@ -463,6 +521,32 @@ impl ImportOptions {
             }
         }
         opts
+    }
+
+    /// The type the write names for property `name` (`propertyTypes`).
+    #[must_use]
+    pub fn explicit_type(&self, name: &str) -> Option<PropertyType> {
+        if self.property_types.is_empty() {
+            return None;
+        }
+        self.property_types.get(&normalize_name(name)).copied()
+    }
+
+    /// Whether text in property `name` stays text: the write names it
+    /// `string`, or it is a `mergeBy` key without a named type, which is
+    /// compared and stored exactly as sent. The all-keys mode (`mergeBy: []`,
+    /// or a strategy alone) keeps typing every property.
+    #[must_use]
+    pub fn keeps_text(&self, name: &str) -> bool {
+        match self.explicit_type(name) {
+            Some(ty) => ty == PropertyType::Of(LogicalType::Utf8),
+            None => self.merge_by.as_ref().is_some_and(|keys| {
+                !keys.is_empty() && {
+                    let norm = normalize_name(name);
+                    norm != ID_KEY && keys.iter().any(|key| normalize_name(key) == norm)
+                }
+            }),
+        }
     }
 
     /// Default relationship type, or [`RUSHDB_RELATION_DEFAULT`] when unset.
@@ -632,29 +716,54 @@ fn json_to_js_string(v: &Json) -> String {
 }
 
 /// Scalar coercion mirroring the product's parsePrimitive under
-/// `TImportOptions`. With `suggest_types`, ISO 8601 text becomes the
-/// temporal or duration value its form writes ([`rushdb_types::types::infer_text`]),
-/// in arrays too when every element has one form, and a `GeoJSON` point
-/// object a point. Borrowing form of [`coerce_value`].
-#[must_use]
-pub fn coerce_change(value: &Json, options: &ImportOptions) -> Option<FieldChange> {
-    coerce_value(value.clone(), options)
+/// `TImportOptions`, for the value of property `name`. A type the write
+/// names for it (`propertyTypes`) is applied as is. Otherwise, with
+/// `suggest_types`, ISO 8601 text becomes the temporal or duration value its
+/// form writes ([`rushdb_types::types::infer_text`]), in arrays too when
+/// every element has one form, and a `GeoJSON` point object a point; text
+/// the options keep as text ([`ImportOptions::keeps_text`]) is not typed.
+/// Borrowing form of [`coerce_value`]. `Ok(None)` leaves the property out
+/// (`skipEmptyValues`).
+///
+/// # Errors
+/// Returns a message naming the property when its value is not of the type
+/// the write names.
+pub fn coerce_change(
+    name: &str,
+    value: &Json,
+    options: &ImportOptions,
+) -> Result<Option<FieldChange>, String> {
+    coerce_value(name, value.clone(), options)
 }
 
 /// [`coerce_change`] taking the value by value, so an ingested string or
 /// array moves into the planned write instead of being copied.
-#[must_use]
-pub fn coerce_value(value: Json, options: &ImportOptions) -> Option<FieldChange> {
-    // An array whose elements are not all the same JSON type is stored as a
-    // string array instead of failing.
+///
+/// # Errors
+/// As [`coerce_change`].
+pub fn coerce_value(
+    name: &str,
+    value: Json,
+    options: &ImportOptions,
+) -> Result<Option<FieldChange>, String> {
     if value.is_null() {
         // explicit Null (document 22): a live null occurrence, never an
         // untypeable `Set(null)` that the planner would reject
-        return Some(FieldChange::ExplicitNull);
+        return Ok(Some(FieldChange::ExplicitNull));
     }
+    if let Some(ty) = options.explicit_type(name) {
+        return explicit_value(name, ty, value, options);
+    }
+    Ok(inferred_value(value, options, options.keeps_text(name)))
+}
+
+/// A value of a property the write names no type for. `keep_text` turns
+/// inference off for this property alone.
+fn inferred_value(value: Json, options: &ImportOptions, keep_text: bool) -> Option<FieldChange> {
+    let suggest_types = options.suggest_types && !keep_text;
     // A GeoJSON point is always a point (an object has no other form a
     // property holds); text is typed by its form under `suggest_types`.
-    if options.suggest_types || is_geojson_points(&value) {
+    if suggest_types || is_geojson_points(&value) {
         if let Some(typed) = typed_value(&value) {
             return Some(FieldChange::Set(typed));
         }
@@ -693,19 +802,13 @@ pub fn coerce_value(value: Json, options: &ImportOptions) -> Option<FieldChange>
         match value {
             Json::String(ref s) if s.is_empty() => return None,
             Json::Array(items) => {
-                let stripped: Vec<Json> = items
-                    .into_iter()
-                    .filter(|i| !(i.is_string() && i.as_str().is_some_and(str::is_empty)))
-                    .collect();
-                if stripped.is_empty() {
-                    return None;
-                }
+                let stripped = strip_empty_strings(items)?;
                 return Some(FieldChange::Set(Json::Array(stripped)));
             }
             _ => {}
         }
     }
-    if options.suggest_types {
+    if suggest_types {
         if let Json::String(s) = &value {
             if options.convert_numeric_values_to_numbers && is_numeric_str(s) {
                 if let Ok(i) = s.parse::<i64>() {
@@ -729,6 +832,73 @@ pub fn coerce_value(value: Json, options: &ImportOptions) -> Option<FieldChange>
     // Inference only ever reads strings: with it off a string stays a string,
     // and numbers, booleans and uniform arrays keep their JSON types.
     Some(FieldChange::Set(value))
+}
+
+/// The array without its empty strings (`skipEmptyValues`); `None` when
+/// nothing is left.
+fn strip_empty_strings(items: Vec<Json>) -> Option<Vec<Json>> {
+    let stripped: Vec<Json> = items
+        .into_iter()
+        .filter(|i| !(i.is_string() && i.as_str().is_some_and(str::is_empty)))
+        .collect();
+    (!stripped.is_empty()).then_some(stripped)
+}
+
+/// The value of property `name` stored as the type `ty` the write names:
+/// an array element by element, a temporal, duration or point parsed from
+/// its public form, a string, number or boolean as that JSON value. Nothing
+/// is inferred and nothing is converted.
+fn explicit_value(
+    name: &str,
+    ty: PropertyType,
+    value: Json,
+    options: &ImportOptions,
+) -> Result<Option<FieldChange>, String> {
+    let value = match value {
+        Json::String(s) if options.skip_empty_values && s.is_empty() => return Ok(None),
+        Json::Array(items) if options.skip_empty_values && !items.is_empty() => {
+            match strip_empty_strings(items) {
+                Some(items) => Json::Array(items),
+                None => return Ok(None),
+            }
+        }
+        value => value,
+    };
+    let typed = match value {
+        Json::Array(items) if items.iter().all(Json::is_null) => Json::Array(items),
+        Json::Array(items) => Json::Array(
+            items
+                .into_iter()
+                .map(|item| explicit_scalar(name, ty, item))
+                .collect::<Result<_, _>>()?,
+        ),
+        value => explicit_scalar(name, ty, value)?,
+    };
+    Ok(Some(FieldChange::Set(typed)))
+}
+
+/// One value of the type `ty`, in its document form.
+fn explicit_scalar(name: &str, ty: PropertyType, value: Json) -> Result<Json, String> {
+    use rushdb_types::types::{parse_literal, to_doc_json};
+    let matches = match (ty, &value) {
+        (PropertyType::Number, Json::Number(_))
+        | (PropertyType::Of(LogicalType::Boolean), Json::Bool(_))
+        | (PropertyType::Of(LogicalType::Utf8), Json::String(_)) => true,
+        (PropertyType::Of(ty), _) if !ty.json_native() => {
+            if let Some(scalar) = parse_literal(ty, &value) {
+                return Ok(to_doc_json(&scalar));
+            }
+            false
+        }
+        _ => false,
+    };
+    if matches {
+        return Ok(value);
+    }
+    Err(format!(
+        "invalid value for property `{name}`: {value} is not a {}",
+        ty.api_name()
+    ))
 }
 
 /// The typed (tagged) form of a value whose form names a type under
@@ -914,8 +1084,10 @@ pub fn serialize_bfs_owned(data: Json, label: &str, options: &ImportOptions) -> 
             if is_geojson_points(&value) {
                 // A GeoJSON point (or an array of them) is a value, not a
                 // nested record.
-                if let Some(change) = coerce_value(value, options) {
-                    record_draft.properties.push((key, change));
+                match coerce_value(&key, value, options) {
+                    Ok(Some(change)) => record_draft.properties.push((key, change)),
+                    Ok(None) => {}
+                    Err(error) => plan.validation_errors.push(error),
                 }
             } else if value.is_object() {
                 let rel_type = Some(options.rel_type_for(&key));
@@ -951,8 +1123,12 @@ pub fn serialize_bfs_owned(data: Json, label: &str, options: &ImportOptions) -> 
                         rel_type: rel_type.clone(),
                     });
                 }
-            } else if let Some(change) = coerce_value(value, options) {
-                record_draft.properties.push((key, change));
+            } else {
+                match coerce_value(&key, value, options) {
+                    Ok(Some(change)) => record_draft.properties.push((key, change)),
+                    Ok(None) => {}
+                    Err(error) => plan.validation_errors.push(error),
+                }
             }
         }
 
@@ -1538,9 +1714,22 @@ fn record_matches_keys(rec: &Json, keys: &[String], props: &[(String, FieldChang
 /// value, not JSON representation: the planner widens an integer to `Float64`
 /// when the property already has a float definition, so a re-import of `43`
 /// must still match a stored `43.0` instead of creating a duplicate.
+///
+/// Text equals text byte for byte. Text also equals a stored temporal or
+/// duration whose canonical text it is exactly: releases before 3.0.18
+/// typed merge keys, and such a record still matches its key as sent then
+/// (`2024-05-01T00:00:00Z`, not `2024-05-01T00:00:00.000Z`).
 fn key_values_equal(want: &Json, have: &Json) -> bool {
     if want == have {
         return true;
+    }
+    if let Json::String(text) = want {
+        if let Some(stored) = rushdb_types::types::tagged_scalar(have)
+            .as_ref()
+            .and_then(rushdb_types::types::literal_text)
+        {
+            return *text == stored;
+        }
     }
     // `Scalar` has no UInt64 variant. Do not reinterpret a large JSON u64 as
     // a rounded Float64, which could make distinct merge keys equal.
@@ -2442,6 +2631,108 @@ pub fn external_space_alias(label: &str, property: &str, sim: &str, dims: usize)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn coerced(name: &str, value: Json, options: &Json) -> Json {
+        let options = ImportOptions::from_json(options);
+        change_value(&coerce_value(name, value, &options).unwrap().unwrap())
+    }
+
+    #[test]
+    fn merge_keys_and_string_typed_properties_are_never_type_suggested() {
+        let keyed = json!({"mergeBy": ["external_id"], "convertNumericValuesToNumbers": true});
+        for text in [
+            "2024-05-01T00:00:00Z",
+            "10:30",
+            "2024-05-01",
+            "00123",
+            "P1D",
+        ] {
+            assert_eq!(coerced("external_id", json!(text), &keyed), json!(text));
+            // The name is matched as names are (`External-ID`).
+            assert_eq!(coerced("External-ID", json!(text), &keyed), json!(text));
+            let named = json!({"propertyTypes": {"ref": "string"}});
+            assert_eq!(coerced("ref", json!(text), &named), json!(text));
+        }
+        // Other properties of the same write are typed.
+        assert_eq!(
+            coerced("created", json!("10:30"), &keyed),
+            json!({"__localtime": "10:30:00"})
+        );
+        assert_eq!(coerced("code", json!("00123"), &keyed), json!(123));
+        // The all-keys mode types every property.
+        for all_keys in [json!({"mergeBy": []}), json!({"mergeStrategy": "append"})] {
+            assert_eq!(
+                coerced("external_id", json!("10:30"), &all_keys),
+                json!({"__localtime": "10:30:00"})
+            );
+        }
+        // A GeoJSON point under a merge key is still a point.
+        let point = json!({"type": "Point", "coordinates": [1.0, 2.0]});
+        assert!(
+            rushdb_types::types::tagged_scalar(&coerced("external_id", point, &keyed)).is_some()
+        );
+    }
+
+    #[test]
+    fn named_types_are_applied_and_values_of_another_type_refused() {
+        let options = ImportOptions::from_json(&json!({"propertyTypes": {
+            "d": "date", "n": "number", "b": "boolean", "s": "string", "p": "point",
+        }}));
+        let ok = |name: &str, value: Json| {
+            change_value(&coerce_value(name, value, &options).unwrap().unwrap())
+        };
+        assert_eq!(
+            ok("d", json!("2024-05-01")),
+            json!({"__date": "2024-05-01"})
+        );
+        assert_eq!(
+            ok("d", json!(["2024-05-01", "2024-05-02"])),
+            json!([{"__date": "2024-05-01"}, {"__date": "2024-05-02"}])
+        );
+        assert_eq!(ok("n", json!(2.5)), json!(2.5));
+        assert_eq!(ok("b", json!(true)), json!(true));
+        assert_eq!(ok("s", json!("2024-05-01")), json!("2024-05-01"));
+        assert_eq!(ok("d", Json::Null), Json::Null);
+        for (name, value) in [
+            ("d", json!("May 1st")),
+            ("d", json!(5)),
+            ("n", json!("5")),
+            ("b", json!("true")),
+            ("s", json!(5)),
+            ("p", json!("13.4,52.5")),
+            ("d", json!(["2024-05-01", 5])),
+        ] {
+            let error = coerce_value(name, value.clone(), &options).unwrap_err();
+            assert!(
+                error.starts_with(&format!("invalid value for property `{name}`")),
+                "{name} {value}: {error}"
+            );
+        }
+        for bad in [
+            json!({"propertyTypes": "d"}),
+            json!({"propertyTypes": {"d": "float"}}),
+            json!({"propertyTypes": {"d": 1}}),
+            json!({"propertyTypes": {"d": "int64"}}),
+        ] {
+            assert!(ImportOptions::validate_json(&bad).is_err(), "{bad}");
+        }
+        assert!(ImportOptions::validate_json(&json!({"propertyTypes": {"d": "date"}})).is_ok());
+    }
+
+    #[test]
+    fn text_keys_match_text_exactly_and_old_typed_keys_by_canonical_text() {
+        let time = json!({"__localtime": "10:30:00"});
+        let instant = json!({"__datetime": "2024-05-01T00:00:00Z"});
+        assert!(key_values_equal(&json!("a"), &json!("a")));
+        assert!(!key_values_equal(&json!("10:30"), &json!("10:30:00")));
+        assert!(!key_values_equal(&json!("10:30"), &time));
+        assert!(key_values_equal(&json!("10:30:00"), &time));
+        assert!(key_values_equal(&json!("2024-05-01T00:00:00Z"), &instant));
+        assert!(!key_values_equal(
+            &json!("2024-05-01T00:00:00.000Z"),
+            &instant
+        ));
+    }
 
     #[test]
     fn malformed_option_shapes_are_rejected_before_defaults() {

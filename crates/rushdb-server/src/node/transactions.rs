@@ -70,32 +70,20 @@ impl RequestScope<'_> {
                 id,
                 properties,
                 options,
-            } => {
-                rushdb_lmpg::import::ImportOptions::validate_json(options)?;
-                let options = rushdb_lmpg::import::ImportOptions::from_json(options);
-                let fields = properties
-                    .as_object()
-                    .ok_or("transaction properties must be an object")?
-                    .iter()
-                    .map(|(name, value)| {
-                        let change = rushdb_lmpg::import::coerce_change(value, &options)
-                            .unwrap_or_else(|| FieldChange::Set(value.clone()));
-                        (name.clone(), change)
-                    })
-                    .collect();
-                rushdb_lmpg::BatchOp::CreateRecord {
-                    label: label.clone(),
-                    explicit_id: id.as_deref().map(bytes_from_hex).transpose()?,
-                    fields,
-                }
-            }
+            } => rushdb_lmpg::BatchOp::CreateRecord {
+                label: label.clone(),
+                explicit_id: id.as_deref().map(bytes_from_hex).transpose()?,
+                fields: Self::props_from_properties(properties, &import_options(options)?)?,
+            },
             rushdb_protocol::TransactionMutation::UpdateRecord {
                 record: target,
                 properties,
                 replace,
+                options,
             } => {
                 let target = record(target)?;
-                let mut fields = Self::props_from_properties(properties)?;
+                let mut fields =
+                    Self::props_from_properties(properties, &import_options(options)?)?;
                 if *replace {
                     // The record as this transaction sees it; the read joins
                     // the transaction's conflict checks.
@@ -140,11 +128,12 @@ impl RequestScope<'_> {
                 source,
                 target,
                 properties,
+                options,
             } => rushdb_lmpg::BatchOp::CreateRelationship {
                 rel_type: relation_type.clone(),
                 source: record(source)?,
                 target: record(target)?,
-                fields: Self::props_from_properties(properties)?,
+                fields: Self::props_from_properties(properties, &import_options(options)?)?,
             },
             rushdb_protocol::TransactionMutation::GetRecord { .. } => {
                 return Err("GetRecord is handled by tx_get_record".into());
@@ -332,6 +321,17 @@ impl RequestScope<'_> {
         if !allowed {
             return Err("record denied by policy".to_string());
         }
+        // Values in their public form, typed as `getRecord` types them.
+        if let Some(object) = result.as_object_mut() {
+            let properties = match object.remove("properties") {
+                Some(serde_json::Value::Object(properties)) => properties,
+                _ => serde_json::Map::new(),
+            };
+            let proptypes = self.proptypes_cached(context.read_view())?;
+            let (properties, types) = super::queries::render_properties(properties, &proptypes);
+            object.insert("properties".into(), properties.into());
+            object.insert("propertyTypes".into(), types.into());
+        }
         context
             .check_deadline()
             .map_err(|error| error.to_string())?;
@@ -401,4 +401,12 @@ impl RequestScope<'_> {
         // caller can always release transaction state.
         self.tx_rollback(tx_id)
     }
+}
+
+/// A staged write's validated typing options.
+fn import_options(
+    options: &serde_json::Value,
+) -> Result<rushdb_lmpg::import::ImportOptions, String> {
+    rushdb_lmpg::import::ImportOptions::validate_json(options)?;
+    Ok(rushdb_lmpg::import::ImportOptions::from_json(options))
 }

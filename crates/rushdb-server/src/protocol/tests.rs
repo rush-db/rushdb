@@ -430,6 +430,7 @@ fn merge_and_replace_use_the_request_pinned_view() {
                 None,
                 &serde_json::json!({"v": 3}),
                 &[],
+                &rushdb_lmpg::import::ImportOptions::default(),
             )
             .unwrap_err(),
         "record not found; merge creates a missing record only when `label` is given"
@@ -451,6 +452,7 @@ fn merge_and_replace_use_the_request_pinned_view() {
                 &replace_id,
                 &serde_json::json!({"v": 5}),
                 &[],
+                &rushdb_lmpg::import::ImportOptions::default(),
             )
             .unwrap_err(),
         "record not found"
@@ -1383,12 +1385,12 @@ fn operation_kind_labels_every_operation_for_metrics_and_slow_logs() {
             Operation::Transaction {
                 transaction: TransactionOperation::Stage {
                     transaction_id: "t".into(),
-                    mutation: TransactionMutation::CreateRecord {
+                    mutation: Box::new(TransactionMutation::CreateRecord {
                         label: "A".into(),
                         id: None,
                         properties: serde_json::json!({}),
                         options: serde_json::json!({}),
-                    },
+                    }),
                 },
             },
             "transaction.stage",
@@ -1973,12 +1975,12 @@ fn typed_transaction_protocol_commits_atomically() {
     ProtocolExecutor::new(&node, None)
         .execute(request(TransactionOperation::Stage {
             transaction_id: transaction_id.clone(),
-            mutation: TransactionMutation::CreateRecord {
+            mutation: Box::new(TransactionMutation::CreateRecord {
                 label: "Atomic".into(),
                 id: None,
                 properties: serde_json::json!({ "value": 42 }),
                 options: serde_json::json!({}),
-            },
+            }),
         }))
         .unwrap();
     let committed = ProtocolExecutor::new(&node, None)
@@ -2101,9 +2103,9 @@ fn policy_denies_transaction_read_your_writes_for_hidden_label() {
     let denied = executor
         .execute(request(TransactionOperation::Stage {
             transaction_id: transaction_id.clone(),
-            mutation: TransactionMutation::GetRecord {
+            mutation: Box::new(TransactionMutation::GetRecord {
                 record: rushdb_protocol::RecordReference { id: hidden_id },
-            },
+            }),
         }))
         .unwrap_err();
     assert_eq!(denied.code, ErrorCode::Unauthorized);
@@ -2133,7 +2135,7 @@ fn cross_service_transaction_reads_your_writes_and_rolls_back_atomically() {
         executor
             .execute(request(TransactionOperation::Stage {
                 transaction_id: id,
-                mutation,
+                mutation: Box::new(mutation),
             }))
             .unwrap()
     };
@@ -2229,7 +2231,7 @@ fn concurrent_transactions_on_same_record_conflict_and_retry() {
         executor
             .execute(request(TransactionOperation::Stage {
                 transaction_id: id,
-                mutation,
+                mutation: Box::new(mutation),
             }))
             .unwrap()
     };
@@ -2349,11 +2351,11 @@ fn statement_language_mutation_stages_commits_and_rolls_back() {
         executor
             .execute(request(TransactionOperation::Stage {
                 transaction_id: id.to_string(),
-                mutation: TransactionMutation::Statement {
+                mutation: Box::new(TransactionMutation::Statement {
                     language: StatementLanguage::Cypher,
                     statement: statement.to_string(),
                     parameters: None,
-                },
+                }),
             }))
             .unwrap()
     };
@@ -2437,11 +2439,11 @@ fn statement_transaction_conflicts_with_a_concurrent_commit() {
     executor
         .execute(request(TransactionOperation::Stage {
             transaction_id: transaction_id.clone(),
-            mutation: TransactionMutation::Statement {
+            mutation: Box::new(TransactionMutation::Statement {
                 language: StatementLanguage::Cypher,
                 statement: "CREATE (n:Person {name: 'Ada'})".into(),
                 parameters: None,
-            },
+            }),
         }))
         .unwrap();
     // A concurrent autocommit after BEGIN must force the staged statement tx to
@@ -4668,11 +4670,11 @@ fn transaction_statement_staging_is_gated_by_language() {
         .execute(transaction_request(
             TransactionOperation::Stage {
                 transaction_id,
-                mutation: rushdb_protocol::TransactionMutation::Statement {
+                mutation: Box::new(rushdb_protocol::TransactionMutation::Statement {
                     language: rushdb_protocol::StatementLanguage::Cypher,
                     statement: "CREATE (:Doc {n: 1})".into(),
                     parameters: None,
-                },
+                }),
             },
             None,
             None,
@@ -7152,12 +7154,12 @@ fn client_errors_carry_their_own_codes() {
             Operation::Transaction {
                 transaction: TransactionOperation::Stage {
                     transaction_id: "nope".into(),
-                    mutation: TransactionMutation::CreateRecord {
+                    mutation: Box::new(TransactionMutation::CreateRecord {
                         label: "A".into(),
                         id: None,
                         properties: serde_json::json!({ "n": 4 }),
                         options: serde_json::json!({}),
-                    },
+                    }),
                 },
             },
             ErrorCode::NotFound,

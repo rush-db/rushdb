@@ -573,11 +573,11 @@ impl Connection {
                 operation: Operation::Transaction {
                     transaction: TransactionOperation::Stage {
                         transaction_id: tx_id.clone(),
-                        mutation: TransactionMutation::Statement {
+                        mutation: Box::new(TransactionMutation::Statement {
                             language,
                             statement: statement.to_string(),
                             parameters,
-                        },
+                        }),
                     },
                 },
             };

@@ -96,12 +96,15 @@ curl -s http://127.0.0.1:3000/protocol/v1/execute \
 | `suggestTypes` | `true` | Infer types from string values: ISO 8601 dates, times, datetimes and durations become those types (see [Properties and types](../data-model/properties-and-types.md#temporal-values)). |
 | `convertNumericValuesToNumbers` | `false` | With `suggestTypes`, numeric strings such as `"42"` become numbers. |
 | `skipEmptyValues` | `false` | Drop empty strings, and arrays that contain only empty strings. |
+| `propertyTypes` | absent | The type of named properties, by the names reads return in `propertyTypes`: `string`, `number`, `boolean`, `date`, `datetime`, `localdatetime`, `localtime`, `duration`, `point`. A named property is stored as that type and never inferred; see [Properties and types](../data-model/properties-and-types.md#type-inference). |
 | `mergeBy` | absent | Upsert: the properties that identify an existing record. See [Upserts](#upserts). |
 | `mergeStrategy` | absent | Upsert strategy: `append` or `rewrite`. |
 | `merge` | `false` | Shorthand for `mergeBy: []` with `mergeStrategy: "append"`. |
 
-Known options with the wrong JSON type are rejected (for example a string
-`suggestTypes`). Arrays whose elements are not all of the same type are
+The options apply in every mode: `merge` and `replace` type values as
+`create` does. Known options with the wrong JSON type are rejected (for
+example a string `suggestTypes`), and so is a value that is not of the type
+`propertyTypes` names for it (`invalid_request` naming the property). Arrays whose elements are not all of the same type are
 stored as arrays of strings. An empty array is stored as `[]`, and `null` is
 stored as an explicit null (see [Missing values and null](filtering.md#missing-values-and-null)).
 
@@ -128,6 +131,17 @@ values for every `mergeBy` property:
 | `["email"]` | `rewrite` | Match on `email`; replace all properties of the matched record with the given ones. |
 | `[]` (or `merge: true`) | `append` | Match on **all** given properties. |
 | absent | `append` / `rewrite` | Match on all given properties. |
+
+Keys named in `mergeBy` are compared and stored exactly as sent: their text
+is never type-inferred, so `"2024-05-01T00:00:00Z"` and
+`"2024-05-01T00:00:00.000Z"`, or `"10:30"` and `"10:30:00"`, are different
+keys of different records, and each reads back as it was written. Other
+properties of the same write are typed as usual. To compare a key as a
+date or a number instead, name its type in `propertyTypes`. When `mergeBy`
+is `[]` or absent and every property is a key, values are typed as usual.
+A key that an earlier release stored as a date or time (before 3.0.18
+inferred key types) still matches the text it reads back as, and a
+`rewrite` stores it as text.
 
 `mergeBy: ["__id"]` matches by record id: the record's `id` (or, in
 [document ingest](../data-model/nested-import.md), the document's `__id`) is
@@ -536,7 +550,7 @@ every field has a default:
 | `delimiter` | `","` | Field separator; any non-empty string without a line break or the quote character. |
 | `header` | `true` | The first row names the fields. Without it, fields are named `column_1`, `column_2`, ... |
 | `skipEmptyLines` | `true` | `true` skips lines with no characters, `"greedy"` also lines of whitespace-only fields, `false` keeps every line. |
-| `dynamicTyping` | `options.suggestTypes` (`true` unless set) | Turn `true`/`TRUE`/`false`/`FALSE`, numbers below 2^53 in magnitude, and ISO datetimes with a time zone into typed values; an empty cell is then left out. |
+| `dynamicTyping` | `options.suggestTypes` (`true` unless set) | Turn `true`/`TRUE`/`false`/`FALSE`, numbers below 2^53 in magnitude, and ISO datetimes with a time zone into typed values; an empty cell is then left out. A column named in `mergeBy`, or typed in `options.propertyTypes`, follows its own rule: a key column or one typed `string` or a temporal type keeps its text, one typed `number` or `boolean` is always typed. |
 | `quoteChar` | `"` | One character opening and closing a quoted field. |
 | `escapeChar` | the quote character | One character that, before the quote character, makes it literal. |
 | `newline` | detected | `\n`, `\r` or `\r\n`; any other value is ignored and the line ending is detected. |

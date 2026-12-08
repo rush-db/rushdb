@@ -82,9 +82,7 @@ pub(super) fn csv_plan(
             ));
         }
     };
-    // The one default: `dynamicTyping` follows `suggestTypes` as the import
-    // path reads it.
-    let rows = decode_with(data, config, options.suggest_types, |mut row| {
+    let rows = decode_with(data, config, options, |mut row| {
         if let Some(entries) = vectors.next() {
             let has_entries = entries
                 .as_array()
@@ -115,8 +113,12 @@ pub(super) fn decode(
     config: &CsvParseConfig,
     suggest_types: bool,
 ) -> Result<Vec<Value>, String> {
+    let options = rushdb_lmpg::import::ImportOptions {
+        suggest_types,
+        ..Default::default()
+    };
     let mut rows = Vec::new();
-    decode_with(text, config, suggest_types, |row| rows.push(row))?;
+    decode_with(text, config, &options, |row| rows.push(row))?;
     Ok(rows)
 }
 
@@ -124,8 +126,9 @@ pub(super) fn decode(
 /// order; returns the number of rows. Every row is validated before the
 /// first is emitted, so an error emits nothing.
 ///
-/// `suggest_types` is the `suggestTypes` import option, the default for
-/// `dynamicTyping`.
+/// `options` are the import's: `suggestTypes` is the default for
+/// `dynamicTyping`, and a column's own rule wins over both
+/// ([`column_dynamic`]).
 ///
 /// # Errors
 /// Returns the first decoding error, worded as Papa Parse words it (an
@@ -134,7 +137,7 @@ pub(super) fn decode(
 fn decode_with(
     text: &str,
     config: &CsvParseConfig,
-    suggest_types: bool,
+    options: &rushdb_lmpg::import::ImportOptions,
     mut emit: impl FnMut(Value),
 ) -> Result<usize, String> {
     let quote = single_char(&config.quote_char, "quoteChar")?;
@@ -149,7 +152,9 @@ fn decode_with(
                 .to_string(),
         );
     }
-    let dynamic_typing = config.dynamic_typing.unwrap_or(suggest_types);
+    // The one default: `dynamicTyping` follows `suggestTypes` as the import
+    // path reads it.
+    let dynamic_typing = config.dynamic_typing.unwrap_or(options.suggest_types);
 
     let text = text.strip_prefix(BYTE_ORDER_MARK).unwrap_or(text);
     if text.is_empty() {
@@ -183,14 +188,20 @@ fn decode_with(
 
     // `None` is Papa Parse's `null` (an empty cell under dynamic typing),
     // which the platform left out of a header row's object.
-    let typed = |value: String| {
-        if dynamic_typing {
+    let typed = |dynamic: bool, value: String| {
+        if dynamic {
             dynamic_value(value)
         } else {
             Some(Value::String(value))
         }
     };
     if !config.header {
+        let width = rows.iter().map(Vec::len).max().unwrap_or(0);
+        let names: Vec<String> = (1..=width).map(|n| format!("column_{n}")).collect();
+        let dynamic: Vec<bool> = names
+            .iter()
+            .map(|name| column_dynamic(options, dynamic_typing, name))
+            .collect();
         let count = rows.len();
         for row in rows {
             emit(Value::Object(
@@ -198,8 +209,8 @@ fn decode_with(
                     .enumerate()
                     .map(|(index, value)| {
                         (
-                            format!("column_{}", index + 1),
-                            typed(value).unwrap_or(Value::Null),
+                            names[index].clone(),
+                            typed(dynamic[index], value).unwrap_or(Value::Null),
                         )
                     })
                     .collect(),
@@ -212,7 +223,37 @@ fn decode_with(
     let Some(fields) = rows.next() else {
         return Ok(0);
     };
-    header_rows(&fields, rows.collect(), typed, emit)
+    let names = property_names(&fields);
+    let dynamic: Vec<bool> = names
+        .iter()
+        .map(|name| column_dynamic(options, dynamic_typing, name))
+        .collect();
+    header_rows(
+        &fields,
+        &names,
+        rows.collect(),
+        |index, value| typed(dynamic[index], value),
+        emit,
+    )
+}
+
+/// Whether the cells of column `name` are typed (`dynamicTyping`): a column
+/// the import names `number` or `boolean` always is, one it names another
+/// type or keeps as text (a `mergeBy` key) never is, any other as
+/// `dynamic_typing` says.
+fn column_dynamic(
+    options: &rushdb_lmpg::import::ImportOptions,
+    dynamic_typing: bool,
+    name: &str,
+) -> bool {
+    use rushdb_lmpg::import::PropertyType;
+    match options.explicit_type(name) {
+        Some(
+            PropertyType::Number | PropertyType::Of(rushdb_types::model::LogicalType::Boolean),
+        ) => true,
+        Some(_) => false,
+        None => dynamic_typing && !options.keeps_text(name),
+    }
 }
 
 /// Data rows as objects keyed by the header's property names, handed to
@@ -220,8 +261,9 @@ fn decode_with(
 /// error (checked for every row before any is emitted).
 fn header_rows(
     fields: &[String],
+    names: &[String],
     rows: Vec<Vec<String>>,
-    typed: impl Fn(String) -> Option<Value>,
+    typed: impl Fn(usize, String) -> Option<Value>,
     mut emit: impl FnMut(Value),
 ) -> Result<usize, String> {
     for row in &rows {
@@ -238,17 +280,16 @@ fn header_rows(
             ));
         }
     }
-    let names = property_names(fields);
     let count = rows.len();
     for row in rows {
         let mut object = Map::with_capacity(fields.len());
-        for ((field, name), value) in fields.iter().zip(&names).zip(row) {
+        for (index, ((field, name), value)) in fields.iter().zip(names).zip(row).enumerate() {
             // A blank header cell names no property; an empty cell typed
             // to null is left out.
             if field.is_empty() {
                 continue;
             }
-            if let Some(value) = typed(value) {
+            if let Some(value) = typed(index, value) {
                 object.insert(name.clone(), value);
             }
         }

@@ -835,6 +835,8 @@ mod atomic_write_tests;
 mod csv_ingest_tests;
 #[cfg(test)]
 mod merge_key_tests;
+#[cfg(test)]
+mod merge_key_text_tests;
 mod request_bounds;
 pub(crate) use request_bounds::effective_deadline_ms;
 use request_bounds::request_limits;
