@@ -4,6 +4,103 @@ This project follows [Semantic Versioning](https://semver.org/). Release notes
 describe observable engine and protocol changes; migration instructions belong
 in [`docs/manual/operations/upgrading-from-2x.md`](docs/manual/operations/upgrading-from-2x.md).
 
+## 3.0.18 — 2026-12-08
+
+A patch release: merge keys compared exactly as sent, explicit property
+types on writes, public values from a transaction's `getRecord`, a welcome
+from `rushdb up` and a banner from `rushdb serve`, clearer readiness and
+disk-guard signals, exact float sums, no scan for filters on absent values,
+and fixes for dropping a text index and binding to IPv6.
+
+### Added
+
+- **`propertyTypes` names a property's type on a write.** The option
+  (`{"code": "string", "due": "date"}`) takes the type names reads return in
+  `propertyTypes`, applies on every write that takes options (ingest, CSV,
+  `putRecord` in every mode, the label-less upsert, transaction writes), and
+  stores each named value as that type without inference. A value of
+  another type, or an unknown type name, is `invalid_request` naming the
+  property. A client that reads `properties` and `propertyTypes` can write
+  them back with every type kept, including text that looks like a date.
+  The transaction `updateRecord` and `createRelationship` take an optional
+  `options` object for it.
+- **`rushdb up` welcomes you once the node is ready.** Instead of a summary
+  printed before the node opened its store, `up` prints, once the store is
+  open and every listener is bound, the addresses that are on (as bound,
+  with ports and listen address from a stored `config.yml`), the data
+  directory, whether the default token is in use (a custom token is never
+  printed), links to connect an agent and to the quickstart, and a setup
+  prompt to paste into a coding agent with the node's URL. Output that is
+  not a terminal gets plain text; `rushdb up --quiet` prints one line.
+  `rushdb serve` prints the logo and the same addresses once it listens.
+- **`rushdb health --ready`.** Probes `GET /ready` instead of `GET /health`
+  and exits `0` only once the node accepts requests. `/health` is liveness and
+  answers `200` (`"status":"starting"`) while the node boots, when a request
+  still gets a retryable `unavailable` (HTTP 503, `node is starting`); scripts
+  and test harnesses should wait on `/ready`. The image's health check stays
+  on liveness. The manual's monitoring page now states the readiness contract.
+- **`rushdb_disk_guard_rejections_total`** counts the writes refused because
+  free disk was below `disk-space-threshold-percent`.
+
+### Changed
+
+- **A write refused by the free-disk guard says how much is free.** The
+  `unavailable` error reads `free disk N% is below the configured threshold
+  of T% (disk-space-threshold-percent); writes rejected`, `/ready` adds
+  `diskFreePercent` next to `diskSpaceThresholdPercent`, and the node logs a
+  warning at most once a minute while it refuses writes. Before, the refusal
+  named neither number and the log said nothing.
+- **An equality or `$in` filter on values no record holds no longer reads
+  every record of the property.** Without a declared index on the property,
+  such a filter checked each owner's value even when the value dictionary
+  already counted no owners of the values; it now returns the empty result
+  from the dictionary.
+
+### Fixed
+
+- **Distinct text merge keys no longer merge into one record.** A key named
+  in `mergeBy` was type-inferred before it was matched, so
+  `"2024-05-01T00:00:00Z"` and `"2024-05-01T00:00:00.000Z"`, or `"10:30"`
+  and `"10:30:00"`, became one instant or time and upserted one record, and
+  the key read back in its canonical form. `mergeBy` keys are now compared
+  and stored exactly as sent, as text, in documents and CSV columns alike
+  (`dynamicTyping` no longer types a key column). Other properties are typed
+  as before, and `mergeBy: []` (every property a key) is unchanged. A key an
+  earlier release stored as a temporal still matches its canonical text, and
+  a `rewrite` stores it as text; rows already merged into one record have to
+  be sent again to be split.
+- **A transaction's `getRecord` returns values in their public form.**
+  Dates, times, durations and points came back in the engine's internal
+  form (`{"__date": "2024-05-01"}`), which `updateRecord` then refused. They
+  now read as `getRecord` reads them, and the answer adds `propertyTypes`.
+  `__id` and `__label` stay as they are.
+- **`putRecord` modes `merge` and `replace` ignored the write options.**
+  They typed every value with the defaults, so text that looks like a date
+  became a date under `suggestTypes: false`; they now honour `options`, as
+  `create` does. `skipEmptyValues` now leaves empty strings out on these
+  writes and on `create` too.
+- **`$sum` and `$avg` no longer show float rounding artifacts.** Float sums
+  are compensated (Neumaier), per part and across parts, so a sum of amounts
+  such as `0.1` ten times is `1`, not `0.9999999999999999`, and a long sum of
+  prices no longer ends in digits like `96253.03000000013`. Integer sums are
+  unchanged.
+- **Dropping a text index while it applies logged `text apply failed ... No
+  such file or directory`.** The background applier could write into the
+  index's files while the drop deleted them, and an applier that had read
+  the catalog before the drop recreated an empty directory for the dropped
+  index. Removing a text index now waits for an apply in progress, and a
+  dropped index is never opened again.
+- **An IPv6 listen address broke the restart.** `config.yml` stored
+  `listen-addr` unquoted, so `::` or `[::]` did not read back as an address
+  and the node refused to start on its own config file. The address is now
+  written quoted.
+
+### Security
+
+- **serde_json 1.0.157.** Updates from 1.0.151 for RUSTSEC-2026-0650 (a
+  deeply nested JSON value could overflow the stack while parsing),
+  RUSTSEC-2026-0649 and RUSTSEC-2026-0659.
+
 ## 3.0.17 — 2026-12-05
 
 A release for label-wide writes and schema changes: bulk statements that

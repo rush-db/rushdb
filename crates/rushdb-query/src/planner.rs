@@ -11,10 +11,12 @@ mod explain;
 mod leaf_walk;
 #[cfg(test)]
 mod leaf_walk_tests;
+mod values;
 pub(super) use expansion::{expansions, target_estimate};
 pub use explain::{explain_cardinality, explain_expansion, explain_walk};
 pub(crate) use leaf_walk::typed_pids;
 use leaf_walk::{each_presence_owner, owners_matching, owners_within};
+use values::{estimate_values, owners_for_values};
 
 /// Index-only candidate plan for a `where` conjunction. Eligible positive
 /// leaves (`field == scalar`, `field IN`, `$exists: true`, null, and numeric
@@ -665,49 +667,6 @@ fn owners_for_id<R: TryRead>(
         .collect())
 }
 
-/// Exact owner-occurrence count of `values` from the value dictionary,
-/// restricted to `labels` when given. `None` = not indexable.
-fn estimate_values<R: TryRead>(
-    snap: &R,
-    tenant: rushdb_types::ids::TenantId,
-    name: &str,
-    values: &[Json],
-    labels: &[String],
-) -> Result<Option<u64>, QueryError> {
-    let norm = normalize(name);
-    if norm.is_empty() || rushdb_types::value::is_reserved_name(&norm) {
-        return Ok(None);
-    }
-    let Some(fid) = family_id(snap, tenant, &norm)? else {
-        return Ok(Some(0));
-    };
-    let Some((pids, encodings)) = value_probes(snap, tenant, fid, values)? else {
-        return Ok(None);
-    };
-    let mut total = 0u64;
-    for (ty, enc) in &encodings {
-        let mut entry = vec![rushdb_types::encoding::logical_tag(*ty)];
-        entry.extend_from_slice(enc);
-        if entry.len() > rushdb_types::keys::DICT_MAX_VALUE_BYTES {
-            // Long values are not in the dictionary: unknown, sorts last.
-            return Ok(Some(u64::MAX));
-        }
-        for &pid in &pids {
-            for label in labels_for(snap, tenant, pid, labels)? {
-                total = total.saturating_add(rushdb_lmpg::derived::value_count(
-                    snap,
-                    tenant,
-                    rushdb_types::ids::OwnerKind::Record,
-                    &label,
-                    pid,
-                    &entry,
-                )?);
-            }
-        }
-    }
-    Ok(Some(total))
-}
-
 /// The labels to search for a pid: the requested ones, or every label whose
 /// records carry it.
 fn labels_for<R: TryRead>(
@@ -1034,74 +993,6 @@ pub(super) fn owners_with_presence<R: TryRead>(
         }
     }
     Ok(Some(set))
-}
-
-/// Owner ordinals whose value equals any of `values` (exact), under
-/// `labels`. `None` when the shape is not indexable or the population is too
-/// large to inspect (scan instead).
-fn owners_for_values<R: TryRead + Sync>(
-    snap: &R,
-    tenant: rushdb_types::ids::TenantId,
-    name: &str,
-    values: &[Json],
-    scope: &LeafScope<'_>,
-) -> Result<Option<OwnerSet>, QueryError> {
-    let norm = normalize(name);
-    // System fields and `_id` are not properties; leave them to the evaluator.
-    if norm.is_empty() || rushdb_types::value::is_reserved_name(&norm) {
-        return Ok(None);
-    }
-    let Some(fid) = family_id(snap, tenant, &norm)? else {
-        return Ok(Some(OwnerSet::new()));
-    };
-    let Some((pids, encodings)) = value_probes(snap, tenant, fid, values)? else {
-        return Ok(None);
-    };
-    let keep = |occ: &access::Occurrence| {
-        encodings.iter().any(|(ty, enc)| {
-            matches!(occ.value, rushdb_types::occurrence::OccurrenceValue::Stored { ty: stored } if stored == *ty)
-                && occ.payload == *enc
-        })
-    };
-    let mut owners = OwnerSet::new();
-    for pid in pids {
-        if !owners_matching(snap, tenant, pid, scope, &mut owners, &keep)? {
-            return Ok(None);
-        }
-    }
-    Ok(Some(owners))
-}
-
-/// Typed definitions of family `fid` that may hold any of `values`, and every
-/// `(type, encoding)` a matching occurrence may carry. Encodings are probed
-/// under every definition, not only their own: a write can widen an Int64
-/// value into an existing Float64 definition while keeping its Int64
-/// encoding. `None` when a value is not equality-indexable.
-type ValueProbes = (std::collections::BTreeSet<u64>, Vec<(LogicalType, Vec<u8>)>);
-
-fn value_probes<R: TryRead>(
-    snap: &R,
-    tenant: rushdb_types::ids::TenantId,
-    fid: u64,
-    values: &[Json],
-) -> Result<Option<ValueProbes>, QueryError> {
-    let mut pids = std::collections::BTreeSet::new();
-    let mut encodings = Vec::new();
-    for value in values {
-        let Some(variants) = scalar_variants(value) else {
-            return Ok(None);
-        };
-        for (ty, scalar) in variants {
-            let Ok(enc) = rushdb_types::encoding::encode_order_preserving(ty, &scalar) else {
-                return Ok(None);
-            };
-            encodings.push((ty, enc));
-            if let Some(pid) = property_id(snap, tenant, fid, ty)? {
-                pids.insert(pid);
-            }
-        }
-    }
-    Ok(Some((pids, encodings)))
 }
 
 /// Exact owner support of a property (summed over its typed definitions;

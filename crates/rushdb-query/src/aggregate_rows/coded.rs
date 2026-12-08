@@ -183,14 +183,12 @@ fn apply_coded(
     }
     for (slot, source) in &plan.sums {
         if let Some(value) = number_at(column(source), at) {
-            let sum = &mut group.sums[*slot];
-            *sum = Some(sum.unwrap_or(0.0) + value?);
+            super::add_to(&mut group.sums[*slot], value?);
         }
     }
     for (slot, avg, source) in &plan.avgs {
         if let Some(value) = number_at(column(source), at) {
-            let sum = &mut group.sums[*slot];
-            *sum = Some(sum.unwrap_or(0.0) + value?);
+            super::add_to(&mut group.sums[*slot], value?);
             group.avg_n[*avg] = Some(group.avg_n[*avg].unwrap_or(0) + 1);
         }
     }

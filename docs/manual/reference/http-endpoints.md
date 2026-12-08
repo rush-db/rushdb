@@ -54,7 +54,7 @@ While the node is still opening its store, `/health` returns 200 with
 | 503 | `not_ready` / `store is shutting down` | Shutdown in progress. |
 | 503 | `not_ready` / `durable publisher failed` (+ `error`) | The write path failed (for example the disk filled up mid-commit); restart required. |
 | 503 | `not_ready` / `data directory is not writable` | A probe file could not be written to the data directory. |
-| 503 | `not_ready` / `free disk below threshold` (+ `diskSpaceThresholdPercent`) | Free space below `disk-space-threshold-percent`. |
+| 503 | `not_ready` / `free disk below threshold` (+ `diskFreePercent`, `diskSpaceThresholdPercent`) | Free space below `disk-space-threshold-percent`. |
 | 503 | `not_ready` / `vector indexes are still warming` | `--require-index-warmup` is on and a vector index is behind. |
 
 ### `/internal/replication/wal`

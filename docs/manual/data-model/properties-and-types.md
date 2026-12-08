@@ -101,8 +101,9 @@ own.
 
 ## Type inference
 
-When records are written with `putRecord` (`create` mode) or through
-[nested import](nested-import.md), an `options` object controls how string
+When records are written with `putRecord` (any mode), staged in a
+[transaction](../query/transactions.md) or imported ([nested
+import](nested-import.md), CSV), an `options` object controls how string
 values are interpreted:
 
 | Option | Default | Effect |
@@ -110,8 +111,33 @@ values are interpreted:
 | `suggestTypes` | `true` | Strings in an ISO 8601 temporal or duration form are stored as that type (table above). |
 | `convertNumericValuesToNumbers` | `false` | With `suggestTypes` on, numeric strings such as `"42"` or `"4.5"` are stored as numbers. |
 | `skipEmptyValues` | `false` | Empty strings are not stored, and empty strings are removed from arrays (an array left empty is not stored). |
+| `propertyTypes` | absent | `{name: type}`: each named property is stored as that type, never inferred. |
 
-Keep a date-like string as text by turning inference off:
+Keep one date-like string as text while other values are still typed, by
+naming its type:
+
+```bash
+rdb '{"protocolVersion":1,"operation":{"kind":"mutate","mutation":{
+  "kind":"putRecord","mode":"create","label":"Code",
+  "properties":{"value":"2024-05-01","issued":"2024-05-01"},
+  "options":{"propertyTypes":{"value":"string"}}}}}'
+```
+
+`propertyTypes` takes the names reads return in `propertyTypes`: `string`,
+`number`, `boolean`, `date`, `datetime`, `localdatetime`, `localtime`,
+`duration` and `point`. A temporal or duration value is written in its ISO
+8601 form, a point as GeoJSON, a number or boolean as that JSON value; an
+array is typed element by element, and a null stays null. A value of
+another type is `invalid_request` naming the property, and nothing is
+written. So a record read with its `propertyTypes` can be written back with
+every type kept: send the read `properties`, and the read `propertyTypes` as
+`options.propertyTypes`. The engine's internal form of a typed value
+(`{"__date": …}`) is never accepted in a write.
+
+Properties named in `mergeBy` are never inferred either (see
+[Upserts](../query/writing-data.md#upserts)).
+
+Or turn inference off for the whole write:
 
 ```bash
 rdb '{"protocolVersion":1,"operation":{"kind":"mutate","mutation":{

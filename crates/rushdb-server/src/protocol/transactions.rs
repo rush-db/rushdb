@@ -271,6 +271,7 @@ impl ProtocolExecutor<'_> {
                 transaction_id,
                 mutation,
             } => {
+                let mutation = *mutation;
                 execution_context
                     .check_deadline()
                     .map_err(|error| execution_failed(error.to_string()))?;

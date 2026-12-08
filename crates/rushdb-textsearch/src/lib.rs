@@ -152,6 +152,11 @@ struct OpenIndex {
 pub struct TextIndexes {
     store: Arc<rushdb_storage::Store>,
     open: Mutex<HashMap<(TenantId, u32), Arc<OpenIndex>>>,
+    /// Indexes whose files [`Self::remove`] deleted in this process. Index
+    /// ids are never reused, so an applier that read the catalog before the
+    /// drop must not open one again: opening creates its directory. Locked
+    /// inside `open`.
+    dropped: Mutex<HashSet<(TenantId, u32)>>,
     /// Held shared by everything that writes or removes index files, and
     /// exclusively by [`Self::paused`]: a base backup copies the files with
     /// no applier between its tantivy commit and its `IndexApplied`.
@@ -169,6 +174,7 @@ impl TextIndexes {
         Self {
             store,
             open: Mutex::new(HashMap::new()),
+            dropped: Mutex::new(HashSet::new()),
             gate: std::sync::RwLock::new(()),
         }
     }
@@ -224,10 +230,24 @@ impl TextIndexes {
     }
 
     fn open_index(&self, tenant: TenantId, id: u32) -> Result<Arc<OpenIndex>, String> {
+        self.open_live(tenant, id)?
+            .ok_or_else(|| format!("text index {id} was dropped"))
+    }
+
+    /// Open text index `id`, or `None` once [`Self::remove`] has deleted it.
+    fn open_live(&self, tenant: TenantId, id: u32) -> Result<Option<Arc<OpenIndex>>, String> {
         use tantivy::schema::{Schema, FAST, INDEXED, STORED, TEXT};
         let mut open = self.open.lock().map_err(|_| "text index cache poisoned")?;
         if let Some(found) = open.get(&(tenant, id)) {
-            return Ok(Arc::clone(found));
+            return Ok(Some(Arc::clone(found)));
+        }
+        if self
+            .dropped
+            .lock()
+            .map_err(|_| "text index cache poisoned")?
+            .contains(&(tenant, id))
+        {
+            return Ok(None);
         }
         let mut schema = Schema::builder();
         let owner_field = schema.add_u64_field("owner", INDEXED | STORED | FAST);
@@ -259,7 +279,7 @@ impl TextIndexes {
             open.retain(|_, index| Arc::strong_count(index) > 1);
         }
         open.insert((tenant, id), Arc::clone(&opened));
-        Ok(opened)
+        Ok(Some(opened))
     }
 
     /// Searchable segments of text index `id` (each search visits every
@@ -283,15 +303,29 @@ impl TextIndexes {
     }
 
     /// Forget and delete the files of a text index whose definition is gone.
+    /// An apply already writing them finishes first, and none opens the
+    /// index again.
     ///
     /// # Errors
     /// Returns an error if the directory cannot be removed.
     pub fn remove(&self, tenant: TenantId, id: u32) -> Result<(), String> {
         let _gate = self.gate.read().map_err(|_| "text index gate poisoned")?;
-        self.open
-            .lock()
-            .map_err(|_| "text index cache poisoned")?
-            .remove(&(tenant, id));
+        let opened = {
+            let mut open = self.open.lock().map_err(|_| "text index cache poisoned")?;
+            self.dropped
+                .lock()
+                .map_err(|_| "text index cache poisoned")?
+                .insert((tenant, id));
+            open.remove(&(tenant, id))
+        };
+        // An applier that opened the index before the drop holds its apply
+        // lock while it writes; one that locks after this sees no
+        // definition at its snapshot and writes nothing.
+        let _single = opened
+            .as_ref()
+            .map(|opened| opened.apply.lock())
+            .transpose()
+            .map_err(|_| "text applier poisoned")?;
         match self.dir(tenant, id) {
             Some(dir) if dir.exists() => std::fs::remove_dir_all(dir).map_err(err),
             _ => Ok(()),
@@ -355,7 +389,10 @@ impl TextIndexes {
         let tenant = lmpg.tenant;
         // Held through the tantivy commit and `IndexApplied` (see `paused`).
         let _gate = self.gate.read().map_err(|_| "text index gate poisoned")?;
-        let opened = self.open_index(tenant, index)?;
+        // Dropped since the caller read the catalog: nothing to apply.
+        let Some(opened) = self.open_live(tenant, index)? else {
+            return Ok(0);
+        };
         let _single = opened.apply.lock().map_err(|_| "text applier poisoned")?;
         let snap = lmpg.store.read_view().map_err(err)?;
         // Coverage is judged by the definition at this snapshot
@@ -467,7 +504,9 @@ impl TextIndexes {
         else {
             return Ok(());
         };
-        let opened = self.open_index(tenant, index)?;
+        let Some(opened) = self.open_live(tenant, index)? else {
+            return Ok(());
+        };
         let _single = opened.apply.lock().map_err(|_| "text applier poisoned")?;
         Self::write_owners(&opened, &def, &snap, tenant, owners, false)
     }

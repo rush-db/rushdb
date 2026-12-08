@@ -27,19 +27,7 @@ impl RequestScope<'_> {
         };
         ImportOptions::validate_json(options)?;
         let options = ImportOptions::from_json(options);
-        let property_object = properties
-            .as_object()
-            .ok_or_else(|| "record properties must be an object".to_string())?;
-        let props = property_object
-            .iter()
-            .map(|(name, value)| {
-                (
-                    name.clone(),
-                    rushdb_lmpg::import::coerce_change(value, &options)
-                        .unwrap_or_else(|| rushdb_lmpg::plan::FieldChange::Set(value.clone())),
-                )
-            })
-            .collect();
+        let props = Self::props_from_properties(properties, &options)?;
 
         let draft_id = *uuid::Uuid::now_v7().as_bytes();
         let mut plan = BfsPlan::default();
@@ -84,27 +72,28 @@ impl RequestScope<'_> {
         vectors: &[serde_json::Value],
         options: &serde_json::Value,
     ) -> Result<serde_json::Value, String> {
-        use rushdb_lmpg::import::{
-            import_bfs_with_cancel, BfsPlan, BfsRecord, ImportOptions, InlineVectorEntry,
-        };
+        use rushdb_lmpg::import::ImportOptions;
         context
             .check_deadline()
             .map_err(|error| error.to_string())?;
         ImportOptions::validate_json(options)?;
         let options = ImportOptions::from_json(options);
-        let property_object = properties
-            .as_object()
-            .ok_or_else(|| "record properties must be an object".to_string())?;
-        let props = property_object
-            .iter()
-            .map(|(name, value)| {
-                (
-                    name.clone(),
-                    rushdb_lmpg::import::coerce_change(value, &options)
-                        .unwrap_or_else(|| rushdb_lmpg::plan::FieldChange::Set(value.clone())),
-                )
-            })
-            .collect();
+        self.create_record_parsed(context, id, label, properties, vectors, &options)
+    }
+
+    /// [`Self::create_record_with_execution_context`] with its options
+    /// parsed.
+    fn create_record_parsed(
+        &self,
+        context: &mut rushdb_engine::ExecutionContext,
+        id: Option<&str>,
+        label: &str,
+        properties: &serde_json::Value,
+        vectors: &[serde_json::Value],
+        options: &rushdb_lmpg::import::ImportOptions,
+    ) -> Result<serde_json::Value, String> {
+        use rushdb_lmpg::import::{import_bfs_with_cancel, BfsPlan, BfsRecord, InlineVectorEntry};
+        let props = Self::props_from_properties(properties, options)?;
         // A supplied id is honoured; creating over an existing id
         // fails, as `create` promises.
         let explicit_id = id.map(bytes_from_hex).transpose()?;
@@ -143,7 +132,7 @@ impl RequestScope<'_> {
         self.validate_inline_vectors(&plan.vector_drafts)?;
         let vector_drafts = std::mem::take(&mut plan.vector_drafts);
         let deadline = context.deadline();
-        let idmap = import_bfs_with_cancel(&self.lmpg(), plan, &options, &|| {
+        let idmap = import_bfs_with_cancel(&self.lmpg(), plan, options, &|| {
             deadline.is_some_and(|at| std::time::Instant::now() >= at)
         })
         .map_err(|e| e.to_reason())?;
@@ -189,18 +178,7 @@ impl RequestScope<'_> {
 
         ImportOptions::validate_json(options)?;
         let options = ImportOptions::from_json(options);
-        let props: Vec<(String, rushdb_lmpg::plan::FieldChange)> = properties
-            .as_object()
-            .ok_or_else(|| "record properties must be an object".to_string())?
-            .iter()
-            .map(|(name, value)| {
-                (
-                    name.clone(),
-                    rushdb_lmpg::import::coerce_change(value, &options)
-                        .unwrap_or_else(|| rushdb_lmpg::plan::FieldChange::Set(value.clone())),
-                )
-            })
-            .collect();
+        let props = Self::props_from_properties(properties, &options)?;
         let mut matches =
             rushdb_lmpg::import::find_by_keys_any_label(&self.lmpg(), &props, &options)
                 .map_err(|e| e.to_reason())?;
@@ -216,9 +194,11 @@ impl RequestScope<'_> {
             .simple()
             .to_string();
         if options.merge_strategy.as_deref() == Some("rewrite") {
-            self.replace_record_with_execution_context(context, &id, properties, vectors)
+            self.replace_record_with_execution_context(context, &id, properties, vectors, &options)
         } else {
-            self.merge_record_with_execution_context(context, &id, None, properties, vectors)
+            self.merge_record_with_execution_context(
+                context, &id, None, properties, vectors, &options,
+            )
         }
         .map(UnlabeledUpsert::Updated)
     }
@@ -287,6 +267,7 @@ impl RequestScope<'_> {
         label: Option<&str>,
         properties: &serde_json::Value,
         vectors: &[serde_json::Value],
+        options: &rushdb_lmpg::import::ImportOptions,
     ) -> Result<serde_json::Value, String> {
         use rushdb_lmpg::import::{BfsPlan, InlineVectorEntry, UpsertIdMap, VectorDraft};
 
@@ -304,16 +285,23 @@ impl RequestScope<'_> {
                 "record not found; merge creates a missing record only when `label` is given"
                     .to_string()
             })?;
-            return self.create_record_with_execution_context(
+            // A plain create with this id, its values typed as the merge
+            // types them: the merge options never make it an upsert.
+            let create = rushdb_lmpg::import::ImportOptions {
+                merge_by: None,
+                merge_strategy: None,
+                ..options.clone()
+            };
+            return self.create_record_parsed(
                 context,
                 Some(id_hex),
                 label,
                 properties,
                 vectors,
-                &serde_json::json!({}),
+                &create,
             );
         };
-        let props = Self::props_from_properties(properties)?;
+        let props = Self::props_from_properties(properties, options)?;
         let rr = rushdb_lmpg::RecordRef {
             record_id: hdr.record_id,
             ordinal: hdr.ordinal,
@@ -355,6 +343,7 @@ impl RequestScope<'_> {
         id_hex: &str,
         properties: &serde_json::Value,
         vectors: &[serde_json::Value],
+        options: &rushdb_lmpg::import::ImportOptions,
     ) -> Result<serde_json::Value, String> {
         use rushdb_lmpg::import::{BfsPlan, InlineVectorEntry, UpsertIdMap, VectorDraft};
 
@@ -398,7 +387,7 @@ impl RequestScope<'_> {
                 });
         // One commit: the new properties, plus a delete of every existing
         // one they do not name. A refused commit leaves the record as it was.
-        let mut fields = Self::props_from_properties(properties)?;
+        let mut fields = Self::props_from_properties(properties, options)?;
         let named: std::collections::HashSet<String> =
             fields.iter().map(|(name, _)| name.clone()).collect();
         fields.extend(
@@ -710,27 +699,21 @@ impl RequestScope<'_> {
         Ok(result)
     }
 
+    /// The writes of a properties object, each value typed under the
+    /// write's import options; a value `skipEmptyValues` drops is left out.
     pub(super) fn props_from_properties(
         properties: &serde_json::Value,
+        options: &rushdb_lmpg::import::ImportOptions,
     ) -> Result<Vec<(String, rushdb_lmpg::plan::FieldChange)>, String> {
-        use rushdb_lmpg::plan::FieldChange;
-        let changes: Vec<(String, rushdb_lmpg::plan::FieldChange)> = properties
+        let mut changes = Vec::new();
+        for (name, value) in properties
             .as_object()
             .ok_or_else(|| "record properties must be an object".to_string())?
-            .iter()
-            .map(|(name, value)| {
-                let change = rushdb_lmpg::import::coerce_change(
-                    value,
-                    &rushdb_lmpg::import::ImportOptions::default(),
-                )
-                .unwrap_or(if value.is_null() {
-                    FieldChange::ExplicitNull
-                } else {
-                    FieldChange::Set(value.clone())
-                });
-                (name.clone(), change)
-            })
-            .collect();
+        {
+            if let Some(change) = rushdb_lmpg::import::coerce_change(name, value, options)? {
+                changes.push((name.clone(), change));
+            }
+        }
         Ok(changes)
     }
 

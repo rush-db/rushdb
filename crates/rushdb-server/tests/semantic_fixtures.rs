@@ -254,12 +254,12 @@ fn staged_writes_are_invisible_until_commit() {
         operation: Operation::Transaction {
             transaction: TransactionOperation::Stage {
                 transaction_id: transaction_id.clone(),
-                mutation: TransactionMutation::CreateRecord {
+                mutation: Box::new(TransactionMutation::CreateRecord {
                     label: "T".to_string(),
                     id: Some("00000000-0000-0000-0000-0000000000a1".to_string()),
                     properties: serde_json::json!({ "name": "staged" }),
                     options: serde_json::json!({}),
-                },
+                }),
             },
         },
     };

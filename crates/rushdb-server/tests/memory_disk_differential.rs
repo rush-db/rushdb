@@ -239,12 +239,12 @@ fn transactions_behave_identically_on_memory_and_disk() {
             operation: Operation::Transaction {
                 transaction: TransactionOperation::Stage {
                     transaction_id: transaction_id.clone(),
-                    mutation: TransactionMutation::CreateRecord {
+                    mutation: Box::new(TransactionMutation::CreateRecord {
                         label: "T".to_string(),
                         id: Some("00000000-0000-0000-0000-0000000000e1".to_string()),
                         properties: serde_json::json!({ "text": "txd" }),
                         options: serde_json::json!({}),
-                    },
+                    }),
                 },
             },
         };

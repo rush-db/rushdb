@@ -54,6 +54,11 @@ mod bootstrap;
 mod hex;
 mod scan_stats;
 mod settings;
+pub(crate) use settings::disk_guard_refused;
+#[cfg(test)]
+pub(crate) fn settings_disk_guard_rejections() -> u64 {
+    settings::DISK_GUARD_REJECTIONS.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 pub use hex::hex_simple;
 use hex::{bytes_from_hex, dashed_from_hex, logical_type_name, schema_json_type, type_name_str};
@@ -327,7 +332,7 @@ impl Drop for Node {
     }
 }
 
-use metrics::{disk_free_ok, Metrics};
+use metrics::{disk_free_percent, Metrics};
 
 /// Bounded number of distinct sample values surfaced by `describe_properties`.
 const SCHEMA_SAMPLE_CAP: usize = 10;

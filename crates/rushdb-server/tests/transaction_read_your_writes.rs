@@ -47,11 +47,11 @@ fn stage_statement(node: &Node, tx: &str, statement: &str) {
         Operation::Transaction {
             transaction: TransactionOperation::Stage {
                 transaction_id: tx.to_string(),
-                mutation: TransactionMutation::Statement {
+                mutation: Box::new(TransactionMutation::Statement {
                     language: StatementLanguage::Cypher,
                     statement: statement.to_string(),
                     parameters: None,
-                },
+                }),
             },
         },
     );

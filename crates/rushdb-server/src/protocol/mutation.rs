@@ -408,6 +408,7 @@ impl ProtocolExecutor<'_> {
                                 label.as_deref(),
                                 &properties,
                                 &vectors,
+                                &rushdb_lmpg::import::ImportOptions::from_json(&options),
                             )
                             .map_err(execution_failed)
                     }
@@ -420,6 +421,7 @@ impl ProtocolExecutor<'_> {
                             })?,
                             &properties,
                             &vectors,
+                            &rushdb_lmpg::import::ImportOptions::from_json(&options),
                         )
                         .map_err(execution_failed),
                 }?;

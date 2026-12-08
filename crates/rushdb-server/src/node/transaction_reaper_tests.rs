@@ -1,4 +1,4 @@
-use super::metrics::free_percent_ok;
+use super::metrics::free_percent;
 use super::*;
 
 #[test]
@@ -246,10 +246,10 @@ fn config_surface_reaches_metrics_build_info_and_observability() {
 
 #[test]
 fn disk_free_guard_percentage_decision() {
-    assert!(free_percent_ok(100, 90, 90));
-    assert!(!free_percent_ok(100, 89, 90));
-    assert!(free_percent_ok(100, 0, 0));
-    assert!(free_percent_ok(0, 0, 90), "unknown total is treated as ok");
+    assert_eq!(free_percent(100, 90), Some(90));
+    assert_eq!(free_percent(1000, 899), Some(89), "rounded down");
+    assert_eq!(free_percent(100, 0), Some(0));
+    assert_eq!(free_percent(0, 0), None, "unknown total is treated as ok");
     // A disabled guard (0%) is always ready regardless of the filesystem.
     let node = Node::bootstrap(&mut crate::ServerConfig::default()).unwrap();
     assert!(node.disk_space_ok());

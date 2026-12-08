@@ -237,11 +237,17 @@ impl<'a> ProtocolExecutor<'a> {
         // Disk-space guard, for every transport: a write fails safe while
         // free space is below the configured threshold rather than run into
         // a mid-commit ENOSPC.
-        if is_write(&request.operation) && !self.node.disk_space_ok() {
-            return Err(ProtocolError::new(
-                ErrorCode::Unavailable,
-                "free disk below the configured threshold; writes rejected",
-            ));
+        if is_write(&request.operation) {
+            if let Some((free, threshold)) = self.node.disk_space_short() {
+                crate::node::disk_guard_refused(free, threshold);
+                return Err(ProtocolError::new(
+                    ErrorCode::Unavailable,
+                    format!(
+                        "free disk {free}% is below the configured threshold of {threshold}% \
+                         (disk-space-threshold-percent); writes rejected"
+                    ),
+                ));
+            }
         }
         let deadline_exempt = matches!(
             &request.operation,
@@ -829,6 +835,8 @@ mod atomic_write_tests;
 mod csv_ingest_tests;
 #[cfg(test)]
 mod merge_key_tests;
+#[cfg(test)]
+mod merge_key_text_tests;
 mod request_bounds;
 pub(crate) use request_bounds::effective_deadline_ms;
 use request_bounds::request_limits;

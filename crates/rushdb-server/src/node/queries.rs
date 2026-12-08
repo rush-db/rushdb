@@ -589,25 +589,7 @@ impl RequestScope<'_> {
             .remove(rushdb_types::value::LABEL_FIELD)
             .and_then(|value| value.as_str().map(str::to_string))
             .unwrap_or_default();
-        // Each value renders in its public form and is typed by itself (a
-        // name holding integers and datetimes renders each correctly); the
-        // catalog's type of the name answers only for a null or an empty
-        // array.
-        let mut pt = serde_json::Map::new();
-        let properties: serde_json::Map<String, serde_json::Value> = properties
-            .into_iter()
-            .map(|(k, value)| {
-                let ty = value_type_name(&value).map(str::to_owned).or_else(|| {
-                    proptypes
-                        .get(&rushdb_types::value::normalize_name(&k))
-                        .cloned()
-                });
-                if let Some(ty) = ty {
-                    pt.insert(k.clone(), serde_json::Value::String(ty));
-                }
-                (k, rushdb_types::types::doc_to_public(value))
-            })
-            .collect();
+        let (properties, pt) = render_properties(properties, proptypes);
         serde_json::json!({
             "id": id,
             "label": label,
@@ -615,6 +597,35 @@ impl RequestScope<'_> {
             "propertyTypes": pt,
         })
     }
+}
+
+/// A record's properties in their public form, with their types. Each value
+/// renders in its public form and is typed by itself (a name holding
+/// integers and datetimes renders each correctly); the catalog's type of the
+/// name answers only for a null or an empty array.
+pub(super) fn render_properties(
+    properties: serde_json::Map<String, serde_json::Value>,
+    proptypes: &std::collections::BTreeMap<String, String>,
+) -> (
+    serde_json::Map<String, serde_json::Value>,
+    serde_json::Map<String, serde_json::Value>,
+) {
+    let mut types = serde_json::Map::new();
+    let properties = properties
+        .into_iter()
+        .map(|(k, value)| {
+            let ty = value_type_name(&value).map(str::to_owned).or_else(|| {
+                proptypes
+                    .get(&rushdb_types::value::normalize_name(&k))
+                    .cloned()
+            });
+            if let Some(ty) = ty {
+                types.insert(k.clone(), serde_json::Value::String(ty));
+            }
+            (k, rushdb_types::types::doc_to_public(value))
+        })
+        .collect();
+    (properties, types)
 }
 
 /// The public type name of a document value (`number`, `string`,

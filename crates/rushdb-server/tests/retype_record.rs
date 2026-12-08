@@ -157,11 +157,11 @@ fn transactional_retype_requires_the_expected_old_label() {
         Operation::Transaction {
             transaction: TransactionOperation::Stage {
                 transaction_id: transaction_id.clone(),
-                mutation: TransactionMutation::RetypeRecord {
+                mutation: Box::new(TransactionMutation::RetypeRecord {
                     record: RecordReference { id: id.clone() },
                     from_label: "BOOK".into(),
                     to_label: "MAGAZINE".into(),
-                },
+                }),
             },
         },
     );

@@ -6,7 +6,7 @@ image. Its commands:
 | Command | Purpose |
 |---|---|
 | `rushdb serve` | The database server. Also runs one-shot maintenance commands (init, export, restore, compaction, base backup, point-in-time restore, verification). |
-| `rushdb up` | `rushdb serve` for a local node: a persistent `./.rushdb` data directory by default (`./.rushdb/data` when `./.rushdb` holds the binary) and a startup summary. |
+| `rushdb up` | `rushdb serve` for a local node: a persistent `./.rushdb` data directory by default (`./.rushdb/data` when `./.rushdb` holds the binary) and, once it is ready, a welcome with its addresses and next steps. |
 | `rushdb health` | Probe a running node. |
 
 `rushdb --help` (`-h`) and `rushdb --version` (`-V`) work on their own and
@@ -19,20 +19,25 @@ rushdb <COMMAND>
 
 Commands:
   serve   Run the database server. Without `--data-dir` the node is in memory
-  up      Run a persistent local node: `serve` with a `./.rushdb` data directory (`./.rushdb/data` when `./.rushdb` holds this binary) and a startup summary. Takes every `serve` option
+  up      Run a persistent local node: `serve` with a `./.rushdb` data directory (`./.rushdb/data` when `./.rushdb` holds this binary) and, once it is ready, a welcome with its addresses and next steps. Takes every `serve` option
   health  Check that a node is up: exits 0 when `GET /health` answers 200
   help    Print this message or the help of the given subcommand(s)
 ```
 
 ### `rushdb up`
 
-Runs the server in the foreground, like `rushdb serve`, after printing the
-HTTP, PostgreSQL and Bolt addresses, the data directory, and whether the
-default token is in use. It takes every [`rushdb serve`](#rushdb-serve)
-option and environment variable; only one default differs:
+Runs the server in the foreground, like `rushdb serve`. Once the node
+answers `/ready` it prints a welcome: the HTTP, PostgreSQL, Bolt and gRPC
+addresses that are on, the data directory, whether the default token is in
+use (a custom token is never printed), links to connect an agent and to the
+quickstart, and a setup prompt for a coding agent with the node's URL. When
+output is not a terminal the welcome is plain text. It takes every
+[`rushdb serve`](#rushdb-serve) option and environment variable, plus
+`--quiet`; only one default differs:
 
 | Option | Environment | Default under `up` | Default under `serve` |
 |---|---|---|---|
+| `--quiet` | | off: the full welcome | not an option |
 | `--data-dir <DATA_DIR>` | `RUSHDB_DATA_DIR` | `./.rushdb`; `./.rushdb/data` when `./.rushdb` holds the `rushdb` binary (a store already in `./.rushdb` keeps opening there) | none: an in-memory node |
 
 ```bash
@@ -44,11 +49,16 @@ rushdb up --port 3100 --pgwire-port 5433 --languages sql,cypher --bolt-port 7687
 
 Sends `GET /health` over plain HTTP and prints the response body. Exits `0`
 when the node answers `200`, `1` otherwise (connection refused, timeout,
-maintenance mode, or any other status). Use `curl` for HTTPS nodes.
+maintenance mode, or any other status). `/health` is liveness: it answers
+`200` while the node is still starting. With `--ready` it sends `GET /ready`
+instead and exits `0` only once the node accepts requests; wait on that
+before sending any (see [Monitoring](../operations/monitoring.md#health-and-readiness)).
+Use `curl` for HTTPS nodes.
 
 | Option | Environment | Default | Description |
 |---|---|---|---|
 | `--url <URL>` | `RUSHDB_URL` | `http://127.0.0.1:3000` | Base URL of the node. |
+| `--ready` | | off | Probe readiness (`/ready`) instead of liveness (`/health`). |
 
 The Docker image uses it as its health check.
 

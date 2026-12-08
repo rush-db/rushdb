@@ -315,12 +315,12 @@ fn staged_transaction_writes_never_leak_tenant_boundary() {
         operation: Operation::Transaction {
             transaction: TransactionOperation::Stage {
                 transaction_id,
-                mutation: TransactionMutation::CreateRecord {
+                mutation: Box::new(TransactionMutation::CreateRecord {
                     label: "NOTE".to_string(),
                     id: None,
                     properties: serde_json::json!({ "text": "staged-a" }),
                     options: serde_json::json!({}),
-                },
+                }),
             },
         },
     };
@@ -585,12 +585,12 @@ fn policy_rotation_mid_transaction_aborts_commit_and_is_scoped_per_tenant() {
                 operation: Operation::Transaction {
                     transaction: TransactionOperation::Stage {
                         transaction_id,
-                        mutation: TransactionMutation::CreateRecord {
+                        mutation: Box::new(TransactionMutation::CreateRecord {
                             label: "NOTE".to_string(),
                             id: None,
                             properties: serde_json::json!({ "text": "staged" }),
                             options: serde_json::json!({}),
-                        },
+                        }),
                     },
                 },
             })

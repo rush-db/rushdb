@@ -238,7 +238,11 @@ impl ConfigFile {
              {}\n",
             CONFIG_VERSION,
             format!("  port: {}", cfg.port),
-            format!("  listen-addr: {}", cfg.listen_addr),
+            // Quoted: `::` and `[::]` are not plain YAML scalars.
+            format!(
+                "  listen-addr: {}",
+                serde_json::to_string(&cfg.listen_addr).unwrap()
+            ),
             cfg.tls_cert.as_ref().map_or_else(
                 || "  # tls-cert: (TLS disabled)".to_string(),
                 |c| format!("  tls-cert: {}", serde_json::to_string(c).unwrap())
@@ -638,6 +642,24 @@ mod tests {
         assert!(ConfigFile::load(&dir).unwrap().is_some());
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_ipv6_listen_address_survives_a_restart() {
+        for addr in ["::", "[::]", "::1", "0.0.0.0"] {
+            let dir = temp_dir();
+            let mut requested = ServerConfig {
+                listen_addr: addr.into(),
+                ..cfg(false)
+            };
+            sync_config(&dir, &mut requested, 0).unwrap();
+            let loaded = ConfigFile::load(&dir).unwrap().unwrap();
+            assert_eq!(loaded.server.listen_addr.as_deref(), Some(addr));
+            let mut restart = cfg(false);
+            sync_config(&dir, &mut restart, 99).unwrap();
+            assert_eq!(restart.listen_addr, addr);
+            std::fs::remove_dir_all(&dir).ok();
+        }
     }
 
     #[test]

@@ -933,3 +933,46 @@ fn the_applier_merges_the_segments_its_batches_write() {
     assert!(segments <= 4, "{segments} segments after ten batches");
     assert_eq!(search(&lmpg, &text, "articles", "graph").1, 0);
 }
+
+/// Dropping a text index while the applier works on it: no apply fails on
+/// its deleted files, and an applier that read the catalog before the drop
+/// does not recreate its directory.
+#[test]
+fn dropping_a_text_index_while_it_applies() {
+    let dir = rushdb_storage::TempPath::dir("text-drop-race");
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = Arc::new(rushdb_lmpg::open_store(&dir.join("rushdb.redb")).unwrap());
+    let lmpg = Lmpg::new(Arc::clone(&store), TENANT);
+    let text = Arc::new(TextIndexes::new(Arc::clone(&store)));
+    let id = define(&lmpg, "articles", "Article", "*", TextConsistency::Eventual);
+    let files = store
+        .data_dir()
+        .unwrap()
+        .join("text")
+        .join(rushdb_types::keys::tenant_hex(TENANT))
+        .join(id.to_string());
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let applier = {
+        let (store, text, stop) = (Arc::clone(&store), Arc::clone(&text), Arc::clone(&stop));
+        std::thread::spawn(move || {
+            let lmpg = Lmpg::new(store, TENANT);
+            while !stop.load(std::sync::atomic::Ordering::Acquire) {
+                text.apply(&lmpg, id, 50).unwrap();
+            }
+        })
+    };
+    for i in 0..400 {
+        article(&lmpg, &format!("doc {i}"), "corpus");
+    }
+    lmpg.drop_index("articles").unwrap();
+    while lmpg.index_step(id, 7).unwrap() != IndexStep::Finished {}
+    text.remove(TENANT, id).unwrap();
+    stop.store(true, std::sync::atomic::Ordering::Release);
+    applier
+        .join()
+        .expect("no apply failed on the dropped index");
+    assert!(!files.exists(), "the dropped index's files are gone");
+    // An applier still holding the old catalog finds nothing to do.
+    assert_eq!(text.apply(&lmpg, id, 50).unwrap(), 0);
+    assert!(!files.exists(), "no applier recreates them");
+}

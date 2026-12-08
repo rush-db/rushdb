@@ -53,7 +53,13 @@ fn refusal(result: Result<impl std::fmt::Debug, LmpgError>) -> String {
 #[test]
 fn rename_moves_one_labels_values_with_types_and_indexes() {
     let eng = engine();
-    let when = coerce_change(&json!("2024-05-06T07:08:09Z"), &ImportOptions::default()).unwrap();
+    let when = coerce_change(
+        "when",
+        &json!("2024-05-06T07:08:09Z"),
+        &ImportOptions::default(),
+    )
+    .unwrap()
+    .unwrap();
     let mut members = Vec::new();
     for i in 0..30 {
         members.push(

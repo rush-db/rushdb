@@ -1524,7 +1524,7 @@ pub enum TransactionOperation {
         /// The transaction id.
         transaction_id: String,
         /// The mutation to stage.
-        mutation: TransactionMutation,
+        mutation: Box<TransactionMutation>,
     },
     /// Commit the transaction.
     Commit {
@@ -1567,13 +1567,17 @@ pub enum TransactionMutation {
         /// Reference to the record to update.
         record: RecordReference,
         /// Properties to apply; values are typed as `putRecord` merge and
-        /// replace type them.
+        /// replace type them, under `options`.
         #[serde(default = "empty_object")]
         properties: serde_json::Value,
         /// `true` also deletes every property `properties` does not name, as
         /// `putRecord` mode `replace` does; `false` (default) merges.
         #[serde(default)]
         replace: bool,
+        /// Value typing options, as for `putRecord` (`suggestTypes`,
+        /// `propertyTypes`, `skipEmptyValues`, ...).
+        #[serde(default = "empty_object")]
+        options: serde_json::Value,
     },
     /// Transactional counterpart to the native `retypeRecord` mutation.
     RetypeRecord {
@@ -1600,6 +1604,10 @@ pub enum TransactionMutation {
         /// Relationship properties.
         #[serde(default = "empty_object")]
         properties: serde_json::Value,
+        /// Value typing options, as for `putRecord` (`suggestTypes`,
+        /// `propertyTypes`, `skipEmptyValues`, ...).
+        #[serde(default = "empty_object")]
+        options: serde_json::Value,
     },
     /// Stage an import (JSON documents or CSV) as plain record creates and
     /// the relationships between them. Merge imports (`mergeBy`,
@@ -1611,6 +1619,8 @@ pub enum TransactionMutation {
     /// Read one record inside the transaction: the result merges committed
     /// state with the transaction's staged writes (read-your-writes) and the
     /// read's key footprint is recorded so `commit` detects concurrent changes.
+    /// The answer is `{__id, __label, properties, propertyTypes}`, with values
+    /// in their public form, as `getRecord` returns them.
     GetRecord {
         /// Reference to the record to read.
         record: RecordReference,
@@ -2342,7 +2352,8 @@ pub enum Response {
     TransactionGet {
         /// The transaction id.
         transaction_id: String,
-        /// The record as a JSON object.
+        /// The record: `__id`, `__label`, `properties` with values in their
+        /// public form, and `propertyTypes`, as `getRecord` types them.
         record: serde_json::Value,
     },
     /// The outcome of committing or rolling back a transaction.
@@ -3491,12 +3502,12 @@ mod tests {
             operation: Operation::Transaction {
                 transaction: TransactionOperation::Stage {
                     transaction_id: "tx-1".into(),
-                    mutation: TransactionMutation::CreateRecord {
+                    mutation: Box::new(TransactionMutation::CreateRecord {
                         label: "Person".into(),
                         id: None,
                         properties: serde_json::json!({ "name": "Ada" }),
                         options: serde_json::json!({}),
-                    },
+                    }),
                 },
             },
         };
