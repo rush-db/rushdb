@@ -95,6 +95,12 @@ and fixes for dropping a text index and binding to IPv6.
   and the node refused to start on its own config file. The address is now
   written quoted.
 
+### Security
+
+- **serde_json 1.0.157.** Updates from 1.0.151 for RUSTSEC-2026-0650 (a
+  deeply nested JSON value could overflow the stack while parsing),
+  RUSTSEC-2026-0649 and RUSTSEC-2026-0659.
+
 ## 3.0.17 — 2026-12-05
 
 A release for label-wide writes and schema changes: bulk statements that
