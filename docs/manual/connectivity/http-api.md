@@ -266,7 +266,8 @@ server's capacity by following these rules:
   about twice the server's scheduler workers (`threads`, default: the host's
   CPU count). Every admitted request holds a worker or a queue slot; beyond
   workers plus queue the server sheds load with 503 instead of queueing.
-  HTTP/1.1 keep-alive is the recommended bulk-load path.
+  HTTP/1.1 keep-alive is the recommended bulk-load path. A new connection
+  per request costs about 0.1 ms more per request, even on loopback.
 - **Retries.** Retry 503 and 429 (`unavailable`, `resource_exhausted`) and
   409 `write_conflict` with jittered exponential backoff, and only when
   `retryable` is `true`. Do not retry 400, 401, 403, or 413.
