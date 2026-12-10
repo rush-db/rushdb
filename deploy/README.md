@@ -12,6 +12,7 @@ single node with a persistent data directory and requires you to set a token.
 | A Linux host you manage | [`systemd/rushdb.service`](templates/systemd/) | The systemd unit from the manual |
 | Fly.io | [`fly/fly.toml`](templates/fly/) | One machine with a volume, HTTPS at `<app>.fly.dev` |
 | Render | [`render.yaml`](templates/render/) | A web service with a disk |
+| Floo | [`floo/`](templates/floo/) | A service from the image with persistent storage, deployed by your agent over MCP |
 | Coolify | [`coolify/`](templates/coolify/) | The Compose template as a Coolify resource |
 | Dokploy | [`dokploy/`](templates/dokploy/) | The Compose template as a Dokploy service |
 
