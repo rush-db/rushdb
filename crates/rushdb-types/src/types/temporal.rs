@@ -11,6 +11,8 @@ use chrono::{
     NaiveDateTime, NaiveTime, Timelike,
 };
 
+use crate::model::LogicalType;
+
 /// Microseconds in a second.
 pub const MICROS_PER_SECOND: i64 = 1_000_000;
 /// Microseconds in a day.
@@ -121,6 +123,85 @@ pub fn parse_local_time(value: &str) -> Option<i64> {
         i64::from(time.num_seconds_from_midnight()) * MICROS_PER_SECOND
             + i64::from(time.nanosecond() / 1_000),
     )
+}
+
+/// Whether `text` is written in the ISO 8601 form of `ty`, field widths
+/// included: a date `YYYY-MM-DD` (a year of four or more digits, optionally
+/// signed), a time of day `HH:MM`, `HH:MM:SS` or `HH:MM:SS.f…`, a local
+/// date-time `<date>T<time>`, an instant `<date>T<time>` (or `t`, or a
+/// space) ending in `Z` or an offset `±HH`, `±HHMM`, `±HH:MM`. The parsers are
+/// more lenient (chrono reads `1:58:31` as `01:58:31` and `2024-5-1` as
+/// `2024-05-01`); type inference requires this form, so other text stays a
+/// string, as written. Other types have no field widths to check.
+#[must_use]
+pub fn is_iso_form(ty: LogicalType, text: &str) -> bool {
+    let s = text.as_bytes();
+    let whole = |len: Option<usize>| len == Some(s.len());
+    match ty {
+        LogicalType::Date => whole(iso_date_len(s)),
+        LogicalType::LocalTime => whole(iso_time_len(s)),
+        LogicalType::LocalDateTime => whole(iso_local_datetime_len(s, b"T")),
+        LogicalType::DateTime => {
+            iso_local_datetime_len(s, b"Tt ").is_some_and(|at| is_iso_zone(&s[at..]))
+        }
+        _ => true,
+    }
+}
+
+fn two_digits(s: &[u8], at: usize) -> bool {
+    s.get(at..at + 2)
+        .is_some_and(|digits| digits.iter().all(u8::is_ascii_digit))
+}
+
+/// Length of the `[±]YYYY…-MM-DD` date that starts `s`.
+fn iso_date_len(s: &[u8]) -> Option<usize> {
+    let sign = usize::from(matches!(s.first(), Some(b'+' | b'-')));
+    let year = s[sign..].iter().take_while(|b| b.is_ascii_digit()).count();
+    let at = sign + year;
+    (year >= 4
+        && s.get(at) == Some(&b'-')
+        && two_digits(s, at + 1)
+        && s.get(at + 3) == Some(&b'-')
+        && two_digits(s, at + 4))
+    .then_some(at + 6)
+}
+
+/// Length of the `HH:MM[:SS[.f…]]` time of day that starts `s`.
+fn iso_time_len(s: &[u8]) -> Option<usize> {
+    if !(two_digits(s, 0) && s.get(2) == Some(&b':') && two_digits(s, 3)) {
+        return None;
+    }
+    if !(s.get(5) == Some(&b':') && two_digits(s, 6)) {
+        return Some(5);
+    }
+    if s.get(8) != Some(&b'.') {
+        return Some(8);
+    }
+    let fraction = s[9..].iter().take_while(|b| b.is_ascii_digit()).count();
+    (fraction > 0).then_some(9 + fraction)
+}
+
+/// Length of the `<date><separator><time>` that starts `s`.
+fn iso_local_datetime_len(s: &[u8], separators: &[u8]) -> Option<usize> {
+    let date = iso_date_len(s)?;
+    if !s.get(date).is_some_and(|b| separators.contains(b)) {
+        return None;
+    }
+    Some(date + 1 + iso_time_len(&s[date + 1..])?)
+}
+
+/// Whether `s` is exactly a zone: `Z`, `z`, or `±HH`, `±HHMM`, `±HH:MM`.
+fn is_iso_zone(s: &[u8]) -> bool {
+    match s {
+        [b'Z' | b'z'] => true,
+        [b'+' | b'-', rest @ ..] => match rest.len() {
+            2 => two_digits(rest, 0),
+            4 => two_digits(rest, 0) && two_digits(rest, 2),
+            5 => two_digits(rest, 0) && rest[2] == b':' && two_digits(rest, 3),
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 /// Parse an ISO 8601 date and time without an offset

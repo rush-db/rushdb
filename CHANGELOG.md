@@ -4,6 +4,19 @@ This project follows [Semantic Versioning](https://semver.org/). Release notes
 describe observable engine and protocol changes; migration instructions belong
 in [`docs/manual/operations/upgrading-from-2x.md`](docs/manual/operations/upgrading-from-2x.md).
 
+## Unreleased
+
+### Fixed
+
+- **Type inference keeps non-ISO dates and times as written.** With
+  `suggestTypes`, text such as a lap time `1:58:31.391` was read as a time
+  of day and returned as `01:58:31.391` (`1:31:06.970` as `01:31:06.97`),
+  and `2024-5-1` as the date `2024-05-01`. Dates, times, local date-times
+  and instants are inferred only from ISO 8601 text with every field at full
+  width now; other text stays a string, exactly as written. Explicit
+  `propertyTypes` and filter literals parse as before, and values already
+  stored keep their type.
+
 ## 3.0.19 — 2026-12-11
 
 A patch release: property names led by punctuation, such as spreadsheet
