@@ -256,7 +256,9 @@ fn parse_text(ty: LogicalType, text: &str) -> Option<Scalar> {
 
 /// The temporal or duration value ISO 8601 text writes, by its form: a
 /// date, a time of day, a date-time with `Z` or an offset (an instant), one
-/// without (a local date-time), a duration. `None` for other text.
+/// without (a local date-time), a duration. `None` for other text, and for
+/// text the parsers would read but that is not in ISO form
+/// ([`temporal::is_iso_form`]): `1:58:31.391` and `2024-5-1` are text.
 #[must_use]
 pub fn infer_text(text: &str) -> Option<Scalar> {
     [
@@ -267,6 +269,7 @@ pub fn infer_text(text: &str) -> Option<Scalar> {
         LogicalType::Duration,
     ]
     .into_iter()
+    .filter(|ty| temporal::is_iso_form(*ty, text))
     .find_map(|ty| parse_text(ty, text))
 }
 
@@ -524,6 +527,52 @@ mod tests {
             Some(LogicalType::Point)
         );
         assert_eq!(infer(json!({"type": "Point"})), None);
+    }
+
+    #[test]
+    fn only_iso_text_is_inferred_as_a_temporal_value() {
+        for (text, ty) in [
+            ("16:24:40", LogicalType::LocalTime),
+            ("10:15", LogicalType::LocalTime),
+            ("10:15:00.5", LogicalType::LocalTime),
+            ("01:58:31.391", LogicalType::LocalTime),
+            ("2024-05-01", LogicalType::Date),
+            ("-0032-01-01", LogicalType::Date),
+            ("2024-05-01T10:15", LogicalType::LocalDateTime),
+            ("2024-05-01T10:15:00.500", LogicalType::LocalDateTime),
+            ("2024-05-01T10:15Z", LogicalType::DateTime),
+            ("2024-05-01 10:30:00z", LogicalType::DateTime),
+            ("2024-05-01t12:30:00+02:00", LogicalType::DateTime),
+            ("2024-05-01T12:30:00+0200", LogicalType::DateTime),
+            ("2024-05-01T12:30:00-02", LogicalType::DateTime),
+            ("P1DT2H", LogicalType::Duration),
+        ] {
+            assert_eq!(
+                infer_text(text).map(|scalar| scalar.logical_type()),
+                Some(ty),
+                "{text}"
+            );
+        }
+        // Lap and race times, short fields, padding: the parsers read these,
+        // but they are not ISO 8601, so they stay text, as written.
+        for text in [
+            "1:58:31.391",
+            "1:31:06.970",
+            "0:57:56.69",
+            "1:27.452",
+            "+5.478",
+            "10:5",
+            " 10:15",
+            "10:15:00.",
+            "2024-5-1",
+            "24-05-01",
+            "2024-05-01T9:5",
+            "2024-05-01 10:15",
+            "2024-05-01T10:15:00+2",
+            "2024-05-01T1:15Z",
+        ] {
+            assert_eq!(infer_text(text), None, "{text}");
+        }
     }
 
     #[test]

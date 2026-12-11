@@ -29,6 +29,13 @@ follows.
 | Empty array `[]` | empty array marker | — | Read back as `[]`. |
 | Any other object `{...}` | not a property value | — | Use [nested import](nested-import.md) to turn objects into linked records. |
 
+Dates and times are inferred only from their ISO 8601 form, with every field
+at full width: a four-digit year, two-digit month, day, hour, minute and
+second. Text the form does not match stays a string exactly as written, so a
+lap time `"1:58:31.391"` or a date `"2024-5-1"` is a `string`, not a
+`localtime` `01:58:31.391` or a `date` `2024-05-01`. Name a type with
+`propertyTypes` to store such text as a date or time.
+
 `propertyTypes` uses display names in which integers and floats are both
 `number`. The schema catalog also reports the precise logical types `int64`
 and `float64` where the distinction matters; see

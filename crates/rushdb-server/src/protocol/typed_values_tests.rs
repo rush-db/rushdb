@@ -974,3 +974,45 @@ fn a_merge_key_with_a_named_type_compares_as_that_type() {
     assert_eq!(records["records"][0]["properties"]["n"], 2);
     assert_eq!(records["records"][0]["propertyTypes"]["at"], "datetime");
 }
+
+/// Lap and race times are not ISO 8601 times of day: with `suggestTypes`
+/// they stay text, as written; an ISO time is still a `localtime`.
+#[test]
+fn suggested_types_keep_non_iso_times_as_written() {
+    let node = node();
+    run(
+        &node,
+        &json!({"kind": "ingest", "ingest": {"kind": "documents", "label": "LAP",
+        "options": {"suggestTypes": true},
+        "documents": [
+            {"k": 0, "time": "1:58:31.391"}, {"k": 1, "time": "1:31:06.970"},
+            {"k": 2, "time": "0:57:56.69"}, {"k": 3, "time": "1:27.452"},
+            {"k": 4, "time": "+5.478"}, {"k": 5, "time": "16:24:40"}
+        ]}}),
+    )
+    .unwrap();
+    let response = query(&node, &json!({"labels": ["LAP"], "order": {"k": "asc"}}));
+    let stored: Vec<(Value, Value)> = response["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|record| {
+            (
+                record["properties"]["time"].clone(),
+                record["propertyTypes"]["time"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        stored,
+        [
+            (json!("1:58:31.391"), json!("string")),
+            (json!("1:31:06.970"), json!("string")),
+            (json!("0:57:56.69"), json!("string")),
+            (json!("1:27.452"), json!("string")),
+            (json!("+5.478"), json!("string")),
+            (json!("16:24:40"), json!("localtime")),
+        ],
+        "{response}"
+    );
+}
