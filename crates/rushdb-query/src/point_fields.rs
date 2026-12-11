@@ -235,7 +235,7 @@ pub(crate) fn scalar_pids<R: TryRead>(
     name: &str,
 ) -> Result<Option<Vec<u64>>, QueryError> {
     let norm = normalize(name);
-    if norm.is_empty() || rushdb_types::value::is_reserved_name(&norm) {
+    if norm.is_empty() || rushdb_types::value::is_reserved_name(name) {
         return Ok(None);
     }
     let Some(fid) = family_id(snap, tenant, &norm)? else {

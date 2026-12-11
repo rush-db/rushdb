@@ -52,8 +52,9 @@ pub(crate) fn dictionary_grouped_count(
         return Ok(None);
     }
     let group = &req.group_by[0];
-    let norm = normalize(group.strip_prefix("$record.").unwrap_or(group));
-    if norm.is_empty() || rushdb_types::value::is_reserved_name(&norm) {
+    let field = group.strip_prefix("$record.").unwrap_or(group);
+    let norm = normalize(field);
+    if norm.is_empty() || rushdb_types::value::is_reserved_name(field) {
         return Ok(None);
     }
     let tenant = lmpg.tenant;
@@ -167,7 +168,7 @@ pub(crate) fn dictionary_distinct_count(
             continue;
         }
         let norm = normalize(field);
-        if norm.is_empty() || rushdb_types::value::is_reserved_name(&norm) {
+        if norm.is_empty() || rushdb_types::value::is_reserved_name(field) {
             return Ok(None);
         }
         let held = match crate::planner::family_id(snap, tenant, &norm)? {

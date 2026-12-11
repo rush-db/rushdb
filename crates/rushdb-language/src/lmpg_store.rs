@@ -304,7 +304,7 @@ impl LmpgGraphStore {
         }
         let found = self.read(|| {
             let norm = rushdb_types::value::normalize_name(property);
-            if norm.is_empty() || rushdb_types::value::is_reserved_name(&norm) {
+            if norm.is_empty() || rushdb_types::value::is_reserved_name(property) {
                 return Ok(None);
             }
             let typed =

@@ -85,7 +85,7 @@ curl -s http://127.0.0.1:3000/protocol/v1/execute \
 | `mode` | yes | `create`, `merge`, or `replace`. |
 | `label` | for `create` | The record's label. |
 | `id` | no | An explicit id (dashed UUID or 32 hex digits). A malformed id is `invalid_request`; an id that already exists is `conflict`. Without it, RushDB assigns a time-ordered id. |
-| `properties` | yes | A JSON object of property values. Nested objects are not properties; use [nested import](../data-model/nested-import.md) to turn them into related records. Names starting with `__` (`__id`, `__label`, `__proptypes`, `__score`, …) are reserved for the engine: a write that uses one is `invalid_request`. Names are compared after normalization, so `--x` is reserved too. `_id` is an ordinary property. |
+| `properties` | yes | A JSON object of property values. Nested objects are not properties; use [nested import](../data-model/nested-import.md) to turn them into related records. Names starting with `__` (`__id`, `__label`, `__proptypes`, `__score`, …) are reserved for the engine: a write that uses one is `invalid_request`. The check is on the name as written, so `% Return Rate` (normalized `__return_rate`) is an ordinary property; a name that normalizes to a system field (`% id` → `__id`) is refused. `_id` is an ordinary property. |
 | `vectors` | no | Inline vectors to store with the record, see [Vector search](../indexes-and-search/vector-search.md). |
 | `options` | no | Write options, below. |
 
@@ -147,7 +147,8 @@ inferred key types) still matches the text it reads back as, and a
 [document ingest](../data-model/nested-import.md), the document's `__id`) is
 looked up directly, and a miss creates the record with that id. With `[]`,
 a document's `__id` is one of the matched keys. Any other `mergeBy` key
-starting with `__` is `invalid_request`; `_id` is matched like any other
+starting with `__`, or normalizing to a system field other than `__id`, is
+`invalid_request`; `_id` and `% Return Rate` are matched like any other
 property.
 
 Declare an [ordered index](../indexes-and-search/indexes.md) on a `mergeBy`

@@ -1002,3 +1002,79 @@ fn a_single_tenant_server_refuses_a_tenant_header() {
     let (status, body) = call(port, "/protocol/v1/execute", &labels_request(), None);
     assert_eq!(status, 200, "{body}");
 }
+
+#[test]
+fn http_ingests_filters_and_sorts_a_column_led_by_punctuation() {
+    let cfg = ServerConfig {
+        port: 0,
+        pgwire_port: 0,
+        grpc_port: 0,
+        bolt_port: 0,
+        token: "test-token".into(),
+        data_dir: None,
+        multitenant: false,
+        capability_secret: None,
+        raft: None,
+        resources: rushdb_server::resource_config::ResourceConfig::default(),
+        transactions: rushdb_server::resource_config::TransactionConfig::default(),
+        languages: rushdb_protocol::LanguageSet::default(),
+        max_request_bytes: 64 * 1024 * 1024,
+        listen_addr: "127.0.0.1".into(),
+        tls_cert: None,
+        tls_key: None,
+        maintenance: false,
+        allow_insecure_listen: false,
+        require_index_warmup: false,
+        request_timeout_ms: 0,
+        max_concurrent_requests_per_tenant: 0,
+        explicit_flags: std::collections::BTreeSet::new(),
+    };
+    let (mut router, port) = new_router(cfg).expect("bootstrap");
+    std::thread::spawn(move || router.serve_forever());
+    std::thread::sleep(Duration::from_millis(40));
+    let execute = |operation: serde_json::Value| {
+        call(
+            port,
+            "/protocol/v1/execute",
+            &serde_json::json!({ "protocolVersion": 1, "context": {}, "operation": operation }),
+            None,
+        )
+    };
+
+    let (status, body) = execute(serde_json::json!({ "kind": "ingest", "ingest": {
+        "kind": "documents", "label": "UNIT", "options": {},
+        "documents": [
+            { "% Return Rate": 0.25, "$ VALUE": 100, "% change": -3 },
+            { "% Return Rate": 0.75, "$ VALUE": 300, "% change": 6 },
+            { "% Return Rate": 0.5, "$ VALUE": 200, "% change": 4 }
+        ]
+    }}));
+    assert_eq!(status, 200, "{body}");
+
+    let (status, body) = execute(serde_json::json!({ "kind": "query", "query": {
+        "kind": "records", "query": {
+            "labels": ["UNIT"],
+            "predicate": { "% Return Rate": { "$gte": 0.5 } },
+            "order": { "% Return Rate": "desc" }
+        }
+    }}));
+    assert_eq!(status, 200, "{body}");
+    let rates: Vec<&serde_json::Value> = body["response"]["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|record| &record["properties"]["% Return Rate"])
+        .collect();
+    assert_eq!(
+        rates,
+        [&serde_json::json!(0.75), &serde_json::json!(0.5)],
+        "{body}"
+    );
+
+    let (status, body) = execute(serde_json::json!({ "kind": "ingest", "ingest": {
+        "kind": "documents", "label": "UNIT", "options": {},
+        "documents": [{ "__Measure": 1 }]
+    }}));
+    assert_eq!(status, 400, "{body}");
+    assert!(body.to_string().contains("__Measure"), "{body}");
+}

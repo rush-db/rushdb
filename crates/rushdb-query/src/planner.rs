@@ -389,7 +389,7 @@ fn range_leaf_histogram_estimate<R: TryRead>(
     bound: &Json,
 ) -> Result<Option<(u64, u64)>, QueryError> {
     let norm = normalize(name);
-    if norm.is_empty() || rushdb_types::value::is_reserved_name(&norm) {
+    if norm.is_empty() || rushdb_types::value::is_reserved_name(name) {
         return Ok(None);
     }
     let Some(fid) = family_id(snap, tenant, &norm)? else {
@@ -708,7 +708,7 @@ fn owners_with_range<R: TryRead + Sync>(
     scope: &LeafScope<'_>,
 ) -> Result<Option<OwnerSet>, QueryError> {
     let norm = normalize(name);
-    if norm.is_empty() || rushdb_types::value::is_reserved_name(&norm) {
+    if norm.is_empty() || rushdb_types::value::is_reserved_name(name) {
         return Ok(None);
     }
     let Some(fid) = family_id(snap, tenant, &norm)? else {
@@ -898,7 +898,7 @@ fn presence_prefixes<R: TryRead>(
     labels: &[String],
 ) -> Result<Option<Vec<Vec<u8>>>, QueryError> {
     let norm = normalize(name);
-    if norm.is_empty() || rushdb_types::value::is_reserved_name(&norm) {
+    if norm.is_empty() || rushdb_types::value::is_reserved_name(name) {
         return Ok(None);
     }
     let Some(fid) = family_id(snap, tenant, &norm)? else {
@@ -945,7 +945,7 @@ pub(super) fn owners_with_presence<R: TryRead>(
     owner_limit: usize,
 ) -> Result<Option<OwnerSet>, QueryError> {
     let norm = normalize(name);
-    if norm.is_empty() || rushdb_types::value::is_reserved_name(&norm) {
+    if norm.is_empty() || rushdb_types::value::is_reserved_name(name) {
         return Ok(None);
     }
     let Some(fid) = family_id(snap, tenant, &norm)? else {
@@ -1005,7 +1005,7 @@ pub(super) fn total_support<R: TryRead>(
     labels: &[String],
 ) -> Result<Option<u64>, QueryError> {
     let norm = normalize(name);
-    if norm.is_empty() || rushdb_types::value::is_reserved_name(&norm) {
+    if norm.is_empty() || rushdb_types::value::is_reserved_name(name) {
         return Ok(None);
     }
     let Some(fid) = family_id(snap, tenant, &norm)? else {

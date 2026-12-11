@@ -27,7 +27,7 @@ pub(crate) fn covering<R: TryRead>(
     labels: &[String],
 ) -> Result<Option<Vec<IndexDef>>, QueryError> {
     let norm = normalize_name(name);
-    if labels.is_empty() || norm.is_empty() || rushdb_types::value::is_reserved_name(&norm) {
+    if labels.is_empty() || norm.is_empty() || rushdb_types::value::is_reserved_name(name) {
         return Ok(None);
     }
     let mut out = Vec::with_capacity(labels.len());

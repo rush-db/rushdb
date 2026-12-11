@@ -20,7 +20,7 @@ pub(super) fn estimate_values<R: TryRead>(
     labels: &[String],
 ) -> Result<Option<u64>, QueryError> {
     let norm = normalize(name);
-    if norm.is_empty() || rushdb_types::value::is_reserved_name(&norm) {
+    if norm.is_empty() || rushdb_types::value::is_reserved_name(name) {
         return Ok(None);
     }
     let Some(fid) = family_id(snap, tenant, &norm)? else {
@@ -81,7 +81,7 @@ pub(super) fn owners_for_values<R: TryRead + Sync>(
 ) -> Result<Option<OwnerSet>, QueryError> {
     let norm = normalize(name);
     // System fields and `_id` are not properties; leave them to the evaluator.
-    if norm.is_empty() || rushdb_types::value::is_reserved_name(&norm) {
+    if norm.is_empty() || rushdb_types::value::is_reserved_name(name) {
         return Ok(None);
     }
     let Some(fid) = family_id(snap, tenant, &norm)? else {

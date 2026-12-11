@@ -4,6 +4,18 @@ This project follows [Semantic Versioning](https://semver.org/). Release notes
 describe observable engine and protocol changes; migration instructions belong
 in [`docs/manual/operations/upgrading-from-2x.md`](docs/manual/operations/upgrading-from-2x.md).
 
+## Unreleased
+
+### Fixed
+
+- **Property names led by punctuation are stored.** A name was refused as
+  reserved when its normalized form started with `__`, so columns such as
+  `% Return Rate`, `$ VALUE` or `% change` (normalized `__return_rate`, …)
+  failed the whole write, CSV imports included. Only a name written with a
+  leading `__` is reserved now, plus a name that normalizes to a system
+  field (`% id` → `__id`). Stored data and existing names resolve as
+  before; names still fold by ASCII case and punctuation.
+
 ## 3.0.18 — 2026-12-08
 
 A patch release: merge keys compared exactly as sent, explicit property

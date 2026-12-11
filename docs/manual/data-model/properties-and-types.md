@@ -237,9 +237,14 @@ predicates, sorting and the schema catalog all use the normalised form, so
 > `snake_case`) and use it everywhere. Avoid relying on case to distinguish
 > two properties — it cannot.
 
-Names that start with `__` are reserved for the engine (`__id`, `__label`,
-`__proptypes`, `__score`, …): a write that uses one is `invalid_request`.
-`_id` is an ordinary property. In nested import, `__id` sets the record's id
+Names written with a leading `__` are reserved for the engine (`__id`,
+`__label`, `__proptypes`, `__score`, …): a write that uses one is
+`invalid_request`, so an importer renames such a column (`__Measure` →
+`Measure`). A name that normalises to a system field (`% id` → `__id`,
+`$ label` → `__label`) is refused too, since a query could not tell it from
+the field. Other names led by punctuation are ordinary properties:
+`% Return Rate` (normalised `__return_rate`) and `$ VALUE` are stored and
+queried like any other. `_id` is an ordinary property. In nested import, `__id` sets the record's id
 and the key `$vectors` attaches embeddings.
 
 ## One name, several types

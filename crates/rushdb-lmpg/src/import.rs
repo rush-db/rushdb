@@ -1158,7 +1158,7 @@ pub fn find_by_keys_any_label(
     // refused here, before the lookup, so it is never reported as no match.
     if let Some((name, _)) = properties
         .iter()
-        .find(|(name, _)| rushdb_types::value::is_reserved_name(&normalize_name(name)))
+        .find(|(name, _)| rushdb_types::value::is_refused_property_name(name))
     {
         return Err(LmpgError::Plan(crate::plan::PlanError::ReservedName(
             name.clone(),
@@ -1311,7 +1311,7 @@ fn index_candidates(
     let mut indexed = false;
     for key in keys {
         let norm = normalize_name(key);
-        if norm.is_empty() || rushdb_types::value::is_reserved_name(&norm) {
+        if norm.is_empty() || rushdb_types::value::is_reserved_name(key) {
             continue;
         }
         let Some((_, change)) = props.iter().find(|(pk, _)| normalize_name(pk) == norm) else {
@@ -2049,9 +2049,9 @@ const ID_KEY: &str = rushdb_types::value::ID_FIELD;
 fn check_merge_keys(options: &ImportOptions) -> Result<(), LmpgError> {
     for key in options.merge_by.iter().flatten() {
         let norm = normalize_name(key);
-        if norm != ID_KEY && rushdb_types::value::is_reserved_name(&norm) {
+        if norm != ID_KEY && rushdb_types::value::is_refused_property_name(key) {
             return Err(LmpgError::Conflict(format!(
-                "invalid merge key `{key}`: names starting with `__` are reserved for the engine"
+                "invalid merge key `{key}`: names starting with `__`, or normalizing to a system field other than `__id`, are reserved for the engine"
             )));
         }
     }
@@ -2227,7 +2227,7 @@ impl StagedKeys {
         let mut acc: Option<BTreeSet<u64>> = None;
         for key in keys {
             let norm = normalize_name(key);
-            if norm.is_empty() || rushdb_types::value::is_reserved_name(&norm) {
+            if norm.is_empty() || rushdb_types::value::is_reserved_name(key) {
                 continue;
             }
             let Some((_, change)) = props.iter().find(|(pk, _)| normalize_name(pk) == norm) else {
@@ -2415,8 +2415,9 @@ fn unchanged_keys(
 ) -> Result<BTreeSet<String>, LmpgError> {
     let wanted: Vec<String> = keys
         .iter()
+        .filter(|key| !rushdb_types::value::is_reserved_name(key))
         .map(|key| normalize_name(key))
-        .filter(|norm| !norm.is_empty() && !rushdb_types::value::is_reserved_name(norm))
+        .filter(|norm| !norm.is_empty())
         .collect();
     if wanted.is_empty() {
         return Ok(BTreeSet::new());
