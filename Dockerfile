@@ -50,7 +50,7 @@ RUN set -eu; \
     done
 
 # glibc only, without OpenSSL: the server's TLS is rustls.
-FROM gcr.io/distroless/base-nossl-debian13:nonroot@sha256:4006ac92504be607b70de01d1f64f38288c69fcd8faa820f6d3aed266ea32ac5
+FROM gcr.io/distroless/base-nossl-debian13:nonroot@sha256:a6d287ece9070d33e24682f426e24c95f3ee30ca5a5ffc0826d6be87aba0441b
 COPY --from=cxx-runtime /out/ /
 COPY --from=binaries --chmod=0755 /out/rushdb /usr/local/bin/
 COPY --from=data --chown=65532:65532 /data /data
