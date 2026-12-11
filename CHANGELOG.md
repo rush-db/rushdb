@@ -4,7 +4,11 @@ This project follows [Semantic Versioning](https://semver.org/). Release notes
 describe observable engine and protocol changes; migration instructions belong
 in [`docs/manual/operations/upgrading-from-2x.md`](docs/manual/operations/upgrading-from-2x.md).
 
-## Unreleased
+## 3.0.19 — 2026-12-11
+
+A patch release: property names led by punctuation, such as spreadsheet
+columns like `% Return Rate` or `$ VALUE`, are stored instead of refused
+as reserved.
 
 ### Fixed
 
