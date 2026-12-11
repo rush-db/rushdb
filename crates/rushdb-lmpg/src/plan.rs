@@ -75,8 +75,11 @@ pub enum PlanError {
     /// A family or definition already exists where one was not expected.
     #[error("duplicate entity: {0}")]
     DuplicateEntity(String),
-    /// A write names a property the engine reserves (`__*`).
-    #[error("invalid property name `{0}`: names starting with `__` are reserved for the engine")]
+    /// A write names a property the engine reserves: written with a leading
+    /// `__`, or normalizing to a system field (`% id` → `__id`).
+    #[error(
+        "invalid property name `{0}`: names starting with `__`, or normalizing to a system field such as `__id`, are reserved for the engine"
+    )]
     ReservedName(String),
 }
 
@@ -175,7 +178,7 @@ impl<'a> Planner<'a> {
         display_name: &str,
     ) -> Result<(PropertyFamily, bool), PlanError> {
         let norm = normalize_name(display_name);
-        if rushdb_types::value::is_reserved_name(&norm) {
+        if rushdb_types::value::is_refused_property_name(display_name) {
             return Err(PlanError::ReservedName(display_name.to_owned()));
         }
         let pk = (namespace.to_string(), scope.as_byte(), norm.clone());

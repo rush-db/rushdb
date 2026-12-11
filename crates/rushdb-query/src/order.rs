@@ -196,7 +196,7 @@ fn property_plan<R: TryRead>(
     candidates: u128,
 ) -> Result<Option<OrderPlan>, QueryError> {
     let norm = normalize(field);
-    if norm.is_empty() || is_reserved_name(&norm) {
+    if norm.is_empty() || is_reserved_name(field) {
         return Ok(None);
     }
     let kind = OwnerKind::Record;

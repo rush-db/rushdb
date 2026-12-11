@@ -837,6 +837,8 @@ mod csv_ingest_tests;
 mod merge_key_tests;
 #[cfg(test)]
 mod merge_key_text_tests;
+#[cfg(test)]
+mod property_name_tests;
 mod request_bounds;
 pub(crate) use request_bounds::effective_deadline_ms;
 use request_bounds::request_limits;

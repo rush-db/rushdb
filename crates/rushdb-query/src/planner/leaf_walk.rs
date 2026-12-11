@@ -277,7 +277,7 @@ pub(super) fn owners_within<R: TryRead + Sync>(
 ) -> Result<Option<OwnerSet>, QueryError> {
     let region = crate::spatial::Region::parse(region).map_err(QueryError::InvalidPredicate)?;
     let norm = normalize(name);
-    if norm.is_empty() || rushdb_types::value::is_reserved_name(&norm) {
+    if norm.is_empty() || rushdb_types::value::is_reserved_name(name) {
         return Ok(None);
     }
     let Some(fid) = family_id(snap, tenant, &norm)? else {

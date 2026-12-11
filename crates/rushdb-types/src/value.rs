@@ -188,24 +188,54 @@ pub const SOURCE_FIELD: &str = "__source_id";
 /// The target record id in a reconstructed relationship.
 pub const TARGET_FIELD: &str = "__target_id";
 
-/// Whether a normalized property name is reserved for the engine: every name
-/// starting with `__` ([`ID_FIELD`], [`LABEL_FIELD`], `__proptypes`,
-/// `__score`, …). No record or relationship stores a property under such a
-/// name, so system fields never collide with user properties; `_id` is an
-/// ordinary property.
+/// The system fields of a reconstructed record or relationship.
+pub const SYSTEM_FIELDS: [&str; 5] = [
+    ID_FIELD,
+    LABEL_FIELD,
+    TYPE_FIELD,
+    SOURCE_FIELD,
+    TARGET_FIELD,
+];
+
+/// Whether a name is in the engine's namespace: it starts with `__`
+/// ([`ID_FIELD`], [`LABEL_FIELD`], `__proptypes`, `__score`, …). Writes check
+/// the name as written ([`is_refused_property_name`]), so `% Return Rate`,
+/// which normalizes to `__return_rate`, is an ordinary property; `_id` is
+/// one too.
 ///
 /// # Examples
 ///
 /// ```
-/// use rushdb_types::value::{is_reserved_name, normalize_name};
+/// use rushdb_types::value::is_reserved_name;
 ///
 /// assert!(is_reserved_name("__id"));
-/// assert!(is_reserved_name(&normalize_name("__Score")));
+/// assert!(is_reserved_name("__Score"));
 /// assert!(!is_reserved_name("_id"));
+/// assert!(!is_reserved_name("% Return Rate"));
 /// ```
 #[must_use]
-pub fn is_reserved_name(normalized: &str) -> bool {
-    normalized.starts_with("__")
+pub fn is_reserved_name(name: &str) -> bool {
+    name.starts_with("__")
+}
+
+/// Whether a write may not store a property under `name`: it is reserved as
+/// written, or it normalizes to one of the [`SYSTEM_FIELDS`] (`% id`,
+/// `$ label`). Queries resolve fields by normalized name, so a property
+/// normalizing to `__id` could not be told from the record id; any other
+/// name normalizing to `__…` is unambiguous and stored.
+///
+/// # Examples
+///
+/// ```
+/// use rushdb_types::value::is_refused_property_name;
+///
+/// assert!(is_refused_property_name("__Measure"));
+/// assert!(is_refused_property_name("% id"));
+/// assert!(!is_refused_property_name("% Return Rate"));
+/// ```
+#[must_use]
+pub fn is_refused_property_name(name: &str) -> bool {
+    is_reserved_name(name) || SYSTEM_FIELDS.contains(&normalize_name(name).as_str())
 }
 
 /// Convert a canonical scalar to its public JSON literal: JSON's own
@@ -266,6 +296,59 @@ pub fn json_type_name(v: &Json) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_normalize_by_ascii_case_and_punctuation() {
+        assert_eq!(normalize_name("% Return Rate"), "__return_rate");
+        assert_eq!(normalize_name("$ VALUE"), "__value");
+        assert_eq!(normalize_name("Sales-Amount"), "sales_amount");
+        assert_eq!(normalize_name("Größe"), "größe");
+    }
+
+    #[test]
+    fn only_a_name_written_with_two_underscores_is_reserved() {
+        for name in ["__id", "__ID", "__Measure", "__", "__score"] {
+            assert!(is_reserved_name(name), "{name}");
+        }
+        for name in [
+            "% Return Rate",
+            "$ VALUE",
+            "% change",
+            "--x",
+            "% id",
+            "_id",
+            "_",
+        ] {
+            assert!(!is_reserved_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_name_normalizing_to_a_system_field_is_refused() {
+        for name in [
+            "__Measure",
+            "% id",
+            "$ ID",
+            "% label",
+            "  type",
+            "%-source id",
+            "##target-id",
+        ] {
+            assert!(is_refused_property_name(name), "{name}");
+        }
+        for name in [
+            "% Return Rate",
+            "$ VALUE",
+            "% change",
+            "% marine",
+            "% ids",
+            "_id",
+            "-label",
+            "id",
+        ] {
+            assert!(!is_refused_property_name(name), "{name}");
+        }
+    }
 
     #[test]
     fn scalar_ordering_preserves_integer_precision() {
