@@ -315,7 +315,7 @@ jobs:
       # hold no Windows crates and scan to an SPDX document with its packages.
       - name: Per-target SBOM lockfile
         run: python3 scripts/sbom-lockfile.py aarch64-apple-darwin "$RUNNER_TEMP/sbom"
-      - uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0
+      - uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           path: ${{ runner.temp }}/sbom
           format: spdx-json
