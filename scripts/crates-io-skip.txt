@@ -7,3 +7,4 @@
 3.0.16  # same Grafeo revision as 3.0.14 (not on crates.io); publishing resumes with Grafeo 0.6.4
 3.0.17  # same Grafeo revision as 3.0.14 (not on crates.io); publishing resumes with Grafeo 0.6.4
 3.0.18  # same Grafeo revision as 3.0.14 (not on crates.io); publishing resumes with Grafeo 0.6.4
+3.0.19  # same Grafeo revision as 3.0.14 (not on crates.io); publishing resumes with Grafeo 0.6.4
