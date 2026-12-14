@@ -6,6 +6,19 @@ in [`docs/manual/operations/upgrading-from-2x.md`](docs/manual/operations/upgrad
 
 ## Unreleased
 
+### Added
+
+- **Native Windows build.** `rushdb.exe` builds and runs on Windows x86-64
+  (MSVC), and each release publishes `rushdb-x86_64-pc-windows-msvc.zip`
+  with its checksum, SBOM and signatures. Directory fsyncs, which Windows cannot open a
+  directory for, rely on NTFS journaling there; vector segment cleanup tells
+  files apart by volume and file index instead of always treating the file
+  at a path as the one it opened; `Ctrl+Break`, closing the console and a
+  system shutdown stop the server cleanly; and the disk-space guard reads the
+  volume's free space. The Windows build uses the system allocator
+  (jemalloc does not build for MSVC). See *Installation → Windows* in the
+  manual.
+
 ### Fixed
 
 - **Type inference keeps non-ISO dates and times as written.** With

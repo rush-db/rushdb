@@ -12,6 +12,8 @@ TMP_DIR="$(mktemp -d)"
 PID=""
 PORT="${RUSHDB_VERIFY_PORT:-$((30000 + RANDOM % 20000))}"
 BASE_URL="http://127.0.0.1:${PORT}"
+# Set PYTHON where the interpreter is not named python3 (Windows runners).
+PYTHON="${PYTHON:-python3}"
 
 cleanup() {
   if [ -n "$PID" ]; then kill "$PID" 2>/dev/null || true; fi
@@ -29,15 +31,26 @@ else
   (cd "$(dirname "$CHECKSUM")" && sha256sum -c "$(basename "$CHECKSUM")")
 fi
 
-tar -xzf "$ARCHIVE" -C "$TMP_DIR"
-for file in rushdb README.md LICENSE; do
+# A .zip holds the Windows build (rushdb.exe); a .tar.gz every other one.
+case "$ARCHIVE" in
+  *.zip)
+    "$PYTHON" -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' "$ARCHIVE" "$TMP_DIR"
+    BIN_NAME=rushdb.exe
+    ;;
+  *)
+    tar -xzf "$ARCHIVE" -C "$TMP_DIR"
+    BIN_NAME=rushdb
+    ;;
+esac
+BIN="$TMP_DIR/$BIN_NAME"
+for file in "$BIN_NAME" README.md LICENSE; do
   [ -e "$TMP_DIR/$file" ] || { echo "release archive is missing $file" >&2; exit 1; }
 done
-[ -x "$TMP_DIR/rushdb" ]
-"$TMP_DIR/rushdb" --help >/dev/null
-"$TMP_DIR/rushdb" serve --help >/dev/null
+[ -x "$BIN" ]
+"$BIN" --help >/dev/null
+"$BIN" serve --help >/dev/null
 
-python3 - "$CAPABILITIES" <<'PY'
+"$PYTHON" - "$CAPABILITIES" <<'PY'
 import json
 import sys
 
@@ -51,7 +64,7 @@ assert isinstance(payload['capabilities']['response']['capabilities'], list)
 assert isinstance(payload['queryLanguages']['response']['languages'], list)
 PY
 
-"$TMP_DIR/rushdb" serve --port "$PORT" --pgwire-port 0 --data-dir "$TMP_DIR/data" >"$TMP_DIR/rushdb.log" 2>&1 &
+"$BIN" serve --port "$PORT" --pgwire-port 0 --data-dir "$TMP_DIR/data" >"$TMP_DIR/rushdb.log" 2>&1 &
 PID="$!"
 for _ in $(seq 1 100); do
   if curl --fail --silent "$BASE_URL/ready" >/dev/null; then break; fi
@@ -70,7 +83,7 @@ request '{"protocolVersion":1,"context":{},"operation":{"kind":"mutate","mutatio
 kill "$PID"
 wait "$PID" 2>/dev/null || true
 PID=""
-"$TMP_DIR/rushdb" serve --port "$PORT" --pgwire-port 0 --data-dir "$TMP_DIR/data" >"$TMP_DIR/rushdb-restart.log" 2>&1 &
+"$BIN" serve --port "$PORT" --pgwire-port 0 --data-dir "$TMP_DIR/data" >"$TMP_DIR/rushdb-restart.log" 2>&1 &
 PID="$!"
 for _ in $(seq 1 100); do
   if curl --fail --silent "$BASE_URL/ready" >/dev/null; then break; fi
@@ -82,7 +95,7 @@ curl --fail --silent "$BASE_URL/ready" >/dev/null
 # capabilities evidence generated from the build under test. Compare only stable
 # fields; transports/ports differ between the capture and verify runs.
 observed_build="$(request '{"protocolVersion":1,"context":{},"operation":{"kind":"describe","describe":{"kind":"buildInfo"}}}')"
-python3 - "$CAPABILITIES" "$observed_build" <<'PY'
+"$PYTHON" - "$CAPABILITIES" "$observed_build" <<'PY'
 import json
 import sys
 
@@ -97,7 +110,7 @@ for field in ('engine', 'version', 'buildRevision', 'protocolVersion'):
 PY
 
 result="$(request '{"protocolVersion":1,"context":{},"operation":{"kind":"query","query":{"kind":"records","query":{"labels":["RELEASE_SMOKE"],"predicate":{},"limit":1}}}}')"
-python3 - "$result" <<'PY'
+"$PYTHON" - "$result" <<'PY'
 import json
 import sys
 

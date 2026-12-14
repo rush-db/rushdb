@@ -265,27 +265,12 @@ struct SegmentFile {
     identity: Option<(u64, u64)>,
 }
 
-fn file_identity(path: &Path) -> Option<(u64, u64)> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        std::fs::metadata(path)
-            .ok()
-            .map(|meta| (meta.dev(), meta.ino()))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        None
-    }
-}
-
 impl SegmentFile {
     fn new(path: &Path) -> Self {
         SegmentFile {
             path: path.to_path_buf(),
             superseded: std::sync::atomic::AtomicBool::new(false),
-            identity: file_identity(path),
+            identity: rushdb_storage::platform_fs::file_identity(path),
         }
     }
 }
@@ -293,7 +278,7 @@ impl SegmentFile {
 impl Drop for SegmentFile {
     fn drop(&mut self) {
         let doomed = self.superseded.load(std::sync::atomic::Ordering::SeqCst)
-            && file_identity(&self.path) == self.identity;
+            && rushdb_storage::platform_fs::file_identity(&self.path) == self.identity;
         if doomed {
             // The segment file goes first: a reader of the directory never
             // sees a segment without its sidecars.

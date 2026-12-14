@@ -46,6 +46,7 @@ mod overlay_view;
 pub mod parallel;
 mod persist;
 mod phase;
+pub mod platform_fs;
 mod publish;
 mod read_recorder;
 mod read_view;

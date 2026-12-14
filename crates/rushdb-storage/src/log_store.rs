@@ -17,6 +17,7 @@
 //! the plan wires it as the durable acknowledgement and demotes redb to a
 //! checkpointed materialization.
 
+use crate::platform_fs::sync_dir;
 use crate::wal::{decode_wal_record, WAL_FORMAT_VERSION};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -128,7 +129,7 @@ impl LogStore {
         if let Some((_, newest)) = paths.last() {
             if std::fs::metadata(newest)?.len() < LOG_SEGMENT_HEADER_LEN as u64 {
                 std::fs::remove_file(newest)?;
-                File::open(dir)?.sync_all()?;
+                sync_dir(dir)?;
                 paths.pop();
             }
         }
@@ -429,11 +430,6 @@ impl LogStore {
 /// Segment file name: zero-padded first LSN so lexical order is LSN order.
 fn segment_file_name(first_lsn: u64) -> String {
     format!("{first_lsn:020}.seg")
-}
-
-/// fsync a directory so file creations/removals survive a crash.
-fn sync_dir(dir: &Path) -> io::Result<()> {
-    File::open(dir)?.sync_all()
 }
 
 /// Outcome of trying to fill a buffer from a reader.

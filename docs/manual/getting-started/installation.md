@@ -51,12 +51,47 @@ Supported platforms:
 | Linux x86-64 and arm64 | glibc 2.28 or newer (RHEL 8, Debian 10, Ubuntu 18.10 and later) |
 | macOS Apple silicon and Intel | macOS 11 or newer |
 
-Alpine and other musl-based systems, and Windows, have no prebuilt binary; use
-the Docker image (on Windows, through WSL 2 or Docker Desktop).
+The script does not run on Windows; see [Windows](#windows). Alpine and other
+musl-based systems have no prebuilt binary; use the Docker image.
 
 To upgrade, run the script again; it replaces the binary. To uninstall,
 delete `~/.rushdb/bin`, the `rushdb` link the script reported, and the line
 ending in `# rushdb` from your shell's startup file.
+
+## Windows
+
+Windows 10 and Windows Server 2019 or newer on x86-64 run the native
+`rushdb.exe` from the release's `rushdb-x86_64-pc-windows-msvc.zip`. In
+PowerShell (for a specific release, replace `latest/download` with
+`download/v3.x.y`):
+
+```powershell
+$base = "https://github.com/rush-db/rushdb/releases/latest/download"
+Invoke-WebRequest "$base/rushdb-x86_64-pc-windows-msvc.zip" -OutFile rushdb.zip
+Invoke-WebRequest "$base/rushdb-x86_64-pc-windows-msvc.zip.sha256" -OutFile rushdb.zip.sha256
+$expected = (Get-Content rushdb.zip.sha256).Split(" ")[0]
+if ((Get-FileHash rushdb.zip -Algorithm SHA256).Hash -ne $expected) { throw "checksum mismatch" }
+Expand-Archive rushdb.zip -DestinationPath "$HOME\rushdb"
+$env:Path = "$HOME\rushdb;$env:Path"
+rushdb --version
+rushdb up
+```
+
+To keep `rushdb` on `PATH` in new shells, add `%USERPROFILE%\rushdb` to your
+user `Path` in *System Properties → Environment Variables*. `rushdb up`
+keeps its data in `.rushdb` under the current directory, as on other
+platforms; `Ctrl+C` (or closing the console window) stops the node cleanly.
+
+Differences from the Linux and macOS builds:
+
+- The Windows build uses the system allocator, so the allocator gauges on
+  `/metrics` (`rushdb_allocator_*`) stay at 0.
+- Keep the data directory on a local NTFS volume. Windows offers no
+  directory fsync; the engine relies on NTFS journaling to make file
+  creations and renames durable, which FAT/exFAT drives and network shares
+  do not give.
+
+To build it yourself, see [Build from source](#build-from-source).
 
 ## Homebrew
 
@@ -114,8 +149,8 @@ other `rushdb-*` crates are internal components with no stable API.
 
 ## Release archive
 
-Each release publishes a `tar.gz` archive per platform, containing `rushdb`,
-`README.md` and `LICENSE`, with a SHA-256 checksum file, a software
+Each release publishes an archive per platform, containing `rushdb`
+(`rushdb.exe` on Windows), `README.md` and `LICENSE`, with a SHA-256 checksum file, a software
 bill of materials, and Sigstore signature bundles.
 
 | Platform | Archive |
@@ -124,6 +159,7 @@ bill of materials, and Sigstore signature bundles.
 | Linux arm64 | `rushdb-aarch64-unknown-linux-gnu.tar.gz` |
 | macOS Apple silicon | `rushdb-aarch64-apple-darwin.tar.gz` |
 | macOS Intel | `rushdb-x86_64-apple-darwin.tar.gz` |
+| Windows x86-64 | `rushdb-x86_64-pc-windows-msvc.zip` (see [Windows](#windows)) |
 
 Download the archive and its `.sha256` file from the project's GitHub releases
 page, then verify and unpack:
@@ -145,7 +181,10 @@ Prerequisites:
 - A Rust toolchain installed with `rustup`. The repository pins the exact
   toolchain in `rust-toolchain.toml`; `rustup` installs it automatically the
   first time you build.
-- A C/C++ compiler.
+- A C/C++ compiler. On Windows, the *Desktop development with C++*
+  workload of Visual Studio or the Visual Studio Build Tools (the MSVC
+  toolchain); build from a *Developer PowerShell* and find the binary at
+  `target\release\rushdb.exe`.
 
 ```bash
 git clone https://github.com/rush-db/rushdb.git

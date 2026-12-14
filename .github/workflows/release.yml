@@ -32,9 +32,20 @@ jobs:
           # The last Intel macOS runner image (supported until August 2027).
           - os: macos-15-intel
             target: x86_64-apple-darwin
+          # Windows ships a .zip with rushdb.exe.
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+            archive: zip
+            exe: .exe
+            python: python
     runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
     env:
-      ARCHIVE: rushdb-${{ matrix.target }}.tar.gz
+      ARCHIVE: rushdb-${{ matrix.target }}.${{ matrix.archive || 'tar.gz' }}
+      BIN: target/${{ matrix.target }}/release/rushdb${{ matrix.exe }}
+      PYTHON: ${{ matrix.python || 'python3' }}
       MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -44,7 +55,7 @@ jobs:
       # Scan a lockfile cut to what this target's binary ships, not the
       # workspace Cargo.lock (every platform, dev and build dependencies).
       - name: Lockfile for this target
-        run: python3 scripts/sbom-lockfile.py ${{ matrix.target }} "$RUNNER_TEMP/sbom"
+        run: $PYTHON scripts/sbom-lockfile.py ${{ matrix.target }} "$RUNNER_TEMP/sbom"
       - name: Generate source dependency SBOM
         uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0
         with:
@@ -75,17 +86,22 @@ jobs:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         if: ${{ !matrix.manylinux }}
-      - name: Build (macOS)
+      - name: Build (macOS, Windows)
         if: ${{ !matrix.manylinux }}
         run: cargo build --release --locked --target ${{ matrix.target }} -p rushdb-server --bins
       - name: Package
         run: |
           mkdir -p pkg out
-          cp target/${{ matrix.target }}/release/rushdb README.md LICENSE pkg/
-          tar -C pkg -czf "out/$ARCHIVE" rushdb README.md LICENSE
-          (cd out && shasum -a 256 "$ARCHIVE" > "$ARCHIVE.sha256")
+          cp "$BIN" README.md LICENSE pkg/
+          if [ "${{ matrix.archive }}" = zip ]; then
+            (cd pkg && 7z a -tzip "../out/$ARCHIVE" rushdb.exe README.md LICENSE)
+            (cd out && sha256sum "$ARCHIVE" > "$ARCHIVE.sha256")
+          else
+            tar -C pkg -czf "out/$ARCHIVE" rushdb README.md LICENSE
+            (cd out && shasum -a 256 "$ARCHIVE" > "$ARCHIVE.sha256")
+          fi
           mv dist/rushdb-${{ matrix.target }}.spdx.json out/
-          ./scripts/capture-capabilities.sh target/${{ matrix.target }}/release/rushdb out/capabilities-${{ matrix.target }}.json
+          ./scripts/capture-capabilities.sh "$BIN" out/capabilities-${{ matrix.target }}.json
       - name: Verify packaged release artifact
         run: ./scripts/verify-release-artifact.sh "out/$ARCHIVE" "out/$ARCHIVE.sha256" "out/capabilities-${{ matrix.target }}.json"
       - name: Install Cosign

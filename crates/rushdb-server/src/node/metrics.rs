@@ -1128,7 +1128,29 @@ pub(super) fn disk_free_percent(path: &std::path::Path) -> Option<u8> {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub(super) fn disk_free_percent(path: &std::path::Path) -> Option<u8> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let (mut avail, mut total) = (0u64, 0u64);
+    // SAFETY: `wide` is a NUL-terminated UTF-16 path that outlives the call;
+    // the call only writes into the two counters (the third is optional).
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &raw mut avail,
+            &raw mut total,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    free_percent(u128::from(total), u128::from(avail))
+}
+
+#[cfg(not(any(unix, windows)))]
 pub(super) fn disk_free_percent(_path: &std::path::Path) -> Option<u8> {
     None
 }

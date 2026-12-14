@@ -96,10 +96,7 @@ fn copy_file_streaming(src: &Path, dst: &Path) -> Result<(), String> {
 }
 
 fn sync_directory(path: &Path, context: &str) -> Result<(), String> {
-    let handle = std::fs::File::open(path)
-        .map_err(|error| format!("open {context} directory for fsync: {error}"))?;
-    handle
-        .sync_all()
+    rushdb_storage::platform_fs::sync_dir(path)
         .map_err(|error| format!("fsync {context} directory: {error}"))
 }
 

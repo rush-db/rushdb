@@ -185,6 +185,41 @@ jobs:
       - name: Run embedded engine contracts
         run: cargo test -p rushdb-engine --lib --tests --no-fail-fast --locked
 
+  # The engine builds, its storage and engine contracts pass, and the packaged
+  # rushdb.exe serves, survives a hard kill and keeps its data on Windows.
+  windows:
+    runs-on: windows-2025
+    defaults:
+      run:
+        shell: bash
+    env:
+      ARCHIVE: rushdb-x86_64-pc-windows-msvc.zip
+      PYTHON: python
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # 1.100.0
+        with:
+          toolchain: 1.100.0
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - run: cargo build --release --locked -p rushdb-server --bins
+      - name: Run storage, index and engine contracts
+        run: >-
+          cargo test --locked --no-fail-fast
+          -p rushdb-storage -p rushdb-vector -p rushdb-textsearch -p rushdb-lmpg -p rushdb-engine
+          --lib
+      - name: Package and verify the release archive
+        run: |
+          mkdir -p pkg out
+          cp target/release/rushdb.exe README.md LICENSE pkg/
+          (cd pkg && 7z a -tzip "../out/$ARCHIVE" rushdb.exe README.md LICENSE)
+          (cd out && sha256sum "$ARCHIVE" > "$ARCHIVE.sha256")
+          ./scripts/capture-capabilities.sh target/release/rushdb.exe out/capabilities.json
+          ./scripts/verify-release-artifact.sh "out/$ARCHIVE" "out/$ARCHIVE.sha256" out/capabilities.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rushdb-x86_64-pc-windows-msvc
+          path: out/rushdb-x86_64-pc-windows-msvc.zip*
+
   opencypher-tck:
     runs-on: ubuntu-latest
     steps:
