@@ -45,7 +45,7 @@ def main():
     target, out_dir = sys.argv[1], sys.argv[2]
     run = subprocess.run(
         ["cargo", "metadata", "--format-version", "1", "--locked", "--filter-platform", target],
-        cwd=ROOT, capture_output=True, text=True, check=True,
+        cwd=ROOT, capture_output=True, encoding="utf-8", check=True,
     )
     metadata = json.loads(run.stdout)
     by_id = {p["id"]: p for p in metadata["packages"]}
@@ -60,7 +60,7 @@ def main():
 
     kept_names = {p["name"] for p in kept}
     os.makedirs(out_dir, exist_ok=True)
-    with open(os.path.join(out_dir, "Cargo.lock"), "w") as out:
+    with open(os.path.join(out_dir, "Cargo.lock"), "w", encoding="utf-8", newline="\n") as out:
         out.write(f"version = {lock['version']}\n")
         for package in kept:
             out.write("\n[[package]]\n")
