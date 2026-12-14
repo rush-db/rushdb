@@ -42,7 +42,7 @@ jobs:
             echo "::notice::$TAG is not published to crates.io: ${reason#*#}"
             echo "skip=true" >> "$GITHUB_OUTPUT"
           fi
-      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # 1.100.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # 1.100.0
         if: steps.skip.outputs.skip != 'true'
         with:
           toolchain: 1.100.0
