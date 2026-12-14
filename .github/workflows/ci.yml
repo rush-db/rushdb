@@ -202,6 +202,8 @@ jobs:
           toolchain: 1.100.0
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
       - run: cargo build --release --locked -p rushdb-server --bins
+      # The release job cuts its SBOM lockfile with this script on Windows.
+      - run: $PYTHON scripts/sbom-lockfile.py x86_64-pc-windows-msvc "$RUNNER_TEMP/sbom"
       - name: Run storage, index and engine contracts
         run: >-
           cargo test --locked --no-fail-fast
