@@ -1,0 +1,263 @@
+{
+ "": {
+  "acmeEmployees": {
+   "kind": "records",
+   "records": [
+    {
+     "id": "01a27675-2a17-7ca0-806c-8c7bbe7933d9",
+     "label": "Employee",
+     "properties": {
+      "age": 36,
+      "companyKey": 1,
+      "name": "Ada"
+     },
+     "propertyTypes": {
+      "age": "number",
+      "companyKey": "number",
+      "name": "string"
+     }
+    },
+    {
+     "id": "01a27675-2a17-7ca0-806c-8c8d41c7d789",
+     "label": "Employee",
+     "properties": {
+      "age": 41,
+      "companyKey": 1,
+      "name": "Brian"
+     },
+     "propertyTypes": {
+      "age": "number",
+      "companyKey": "number",
+      "name": "string"
+     }
+    }
+   ],
+   "total": 2
+  },
+  "employees": {
+   "kind": "records",
+   "records": [
+    {
+     "id": "01a27675-2a17-7ca0-806c-8c7bbe7933d9",
+     "label": "Employee",
+     "properties": {
+      "age": 36,
+      "companyKey": 1,
+      "name": "Ada"
+     },
+     "propertyTypes": {
+      "age": "number",
+      "companyKey": "number",
+      "name": "string"
+     }
+    },
+    {
+     "id": "01a27675-2a17-7ca0-806c-8c8d41c7d789",
+     "label": "Employee",
+     "properties": {
+      "age": 41,
+      "companyKey": 1,
+      "name": "Brian"
+     },
+     "propertyTypes": {
+      "age": "number",
+      "companyKey": "number",
+      "name": "string"
+     }
+    },
+    {
+     "id": "01a27675-2a17-7ca0-806c-8c9b8a900bb8",
+     "label": "Employee",
+     "properties": {
+      "age": 29,
+      "companyKey": 2,
+      "name": "Chen"
+     },
+     "propertyTypes": {
+      "age": "number",
+      "companyKey": "number",
+      "name": "string"
+     }
+    }
+   ],
+   "total": 3
+  },
+  "events": {
+   "kind": "records",
+   "records": [
+    {
+     "id": "01a27675-2a1d-75e3-ab23-c47f262a529c",
+     "label": "Event",
+     "properties": {
+      "at": "2023-01-02T03:04:05.007Z",
+      "name": "kickoff"
+     },
+     "propertyTypes": {
+      "at": "datetime",
+      "name": "string"
+     }
+    },
+    {
+     "id": "01a27675-2a1e-7563-ac18-be067d4f0c74",
+     "label": "Event",
+     "properties": {
+      "at": "2024-05-01T10:15:00.123Z",
+      "name": "launch"
+     },
+     "propertyTypes": {
+      "at": "datetime",
+      "name": "string"
+     }
+    },
+    {
+     "id": "01a27675-2a1e-7563-ac18-be1afc129cf1",
+     "label": "Event",
+     "properties": {
+      "at": "2025-12-31T23:59:59.999Z",
+      "name": "review"
+     },
+     "propertyTypes": {
+      "at": "datetime",
+      "name": "string"
+     }
+    }
+   ],
+   "total": 3
+  },
+  "laterEvents": {
+   "kind": "records",
+   "records": [
+    {
+     "id": "01a27675-2a1e-7563-ac18-be067d4f0c74",
+     "label": "Event",
+     "properties": {
+      "at": "2024-05-01T10:15:00.123Z",
+      "name": "launch"
+     },
+     "propertyTypes": {
+      "at": "datetime",
+      "name": "string"
+     }
+    },
+    {
+     "id": "01a27675-2a1e-7563-ac18-be1afc129cf1",
+     "label": "Event",
+     "properties": {
+      "at": "2025-12-31T23:59:59.999Z",
+      "name": "review"
+     },
+     "propertyTypes": {
+      "at": "datetime",
+      "name": "string"
+     }
+    }
+   ],
+   "total": 2
+  },
+  "launchEvent": {
+   "kind": "records",
+   "records": [
+    {
+     "id": "01a27675-2a1e-7563-ac18-be067d4f0c74",
+     "label": "Event",
+     "properties": {
+      "at": "2024-05-01T10:15:00.123Z",
+      "name": "launch"
+     },
+     "propertyTypes": {
+      "at": "datetime",
+      "name": "string"
+     }
+    }
+   ],
+   "total": 1
+  },
+  "nearest": {
+   "kind": "records",
+   "records": [
+    {
+     "id": "01a27675-2a18-73f3-99f4-8ee0f465ced2",
+     "label": "Doc",
+     "properties": {
+      "body": "the quick brown fox",
+      "rank": 1
+     },
+     "propertyTypes": {
+      "body": "string",
+      "rank": "number"
+     },
+     "score": 1.0
+    },
+    {
+     "id": "01a27675-2a18-73f3-99f4-8f0366f4188f",
+     "label": "Doc",
+     "properties": {
+      "body": "quick thinking wins",
+      "rank": 3
+     },
+     "propertyTypes": {
+      "body": "string",
+      "rank": "number"
+     },
+     "score": 0.983785092830658
+    }
+   ],
+   "total": 2,
+   "vectorSearch": {
+    "mode": "exact",
+    "pool": 3
+   }
+  },
+  "quick": {
+   "kind": "textHits",
+   "pending": 0,
+   "rows": [
+    {
+     "id": "01a27675-2a18-73f3-99f4-8f0366f4188f",
+     "score": 0.5077717900276184
+    },
+    {
+     "id": "01a27675-2a18-73f3-99f4-8ee0f465ced2",
+     "score": 0.4531509280204773
+    }
+   ],
+   "total": 2
+  },
+  "worksAt": {
+   "kind": "relationships",
+   "relationships": [
+    {
+     "id": "01a27675-2a1c-70b0-b90e-9c97b885ffbf",
+     "properties": {},
+     "propertyTypes": {},
+     "sourceId": "01a27675-2a17-7ca0-806c-8c7bbe7933d9",
+     "sourceLabel": "Employee",
+     "targetId": "01a27675-2a16-74e2-b317-54171851a587",
+     "targetLabel": "Company",
+     "type": "WORKS_AT"
+    },
+    {
+     "id": "01a27675-2a1c-70b0-b90e-9caa0210ca9f",
+     "properties": {},
+     "propertyTypes": {},
+     "sourceId": "01a27675-2a17-7ca0-806c-8c8d41c7d789",
+     "sourceLabel": "Employee",
+     "targetId": "01a27675-2a16-74e2-b317-54171851a587",
+     "targetLabel": "Company",
+     "type": "WORKS_AT"
+    },
+    {
+     "id": "01a27675-2a1c-70b0-b90e-9cba3703baa6",
+     "properties": {},
+     "propertyTypes": {},
+     "sourceId": "01a27675-2a17-7ca0-806c-8c9b8a900bb8",
+     "sourceLabel": "Employee",
+     "targetId": "01a27675-2a16-74e2-b317-542b3d933934",
+     "targetLabel": "Company",
+     "type": "WORKS_AT"
+    }
+   ],
+   "total": 3
+  }
+ }
+}
