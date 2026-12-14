@@ -5,13 +5,19 @@
 //! high-water mark long after peak allocations are freed. With the `jemalloc`
 //! feature (on by default), the server instead uses jemalloc with background
 //! purge threads and jemalloc's default dirty/muzzy decay: steady-state
-//! allocation stays fast, while idle pages are returned to the OS.
+//! allocation stays fast, while idle pages are returned to the OS. jemalloc
+//! does not build for the MSVC toolchain, so Windows builds always use the
+//! system allocator (the Windows heap) and report no allocator stats.
 //!
 //! This module also exposes allocator introspection for `/metrics` so the
 //! managed-budget gauges (`rushdb_budget_*`, which track reservation tokens,
 //! not bytes actually mapped) are complemented by real resident numbers.
 
-#[cfg(all(feature = "jemalloc", not(feature = "alloc-accounting")))]
+#[cfg(all(
+    feature = "jemalloc",
+    not(target_env = "msvc"),
+    not(feature = "alloc-accounting")
+))]
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
@@ -19,11 +25,11 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 /// cumulative allocated-bytes counter, so benchmarks can report allocation
 /// *churn* per record. `stats.allocated` is a live-bytes gauge, so its delta
 /// cannot measure churn. Off by default; release builds are unchanged.
-#[cfg(feature = "alloc-accounting")]
+#[cfg(all(feature = "alloc-accounting", not(target_env = "msvc")))]
 #[global_allocator]
 static GLOBAL: accounting::Counting = accounting::Counting;
 
-#[cfg(feature = "alloc-accounting")]
+#[cfg(all(feature = "alloc-accounting", not(target_env = "msvc")))]
 mod accounting {
     use std::alloc::{GlobalAlloc, Layout};
     use std::cell::Cell;
@@ -97,11 +103,11 @@ mod accounting {
 /// with `alloc-accounting`; `None` otherwise.
 #[must_use]
 pub fn bytes_allocated_total() -> Option<u64> {
-    #[cfg(feature = "alloc-accounting")]
+    #[cfg(all(feature = "alloc-accounting", not(target_env = "msvc")))]
     {
         Some(accounting::total())
     }
-    #[cfg(not(feature = "alloc-accounting"))]
+    #[cfg(not(all(feature = "alloc-accounting", not(target_env = "msvc"))))]
     {
         None
     }
@@ -110,7 +116,7 @@ pub fn bytes_allocated_total() -> Option<u64> {
 /// Which allocator backs this build. Reported via metrics and startup logs.
 #[must_use]
 pub fn name() -> &'static str {
-    if cfg!(feature = "jemalloc") {
+    if cfg!(all(feature = "jemalloc", not(target_env = "msvc"))) {
         "jemalloc"
     } else {
         "system"
@@ -121,7 +127,7 @@ pub fn name() -> &'static str {
 /// threads spawn. Never panics: mallctl failures are logged and the server
 /// keeps running with allocator defaults.
 pub fn configure() {
-    #[cfg(feature = "jemalloc")]
+    #[cfg(all(feature = "jemalloc", not(target_env = "msvc")))]
     {
         // Background purge threads return decayed pages to the OS off the
         // request path. Decay itself stays at jemalloc's default (10 s): the
@@ -153,7 +159,7 @@ pub struct AllocatorStats {
 /// (no introspection API) or if the epoch cannot advance.
 #[must_use]
 pub fn stats() -> Option<AllocatorStats> {
-    #[cfg(feature = "jemalloc")]
+    #[cfg(all(feature = "jemalloc", not(target_env = "msvc")))]
     {
         if tikv_jemalloc_ctl::epoch::advance().is_err() {
             return None;
@@ -167,7 +173,7 @@ pub fn stats() -> Option<AllocatorStats> {
             retained: read(tikv_jemalloc_ctl::stats::retained::read()),
         })
     }
-    #[cfg(not(feature = "jemalloc"))]
+    #[cfg(not(all(feature = "jemalloc", not(target_env = "msvc"))))]
     {
         None
     }
@@ -179,7 +185,7 @@ mod tests {
     fn name_matches_feature_flag() {
         assert_eq!(
             super::name(),
-            if cfg!(feature = "jemalloc") {
+            if cfg!(all(feature = "jemalloc", not(target_env = "msvc"))) {
                 "jemalloc"
             } else {
                 "system"

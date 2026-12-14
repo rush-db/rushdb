@@ -219,16 +219,10 @@ fn write_manifest(path: &Path, value: &LayoutManifest) -> Result<(), String> {
         file.sync_all().map_err(|error| error.to_string())?;
     }
     std::fs::rename(&temporary, &manifest).map_err(|error| error.to_string())?;
-    sync_parent_directory(&manifest)
-}
-
-fn sync_parent_directory(path: &Path) -> Result<(), String> {
-    let parent = path
+    let parent = manifest
         .parent()
         .ok_or_else(|| "layout manifest has no parent directory".to_string())?;
-    let file = std::fs::File::open(parent)
-        .map_err(|error| format!("open layout parent for fsync: {error}"))?;
-    file.sync_all()
+    crate::platform_fs::sync_dir(parent)
         .map_err(|error| format!("fsync layout parent directory: {error}"))
 }
 

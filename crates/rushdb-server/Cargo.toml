@@ -23,14 +23,13 @@ default = ["jemalloc"]
 # jemalloc global allocator with background purge threads: idle heap pages
 # decay back to the OS instead of being retained in per-thread arenas.
 # Disable (`--no-default-features`) to fall back to the system allocator.
+# Ignored on Windows (MSVC), where jemalloc does not build.
 jemalloc = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-ctl"]
 # Benchmark builds: count cumulative allocated bytes (churn per record).
 alloc-accounting = ["jemalloc"]
 
 [dependencies]
 roaring = { workspace = true }
-tikv-jemallocator = { version = "0.6", optional = true, features = ["background_threads", "stats"] }
-tikv-jemalloc-ctl = { version = "0.6", optional = true, features = ["stats"] }
 rushdb-types = { workspace = true }
 rushdb-storage = { workspace = true }
 rushdb-lmpg = { workspace = true }
@@ -81,6 +80,13 @@ chrono = { workspace = true }
 libc = "0.2"
 tempfile = { workspace = true }
 
+[target.'cfg(not(target_env = "msvc"))'.dependencies]
+tikv-jemallocator = { version = "0.6", optional = true, features = ["background_threads", "stats"] }
+tikv-jemalloc-ctl = { version = "0.6", optional = true, features = ["stats"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+
 [dev-dependencies]
 rushdb-storage = { workspace = true, features = ["test-support"] }
 rushdb-lmpg = { workspace = true, features = ["test-support"] }
@@ -102,3 +108,7 @@ workspace = true
 pkg-url = "{ repo }/releases/download/v{ version }/rushdb-{ target }.tar.gz"
 bin-dir = "{ bin }{ binary-ext }"
 pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-url = "{ repo }/releases/download/v{ version }/rushdb-{ target }.zip"
+pkg-fmt = "zip"

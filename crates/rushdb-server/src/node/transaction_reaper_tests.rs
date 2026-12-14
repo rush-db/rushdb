@@ -1,4 +1,4 @@
-use super::metrics::free_percent;
+use super::metrics::{disk_free_percent, free_percent};
 use super::*;
 
 #[test]
@@ -254,6 +254,12 @@ fn disk_free_guard_percentage_decision() {
     let node = Node::bootstrap(&mut crate::ServerConfig::default()).unwrap();
     assert!(node.disk_space_ok());
     drop(node);
+}
+
+#[test]
+fn disk_free_percent_reads_the_filesystem_on_unix_and_windows() {
+    let free = disk_free_percent(&std::env::temp_dir());
+    assert!(matches!(free, Some(0..=100)), "{free:?}");
 }
 
 #[test]

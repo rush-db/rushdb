@@ -276,10 +276,7 @@ fn remove_if_exists(path: &Path) -> Result<(), String> {
 /// Make a rename in `path`'s directory durable.
 fn sync_parent(path: &Path) -> Result<(), String> {
     match path.parent() {
-        #[cfg(unix)]
-        Some(dir) => std::fs::File::open(dir)
-            .and_then(|dir| dir.sync_all())
-            .map_err(|e| e.to_string()),
-        _ => Ok(()),
+        Some(dir) => crate::platform_fs::sync_dir(dir).map_err(|e| e.to_string()),
+        None => Ok(()),
     }
 }

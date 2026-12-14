@@ -36,7 +36,7 @@ printf '{"build":%s,"capabilities":%s,"queryLanguages":%s}\n' "$build" "$capabil
 
 # Keep the documentation artifact shape stable: these fields are consumed by
 # release tooling and the 3.x capability/transport matrix.
-python3 - "$OUT" <<'PY'
+"${PYTHON:-python3}" - "$OUT" <<'PY'
 import json, sys
 payload = json.load(open(sys.argv[1]))
 for name in ('build', 'capabilities', 'queryLanguages'):
