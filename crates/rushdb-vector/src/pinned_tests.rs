@@ -919,7 +919,7 @@ fn clear_intent_checks_version_and_alias_identity_before_publication() {
         let before = engine.store.committed_version();
         assert!(command(
             engine,
-            rushdb_types::command::COMMAND_VERSION + 1,
+            rushdb_types::command::NEWEST_COMMAND_VERSION + 1,
             vec![Mutation::ClearEmbeddingSpace {
                 alias: "checked".into(),
                 space_id: space.space_id
@@ -964,7 +964,7 @@ fn old_commands_reject_atomically_and_current_clear_survives_reopen() {
     )));
     // Any other format: none, the pre-release development format (7), and
     // a future one.
-    for version in [0, 7, rushdb_types::command::COMMAND_VERSION + 1] {
+    for version in [0, 7, rushdb_types::command::NEWEST_COMMAND_VERSION + 1] {
         assert!(command(
             &engine,
             version,
