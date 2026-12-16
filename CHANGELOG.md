@@ -4,6 +4,128 @@ This project follows [Semantic Versioning](https://semver.org/). Release notes
 describe observable engine and protocol changes; migration instructions belong
 in [`docs/manual/operations/upgrading-from-2x.md`](docs/manual/operations/upgrading-from-2x.md).
 
+## 3.0.21 — 2026-12-16
+
+A patch release: full-text queries gain prefix, wildcard, fuzzy and
+regular-expression terms; a text index can include columns, so SQL counts,
+groupings and top-k over a text search are answered from the index; text
+index builds over large backlogs are faster. Declaring a text index with
+included columns writes a command earlier releases do not read: in a
+replicated deployment, upgrade every follower first.
+
+### Added
+
+- **Prefix, wildcard, fuzzy and regular-expression text queries.** The
+  operator syntax (`syntax: "query"`, SQL `text_search`, Cypher and GQL
+  `text_match`/`text_score`, Mongo `$text`) now answers `conn*` (prefix),
+  `*tion`, `*nnec*` and `con*ion` (wildcards), `connection~1` and
+  `connection~2` (Levenshtein distance) and `/c.che/` (a regular expression
+  over whole terms). Each walks the term dictionary with an automaton; a
+  pattern starting with `*` reads every term of the index. Their hits score
+  a constant 1. See *Full-text search → Term patterns* in the manual.
+- **Included columns on text indexes.** A text index can keep up to 16
+  other properties of each record next to its document (SQL `CREATE INDEX
+  … USING TEXT INCLUDE (service, ts)`, `"include": [...]` in the protocol
+  and Mongo `createIndex`). Each must hold one type of single value on the
+  label's records; the values follow every write and delete of the record,
+  and `describe.indexes` lists them. Declaring such an index writes a
+  command of format 4, which earlier releases do not read, so in a
+  replicated deployment the leader refuses it until every registered
+  follower reports 3.0.21 or later (the error names the others). It sees
+  only followers holding a replication claim: upgrade every follower first,
+  including stopped and new ones. A store where one was declared cannot be moved back
+  to an earlier release. Text indexes without included columns are
+  unchanged.
+- **SQL text queries answered by the index.** A `text_search` joined to its
+  label whose filters, `count(*)`, `GROUP BY` (including `date_trunc` of a
+  datetime) or `ORDER BY … LIMIT k` use included columns only is answered
+  from the index's columns without reading every hit's record (only the `k`
+  rows of a top-k are read). The index answers only when it holds exactly
+  the statement's snapshot; otherwise the records are read as before, with
+  the same result. `EXPLAIN` shows `TextAnswerExec`.
+- **Followers report the command format they read.** Each WAL poll carries
+  it, and the leader keeps it with the follower's retention claim. Every
+  other commit is still written in the format 3.0.20 reads, so a 3.0.20
+  follower keeps following a 3.0.21 leader.
+- **Count-only text leg in hybrid search.** `prefetchLimit: 0` on a hybrid
+  query's text leg ranks nothing and returns only `textSearch.matches`,
+  counted without scoring a hit (and, without a predicate, without reading
+  any record). It is the cheapest way to count a text query's matches; the
+  vector leg still takes 1 to 10,000.
+
+### Changed
+
+- **Behaviour change: text queries the index cannot answer are refused.**
+  Under the operator syntax, these now fail with `invalid_request` instead
+  of being answered: a `field:` prefix, including the index's internal
+  `text:` field; term ranges such as `[conn TO cono}`; `IN [...]` sets; a
+  fuzzy distance above 2 (`connection~3`); and a
+  pattern on anything but one word (`con-n*`). If you used the undocumented
+  `text:[conn TO cono}` range to get prefix matches, write `conn*`
+  instead: it matches the same terms.
+
+- **Faster SQL text search joins.** `text_search(...)` joined to a label on
+  `__id` fetches the hits' records directly, and a filter on the label that
+  an index answers drops the hits it excludes before any record is read.
+- **Faster top-k without the record id.** `ORDER BY ... LIMIT k` over one
+  label reads its sort and filter columns for every match and its other
+  columns only for the rows returned, also when `__id` is not selected.
+- **`ORDER BY col LIMIT k` reads an ordered page.** Over one label, when
+  every condition of the filter can be planned on the label's indexes and
+  one of them is on `col`, the top-k reads the records in `col` order from
+  its ordered index and stops at `k` when that reads fewer records than
+  the matches, instead of reading every match. `SELECT ... WHERE service =
+  'cart' AND ts BETWEEN a AND b ORDER BY ts DESC LIMIT 100` reads about 100
+  records instead of the whole window.
+- **Cheaper text match counts.** Counting every match of a text query no
+  longer scores the matches.
+- **Top-k text search without a filter prunes blocks (block-WAND).** A
+  text search with no predicate (`query.text`, SQL `text_search`, a hybrid
+  text leg without a predicate) now skips the blocks of documents that cannot
+  reach its top `k`, so a disjunction of frequent terms reads far fewer
+  postings. Pruning sums a document's term scores in a varying order, which
+  can move a score in its last bits; the pruned search only chooses the hits,
+  which are then scored again in index order. Results, scores and tie order
+  do not change: equal scores still go to the lowest records at the cut, and
+  a search with a predicate and one without return the same scores.
+- **Ties in a top-k answered by a text index.** An `ORDER BY … LIMIT k`
+  over a text join that the index answers from an included column may
+  return different rows among those tied at the `k`-th value than reading
+  the records would; SQL leaves that choice open, and the rows are still in
+  order.
+- **Faster text index builds over large backlogs.** When a text index has
+  20,000 or more records waiting (an index declared over loaded records, a
+  bulk load), the applier now takes them 20,000 a step through one writer
+  with a 128 MiB indexing heap, charged to the managed memory budget, and
+  waits for segment merges once, when the backlog is applied, instead of
+  committing and settling every 512 records. One such build runs at a time
+  per server; others, and smaller backlogs, apply as before. A crash still
+  replays at most one step.
+
+### Fixed
+
+- **`term*` and `term~N` no longer match the wrong terms silently.** `conn*`
+  searched the term `conn`, and `connection~1` the phrase `connection 1`,
+  so both usually returned nothing (#491). They now match by prefix and by
+  edit distance.
+- **`a AND NOT b` returns the records with `a` and without `b`.** It matched
+  nothing; it now returns the same records, with the same scores, as
+  `+a -b` (#492). A query made only of exclusions (`NOT b`) matches every
+  other indexed record instead of none.
+- **`statement_timeout` in the pgwire `options` startup parameter applies.**
+  libpq's `options` (psql's `PGOPTIONS`), such as
+  `-c statement_timeout=1000`, was ignored; its `-c name=value` and
+  `--name=value` settings now apply to the session (#493). Any other option
+  there is skipped, and the connection goes ahead as before; the server log
+  names the skipped flags and counts other words, never printing a value.
+- **A `LIMIT` above a lookup join is kept.** Without an `ORDER BY`, a limit
+  directly above a join that fetches records by id was dropped and every
+  match came back (#490).
+- **`text_search` stops at the statement's deadline.** The call checks the
+  request deadline around the search and while it reads its hits, which it
+  now does a batch at a time during execution instead of all at once while
+  the statement is planned (#493).
+
 ## 3.0.20 — 2026-12-15
 
 A patch release: a native Windows build, `rushdb.exe`, ships with every

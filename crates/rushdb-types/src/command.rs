@@ -18,7 +18,18 @@ use crate::occurrence::{EmbeddingBinding, EmbeddingSpaceInfo, OccurrenceRow};
 /// 3 adds the label schema mutations of 3.0.17: [`Mutation::RetargetIndex`]
 /// (a property rename carries its indexes along) and
 /// [`Mutation::DeclareRequired`] / [`Mutation::DropRequired`].
+///
+/// From 4 on, a batch is stamped with the oldest format that holds every
+/// one of its mutations ([`CommitBatch::stamp`]), not the newest this build
+/// reads: a node of an earlier release keeps reading every batch that uses
+/// none of the newer mutations, so a cluster can be upgraded one node at a
+/// time and a store moved back as long as it never wrote one.
+/// [`COMMAND_VERSION`] stays the format of a batch of older mutations.
 pub const COMMAND_VERSION: u32 = 3;
+
+/// The newest command format this build reads and writes: 4 adds
+/// [`Mutation::DefineIndexIncluding`] (a text index with included columns).
+pub const NEWEST_COMMAND_VERSION: u32 = 4;
 
 /// Oldest command format the expander still accepts: logs written before
 /// [`COMMAND_VERSION`] replay unchanged.
@@ -27,7 +38,7 @@ pub const OLDEST_COMMAND_VERSION: u32 = 1;
 /// Whether the expander accepts a batch written in command format `version`.
 #[must_use]
 pub fn command_version_supported(version: u32) -> bool {
-    (OLDEST_COMMAND_VERSION..=COMMAND_VERSION).contains(&version)
+    (OLDEST_COMMAND_VERSION..=NEWEST_COMMAND_VERSION).contains(&version)
 }
 
 /// Deterministic mutation set applied atomically by the replicated state
@@ -450,6 +461,21 @@ pub enum Mutation {
         /// Normalized property name.
         property: String,
     },
+    /// (Command format 4.) [`Mutation::DefineIndex`] of a text index that
+    /// keeps `include` next to its documents. A text index without included
+    /// columns is still declared with [`Mutation::DefineIndex`].
+    DefineIndexIncluding {
+        /// Tenant-unique name.
+        name: String,
+        /// Record label.
+        label: String,
+        /// Property name (normalized at expansion).
+        property: String,
+        /// Index kind (a text index).
+        kind: crate::index::IndexKind,
+        /// The included columns, each with its type.
+        include: Vec<crate::index::IncludedColumn>,
+    },
 }
 
 impl Mutation {
@@ -463,7 +489,30 @@ impl Mutation {
     }
 }
 
+impl Mutation {
+    /// The oldest command format that holds this mutation.
+    #[must_use]
+    pub fn command_version(&self) -> u32 {
+        match self {
+            Self::DefineIndexIncluding { .. } => 4,
+            _ => COMMAND_VERSION,
+        }
+    }
+}
+
 impl CommitBatch {
+    /// Stamp the batch with the oldest command format that holds every one
+    /// of its mutations (never older than the format it already carries).
+    pub fn stamp(&mut self) {
+        let needed = self
+            .mutations
+            .iter()
+            .map(Mutation::command_version)
+            .max()
+            .unwrap_or(COMMAND_VERSION);
+        self.command_version = self.command_version.max(needed);
+    }
+
     /// Whether this is a batch of store metadata: at least one mutation,
     /// and every one of them [`Mutation::is_store_metadata`].
     #[must_use]

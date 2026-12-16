@@ -748,6 +748,45 @@ async fn session_functions_combine_with_other_expressions() {
 }
 
 #[tokio::test]
+async fn the_options_startup_parameter_sets_session_settings() {
+    // libpq's `options` (psql's PGOPTIONS) carries `-c name=value` pairs.
+    let port = start(false, None);
+    let session = |options: &'static str| async move {
+        let mut config = Config::new();
+        config
+            .host("127.0.0.1")
+            .port(port)
+            .user("rushdb")
+            .dbname("rushdb")
+            .password("pgwire-token")
+            .options(options);
+        let (client, connection) = config.connect(NoTls).await?;
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        Ok::<_, tokio_postgres::Error>(client)
+    };
+    let client = session("-c statement_timeout=1500 --work-mem=64MB")
+        .await
+        .unwrap();
+    let shown = client.query("SHOW statement_timeout", &[]).await.unwrap();
+    assert_eq!(shown[0].get::<_, String>(0), "1500");
+    let shown = client.query("SHOW work_mem", &[]).await.unwrap();
+    assert_eq!(shown[0].get::<_, String>(0), "64MB");
+    // The value bounds the session's statements: a malformed one fails each.
+    let client = session("-c statement_timeout=soon").await.unwrap();
+    let error = client.query("SELECT 1", &[]).await.unwrap_err();
+    assert!(db_code(&error).starts_with("22023"), "{}", db_code(&error));
+    // Other options (a hosted service's `endpoint=…`, a server flag) are
+    // skipped: the connection goes ahead with the settings around them.
+    let client = session("endpoint=ep-123 -f s -c statement_timeout=2500")
+        .await
+        .unwrap();
+    let shown = client.query("SHOW statement_timeout", &[]).await.unwrap();
+    assert_eq!(shown[0].get::<_, String>(0), "2500");
+}
+
+#[tokio::test]
 async fn client_parameters_are_accepted_and_shown() {
     // PGW-1: Metabase (JDBC) sends `SET application_name` on every
     // connection; refusing it refused the connection.

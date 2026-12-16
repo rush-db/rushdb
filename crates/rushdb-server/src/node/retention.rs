@@ -44,6 +44,24 @@ impl Node {
         acknowledged
     }
 
+    /// Record the newest command format replica `consumer` reported on its
+    /// poll (kept with its lease).
+    pub(crate) fn report_replica_command_format(&self, consumer: &str, format: Option<u32>) {
+        self.retention_consumers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .report_command_format(consumer, format);
+    }
+
+    /// The registered replicas that read no command format as new as
+    /// `format`: a commit of that format would stop them.
+    pub(crate) fn replicas_below_command_format(&self, format: u32) -> Vec<String> {
+        self.retention_consumers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .below_command_format(crate::replication::REPLICA_CONSUMER_PREFIX, format)
+    }
+
     /// Whether retention passed `consumer` and it has not resynced.
     ///
     /// A poisoned retention registry lock is recovered, not propagated.

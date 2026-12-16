@@ -28,6 +28,7 @@ futures = { workspace = true }
 async-trait = { workspace = true }
 blake3 = { workspace = true }
 uuid = { workspace = true }
+roaring = { workspace = true }
 tokio = { version = "1", features = ["rt"] }
 
 [dev-dependencies]

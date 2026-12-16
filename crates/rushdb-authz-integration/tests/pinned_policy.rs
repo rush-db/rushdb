@@ -12,7 +12,10 @@ use rushdb_query::SearchRequest;
 use rushdb_storage::Store;
 use rushdb_tx::{TxCoordinator, TxOutcome};
 use rushdb_types::{
-    command::{CommitBatch, IsolationMode, Mutation, COMMAND_VERSION, OLDEST_COMMAND_VERSION},
+    command::{
+        CommitBatch, IsolationMode, Mutation, COMMAND_VERSION, NEWEST_COMMAND_VERSION,
+        OLDEST_COMMAND_VERSION,
+    },
     ids::TenantId,
     keys::*,
 };
@@ -271,7 +274,7 @@ fn unsupported_global_policy_metadata_fails_closed_for_every_tenant() {
 fn new_policy_intent_rejects_old_versions_without_publishing() {
     on_backends(|store, tenant| {
         let lmpg = Lmpg::new(store.clone(), tenant);
-        for version in (0..OLDEST_COMMAND_VERSION).chain([COMMAND_VERSION + 1]) {
+        for version in (0..OLDEST_COMMAND_VERSION).chain([NEWEST_COMMAND_VERSION + 1]) {
             assert!(apply(
                 &store,
                 tenant,

@@ -1672,6 +1672,12 @@ pub struct IndexDefinition {
     /// Structural indexes only: vector dimensions (8..=4096).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dimensions: Option<u32>,
+    /// Text indexes only: properties of the label kept next to each
+    /// document (each held as one scalar type by the label's records), so
+    /// searches can filter, count, group and order by them without reading
+    /// the records.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include: Vec<String>,
 }
 
 impl IndexDefinition {
@@ -1902,8 +1908,9 @@ pub struct HybridTextLeg {
     /// This leg's share of a fused score (both legs set); default 1.
     #[serde(default = "default_leg_weight")]
     pub weight: f64,
-    /// Candidates this leg ranks before fusion (1..=10,000); default
-    /// `4 × (offset + limit)`.
+    /// Candidates this leg ranks before fusion (0..=10,000); default
+    /// `4 × (offset + limit)`. `0` ranks none and only counts the matches
+    /// (`TextSearchReport::matches`), unscored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefetch_limit: Option<u64>,
 }

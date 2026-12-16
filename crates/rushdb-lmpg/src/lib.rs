@@ -1078,6 +1078,7 @@ fn sort_rank(m: &Mutation) -> (u8, u64) {
         Mutation::RederiveLabel { .. } => (8, 10),
         Mutation::MarkSuspect { .. } => (8, 11),
         Mutation::DefineIndex { .. }
+        | Mutation::DefineIndexIncluding { .. }
         | Mutation::RebuildIndex { .. }
         | Mutation::IndexBackfill { .. }
         | Mutation::DropIndex { .. }

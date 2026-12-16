@@ -161,7 +161,30 @@ impl ProtocolExecutor<'_> {
                                         ))
                                     }
                                 };
-                                return self.create_declared_index(&name, label, property, kind);
+                                // `"include": ["a", "b"]` keeps those columns next
+                                // to a text index's documents.
+                                let include = match idx.get("include") {
+                                    None => Vec::new(),
+                                    Some(serde_json::Value::Array(columns)) => columns
+                                        .iter()
+                                        .map(|column| {
+                                            column.as_str().map(str::to_owned).ok_or_else(|| {
+                                                ProtocolError::new(
+                                                    ErrorCode::InvalidRequest,
+                                                    "createIndex `include` lists property names",
+                                                )
+                                            })
+                                        })
+                                        .collect::<Result<_, _>>()?,
+                                    Some(_) => {
+                                        return Err(ProtocolError::new(
+                                            ErrorCode::InvalidRequest,
+                                            "createIndex `include` lists property names",
+                                        ))
+                                    }
+                                };
+                                return self
+                                    .create_declared_index(&name, label, property, kind, include);
                             }
                             let similarity = idx
                                 .get("similarity")

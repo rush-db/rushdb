@@ -591,3 +591,65 @@ fn a_relationship_scan_stops_at_the_deadline() {
         execute_sql(&lmpg, "SELECT count(*) AS c FROM rushdb_edges.has_business").unwrap_err();
     assert!(matches!(error, SqlError::Cancelled), "{error:?}");
 }
+
+#[test]
+fn a_limit_above_a_lookup_join_caps_its_rows() {
+    let lmpg = yelp(4_000);
+    // No ORDER BY: the limit is pushed into the join itself (#490).
+    for sql in [
+        "SELECT r.review_id FROM business b \
+         JOIN rushdb_edges.has_business e ON e.__target_id = b.__id \
+         JOIN review r ON r.__id = e.__source_id \
+         WHERE b.is_open = 0 LIMIT 7",
+        "SELECT e.__source_id FROM business b \
+         JOIN rushdb_edges.has_business e ON e.__target_id = b.__id LIMIT 7",
+    ] {
+        let plan = plan(&lmpg, sql);
+        assert!(plan.contains("LookupJoinExec"), "{plan}");
+        assert_eq!(execute_sql(&lmpg, sql).unwrap().len(), 7, "{sql}\n{plan}");
+    }
+}
+
+#[test]
+fn a_top_k_without_the_record_id_still_reads_wide_columns_late() {
+    let lmpg = yelp(1_000);
+    for (filter, matches) in [
+        ("r.review_id >= 100", 900),
+        // An equality the scan answers beside a range it does not.
+        ("r.stars = 3 AND r.review_id BETWEEN 100 AND 899", 160),
+    ] {
+        let base = format!(
+            "SELECT r.stars, r.review_id FROM review r WHERE {filter} \
+             ORDER BY r.review_id DESC"
+        );
+        let all = execute_sql(&lmpg, &base).unwrap();
+        assert_eq!(all.len(), matches, "{base}");
+        for limit in [1, 7, 100] {
+            let limited = format!("{base} LIMIT {limit}");
+            let plan = plan(&lmpg, &limited);
+            assert!(
+                plan.contains("LookupJoinExec: key=__id, scan=label Review"),
+                "{plan}"
+            );
+            let rows = execute_sql(&lmpg, &limited).unwrap();
+            let expected: Vec<_> = all.iter().take(limit).cloned().collect();
+            assert_eq!(rows, expected, "{limited}");
+            // The hidden id is not part of the result.
+            assert!(rows.iter().all(|row| row.len() == 2), "{rows:?}");
+        }
+    }
+}
+
+#[test]
+fn a_filtered_join_ordered_by_id_is_not_narrowed_into_a_label_scan() {
+    let lmpg = yelp(1_000);
+    // The top-k keeps its lookup join: deferring `stars` would rescan the
+    // filtered label for the cut instead.
+    let sql = "SELECT r.stars FROM business b \
+               JOIN rushdb_edges.has_business e ON e.__target_id = b.__id \
+               JOIN review r ON r.__id = e.__source_id \
+               WHERE r.review_id >= 100 ORDER BY r.__id LIMIT 5";
+    let plan = plan(&lmpg, sql);
+    assert!(!plan.contains("__rushdb_late"), "{plan}");
+    assert_eq!(execute_sql(&lmpg, sql).unwrap().len(), 5);
+}

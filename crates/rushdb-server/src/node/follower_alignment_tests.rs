@@ -133,15 +133,18 @@ fn a_follower_running_its_background_jobs_keeps_the_leaders_log() {
     }
     let search = json!({"kind": "query", "query":
         {"kind": "text", "index": "docs", "query": "quick", "limit": 100}});
-    assert_eq!(execute(&leader, &search)["total"], json!(60));
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while execute(&follower, &search)["total"] != json!(60) {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the follower's text index is complete: {}",
-            execute(&follower, &search)
-        );
-        std::thread::sleep(Duration::from_millis(100));
+    // The index is eventual on both nodes: a write is searchable once the
+    // applier has run, so each node gets time to apply the last round.
+    for (name, node) in [("leader", &leader), ("follower", &follower)] {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while execute(node, &search)["total"] != json!(60) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the {name}'s text index is complete: {}",
+                execute(node, &search)
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 
     // Idle, with the follower polling: the leader commits (next to)

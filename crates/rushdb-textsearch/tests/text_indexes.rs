@@ -741,6 +741,88 @@ fn ties_at_the_kth_score_go_to_the_lowest_owners() {
 }
 
 #[test]
+fn a_bare_top_k_returns_what_the_filtered_one_does_ties_included() {
+    // Without candidates the top-k prunes blocks (block-WAND); with
+    // candidates admitting every owner it does not. Both must return the
+    // same owners in the same order with the same scores, ties at the cut
+    // going to the lowest owners, over a corpus where most documents tie.
+    let (lmpg, text) = setup();
+    let words = ["error", "failed", "order", "charge", "cache", "payment"];
+    let mut records = Vec::new();
+    for n in 0..3_000_u64 {
+        // Many documents repeat one of a few bodies exactly; the rest mix.
+        let body = if n % 3 == 0 {
+            "failed to charge card error".to_owned()
+        } else {
+            let pick = |k: u64| words[usize::try_from((n * k + n / 7) % 6).unwrap()];
+            format!("{} {} {} log {}", pick(1), pick(5), pick(11), n % 17)
+        };
+        records.push((article(&lmpg, "log", &body), body));
+    }
+    define(
+        &lmpg,
+        "articles",
+        "Article",
+        "body",
+        TextConsistency::Immediate,
+    );
+    // Rewriting the lowest owners re-adds their documents at the end of the
+    // index, so index order no longer follows owner order.
+    for (record, body) in &records[..300] {
+        for body in ["changed", body.as_str()] {
+            lmpg.update_fields(
+                *record,
+                vec![("body".into(), FieldChange::Set(json!(body)))],
+            )
+            .unwrap();
+        }
+    }
+    let owners: Vec<u64> = records.iter().map(|(record, _)| record.ordinal).collect();
+    let all: Arc<roaring::RoaringTreemap> = Arc::new(owners.iter().copied().collect());
+    let view = lmpg.store.read_view().unwrap();
+    let run = |query: &str, top_k: usize, candidates: Option<Arc<roaring::RoaringTreemap>>| {
+        text.search(
+            lmpg.tenant,
+            &view,
+            rushdb_textsearch::TextQuery {
+                index: "articles",
+                query,
+                opts: LexicalOptions {
+                    syntax: rushdb_textsearch::TextSyntax::Query,
+                    ..LexicalOptions::default()
+                },
+                top_k,
+                count: true,
+            },
+            candidates,
+        )
+        .unwrap()
+    };
+    for query in [
+        "error",
+        "error OR failed",
+        "failed charge card",
+        "error OR failed OR charge OR cache OR payment",
+        "+failed order",
+        "failed AND charge",
+        "\"charge card\" OR cache",
+    ] {
+        for top_k in [1, 3, 10, 100, 1_000] {
+            let bare = run(query, top_k, None);
+            let filtered = run(query, top_k, Some(Arc::clone(&all)));
+            let pairs = |hits: &rushdb_textsearch::TextHits| {
+                hits.hits
+                    .iter()
+                    .map(|hit| (hit.owner_ord, hit.score.to_bits()))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(pairs(&bare), pairs(&filtered), "{query} top {top_k}");
+            assert_eq!(bare.matches, filtered.matches, "{query} top {top_k}");
+        }
+    }
+}
+
+#[test]
 fn index_for_names_the_ready_index_of_a_label_and_property() {
     let (lmpg, _text) = setup();
     article(&lmpg, "Graph", "body");
@@ -916,6 +998,206 @@ fn the_query_syntax_is_opt_in_and_reports_what_does_not_parse() {
     assert!(search(&lmpg, &text, "articles", "title:(").0.is_empty());
 }
 
+/// The owners matching `query` under the operator syntax, in owner order,
+/// or the error it fails with.
+fn matching(
+    lmpg: &Lmpg,
+    text: &TextIndexes,
+    query: &str,
+) -> Result<Vec<u64>, rushdb_textsearch::TextSearchError> {
+    let view = lmpg.store.read_view().unwrap();
+    let hits = text.search(
+        lmpg.tenant,
+        &view,
+        rushdb_textsearch::TextQuery {
+            index: "articles",
+            query,
+            opts: LexicalOptions {
+                syntax: rushdb_textsearch::TextSyntax::Query,
+                ..LexicalOptions::default()
+            },
+            top_k: rushdb_textsearch::ALL_HITS,
+            count: true,
+        },
+        None,
+    )?;
+    let mut owners: Vec<u64> = hits.hits.iter().map(|hit| hit.owner_ord).collect();
+    assert_eq!(hits.matches, Some(owners.len() as u64), "{query}");
+    owners.sort_unstable();
+    Ok(owners)
+}
+
+#[test]
+fn prefix_wildcard_fuzzy_and_regex_terms_match_the_term_dictionary() {
+    let (lmpg, text) = setup();
+    let docs = [
+        "Connection refused by cache",
+        "connect timeout in conversion",
+        "connections pooled and cached",
+        "collection of errors",
+        "conection lost",
+        "error in cache layer",
+        "error in parser",
+    ]
+    .map(|body| article(&lmpg, "log", body).ordinal);
+    let [connection, connect, connections, collection, misspelled, cache_error, parser_error] =
+        docs;
+    define(
+        &lmpg,
+        "articles",
+        "Article",
+        "body",
+        TextConsistency::Immediate,
+    );
+    let expect = |query: &str, mut owners: Vec<u64>| {
+        owners.sort_unstable();
+        assert_eq!(matching(&lmpg, &text, query).unwrap(), owners, "{query}");
+    };
+    // Prefix: every term starting with the stem, case-insensitive.
+    expect("conn*", vec![connection, connect, connections]);
+    expect("CONN*", vec![connection, connect, connections]);
+    expect("\"conn\"*", vec![connection, connect, connections]);
+    // Suffix, infix and inner wildcards.
+    expect("*tion", vec![connection, collection, misspelled]);
+    expect("*nnec*", vec![connection, connect, connections]);
+    expect("con*ion", vec![connection, connect, misspelled]);
+    // Levenshtein distance 1 and 2 (a transposition counts 2).
+    expect("connection~1", vec![connection, connections, misspelled]);
+    expect(
+        "connection~2",
+        vec![connection, connections, collection, misspelled],
+    );
+    expect("connection~0", vec![connection]);
+    // A regular expression matches whole terms.
+    expect("/c.che/", vec![connection, cache_error]);
+    expect("/cach.*/", vec![connection, connections, cache_error]);
+    // A phrase whose last term is a prefix.
+    expect("\"refused by ca\"*", vec![connection]);
+    // They combine with the other operators.
+    expect("conn* AND cache*", vec![connection, connections]);
+    expect("conn* -/connect/", vec![connection, connections]);
+    expect("+error* -cache", vec![collection, parser_error]);
+    // Forms that would match nothing, or something else, are refused.
+    for query in [
+        "connection~3",
+        "conn*~1",
+        "con-n*",
+        "**",
+        "/c(che/",
+        "/^cache/",
+        "body:/c.che/",
+        "body:conn*",
+        "[conn TO cono}",
+        "text:[conn TO cono}",
+        "IN [conn]",
+    ] {
+        assert!(
+            matches!(
+                matching(&lmpg, &text, query),
+                Err(rushdb_textsearch::TextSearchError::InvalidQuery(_))
+            ),
+            "{query}"
+        );
+    }
+    // An escaped `*` is text, as before: the analyzer drops it.
+    expect("connect\\*", vec![connect]);
+}
+
+#[test]
+fn a_tilde_that_is_not_word_and_digit_is_text() {
+    let (lmpg, text) = setup();
+    let foo = article(&lmpg, "log", "foo bar").ordinal;
+    let user = article(&lmpg, "log", "user home").ordinal;
+    let bob = article(&lmpg, "log", "see example com bob").ordinal;
+    let range = article(&lmpg, "log", "5 10 widgets").ordinal;
+    let pair = article(&lmpg, "log", "a b").ordinal;
+    article(&lmpg, "log", "fob");
+    define(
+        &lmpg,
+        "articles",
+        "Article",
+        "body",
+        TextConsistency::Immediate,
+    );
+    // As in 3.0.20: the analyzer drops the `~`, splitting the word.
+    for (query, owners) in [
+        ("foo~", vec![foo]),
+        ("~user", vec![user]),
+        ("example.com/~bob", vec![bob]),
+        ("5~10", vec![range]),
+        ("a~b", vec![pair]),
+    ] {
+        assert_eq!(matching(&lmpg, &text, query).unwrap(), owners, "{query}");
+    }
+    // A word, `~` and one digit is fuzzy; a digit above 2 is refused.
+    assert_eq!(matching(&lmpg, &text, "foo~1").unwrap().len(), 2);
+    assert!(matches!(
+        matching(&lmpg, &text, "foo~3"),
+        Err(rushdb_textsearch::TextSearchError::InvalidQuery(_))
+    ));
+}
+
+#[test]
+fn negation_in_any_form_excludes_its_matches() {
+    let (lmpg, text) = setup();
+    let cache_error = article(&lmpg, "log", "error in cache layer").ordinal;
+    let parser_error = article(&lmpg, "log", "error in parser").ordinal;
+    let refused = article(&lmpg, "log", "connection refused by cache").ordinal;
+    let other = article(&lmpg, "log", "all good").ordinal;
+    define(
+        &lmpg,
+        "articles",
+        "Article",
+        "body",
+        TextConsistency::Immediate,
+    );
+    let owners = |query: &str| matching(&lmpg, &text, query).unwrap();
+    assert_eq!(owners("error AND NOT cache"), vec![parser_error]);
+    assert_eq!(owners("error AND NOT cache"), owners("+error -cache"));
+    assert_eq!(owners("error AND (NOT cache)"), vec![parser_error]);
+    assert_eq!(
+        owners("(error OR refused) AND NOT parser"),
+        vec![cache_error, refused]
+    );
+    assert_eq!(
+        owners("cache AND NOT (error OR connection)"),
+        Vec::<u64>::new()
+    );
+    // A query of negations alone matches every other document.
+    assert_eq!(owners("NOT cache"), vec![parser_error, other]);
+    assert_eq!(owners("-cache -error"), vec![other]);
+    assert_eq!(
+        owners("error OR NOT cache"),
+        vec![cache_error, parser_error, other]
+    );
+    assert_eq!(owners("NOT NOT cache"), vec![cache_error, refused]);
+    // `+a -b` and `a AND NOT b` score alike.
+    let view = lmpg.store.read_view().unwrap();
+    let scores = |query: &str| {
+        text.search(
+            lmpg.tenant,
+            &view,
+            rushdb_textsearch::TextQuery {
+                index: "articles",
+                query,
+                opts: LexicalOptions {
+                    syntax: rushdb_textsearch::TextSyntax::Query,
+                    ..LexicalOptions::default()
+                },
+                top_k: 10,
+                count: false,
+            },
+            None,
+        )
+        .unwrap()
+        .hits
+        .iter()
+        .map(|hit| (hit.owner_ord, hit.score))
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(scores("error AND NOT cache"), scores("+error -cache"));
+}
+
 #[test]
 fn the_applier_merges_the_segments_its_batches_write() {
     let (lmpg, text) = setup();
@@ -929,7 +1211,10 @@ fn the_applier_merges_the_segments_its_batches_write() {
         .unwrap()
         > 0
     {}
-    let segments = text.segments(lmpg.tenant, id).unwrap();
+    let def = rushdb_lmpg::index::by_id(&lmpg.store.read_view().unwrap(), lmpg.tenant, id)
+        .unwrap()
+        .unwrap();
+    let segments = text.segments(lmpg.tenant, &def).unwrap();
     assert!(segments <= 4, "{segments} segments after ten batches");
     assert_eq!(search(&lmpg, &text, "articles", "graph").1, 0);
 }
@@ -975,4 +1260,177 @@ fn dropping_a_text_index_while_it_applies() {
     // An applier still holding the old catalog finds nothing to do.
     assert_eq!(text.apply(&lmpg, id, 50).unwrap(), 0);
     assert!(!files.exists(), "no applier recreates them");
+}
+
+#[test]
+fn an_index_with_included_columns_reopens_after_a_restart() {
+    let dir = rushdb_storage::TempPath::dir("text-include-restart");
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("rushdb.redb");
+    let first = {
+        let store = Arc::new(rushdb_lmpg::open_store(&db).unwrap());
+        let lmpg = Lmpg::new(Arc::clone(&store), TENANT);
+        let text = TextIndexes::new(store);
+        let first = article(&lmpg, "graph before restart", "x");
+        let def = lmpg
+            .define_text_index(
+                "articles",
+                "Article",
+                "title",
+                TextConsistency::Eventual,
+                &["body".to_owned()],
+            )
+            .unwrap();
+        while lmpg.index_step(def.id, 1_000).unwrap() != IndexStep::Finished {}
+        text.apply_tenant(&lmpg, std::time::Duration::from_secs(5))
+            .unwrap();
+        first
+    };
+    let store = Arc::new(rushdb_lmpg::open_store(&db).unwrap());
+    let lmpg = Lmpg::new(Arc::clone(&store), TENANT);
+    let text = TextIndexes::new(store);
+    // The definition (replayed from its commit) keeps its column, and the
+    // files open with the schema it implies.
+    let def = rushdb_lmpg::index::by_name(&lmpg.store.read_view().unwrap(), TENANT, "articles")
+        .unwrap()
+        .unwrap();
+    assert_eq!(def.include.len(), 1);
+    assert_eq!(def.include[0].property, "body");
+    assert_eq!(
+        search(&lmpg, &text, "articles", "graph").0,
+        vec![first.ordinal]
+    );
+    let second = article(&lmpg, "graph after restart", "y");
+    text.apply_tenant(&lmpg, std::time::Duration::from_secs(5))
+        .unwrap();
+    let mut found = search(&lmpg, &text, "articles", "graph").0;
+    found.sort_unstable();
+    assert_eq!(found, vec![first.ordinal, second.ordinal]);
+    drop(text);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A backlog of at least 20,000 owners (an index declared over loaded
+/// records) is applied 20,000 owners a step through one writer, whose
+/// merges are waited for once at the end, or before a pause (a base
+/// backup copies the files at rest); then the next large backlog bulks.
+#[test]
+fn a_large_backlog_applies_in_bulk_and_settles_its_segments() {
+    let dir = rushdb_storage::TempPath::dir("text-bulk");
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = Arc::new(rushdb_lmpg::open_store(&dir.join("rushdb.redb")).unwrap());
+    let lmpg = Lmpg::new(Arc::clone(&store), TENANT);
+    let text = TextIndexes::new(store);
+    for i in 0..25_000 {
+        article(
+            &lmpg,
+            &format!("title {}", i % 7),
+            &format!("bulk {}", i % 10),
+        );
+    }
+    let matches = |name: &str, query: &str| {
+        let view = lmpg.store.read_view().unwrap();
+        let hits = text
+            .search(
+                lmpg.tenant,
+                &view,
+                rushdb_textsearch::TextQuery {
+                    index: name,
+                    query,
+                    opts: LexicalOptions::default(),
+                    top_k: 10,
+                    count: true,
+                },
+                None,
+            )
+            .unwrap();
+        (hits.matches, hits.pending)
+    };
+    let step = |budget_ms| {
+        text.apply_tenant(&lmpg, std::time::Duration::from_millis(budget_ms))
+            .unwrap()
+    };
+    let bodies = define(
+        &lmpg,
+        "bodies",
+        "Article",
+        "body",
+        TextConsistency::Eventual,
+    );
+    let declared = rushdb_lmpg::index::by_id(&lmpg.store.read_view().unwrap(), TENANT, bodies)
+        .unwrap()
+        .unwrap();
+    // One step, 20,000 owners, the writer left open for the rest.
+    assert_eq!(step(0), 20_000);
+    assert_eq!(matches("bodies", "bulk"), (Some(20_000), 5_000));
+    // A pause finishes it: its merges run before the files are copied.
+    let segments = text.paused(|| text.segments(TENANT, &declared)).unwrap();
+    assert!(segments <= 4, "{segments} segments at rest");
+    while step(60_000) > 0 {}
+    assert_eq!(matches("bodies", "bulk"), (Some(25_000), 0));
+    assert_eq!(matches("bodies", "3"), (Some(2_500), 0));
+    let segments = text.segments(TENANT, &declared).unwrap();
+    assert!(segments <= 4, "{segments} segments once applied");
+    // Its writer is gone: the next large backlog bulks too.
+    lmpg.drop_index("bodies").unwrap();
+    while lmpg.index_step(bodies, 1_000).unwrap() != IndexStep::Finished {}
+    text.remove(TENANT, bodies).unwrap();
+    define(
+        &lmpg,
+        "titles",
+        "Article",
+        "title",
+        TextConsistency::Eventual,
+    );
+    assert_eq!(step(0), 20_000);
+    while step(60_000) > 0 {}
+    assert_eq!(matches("titles", "title"), (Some(25_000), 0));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A node that stops applying (a leader become a follower) finishes the
+/// bulk writer it left open: its heap returns to the managed budget and
+/// the next large backlog can bulk.
+#[test]
+fn finishing_the_bulk_writer_releases_its_heap() {
+    let dir = rushdb_storage::TempPath::dir("text-bulk-finish");
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = Arc::new(rushdb_lmpg::open_store(&dir.join("rushdb.redb")).unwrap());
+    let lmpg = Lmpg::new(Arc::clone(&store), TENANT);
+    let text = TextIndexes::new(Arc::clone(&store));
+    for i in 0..20_000 {
+        article(
+            &lmpg,
+            &format!("title {}", i % 7),
+            &format!("bulk {}", i % 10),
+        );
+    }
+    let bodies = define(
+        &lmpg,
+        "bodies",
+        "Article",
+        "body",
+        TextConsistency::Eventual,
+    );
+    let before = store.resource_budget().available();
+    // One step of 20,000 owners leaves the writer open for the rest.
+    assert_eq!(
+        text.apply_tenant(&lmpg, std::time::Duration::ZERO).unwrap(),
+        20_000
+    );
+    let open = store.resource_budget().available();
+    assert!(open < before, "the bulk writer holds its heap");
+    text.finish_bulks().unwrap();
+    assert!(
+        store.resource_budget().available() > open + (64 << 20),
+        "its heap is released"
+    );
+    // Nothing is left to finish.
+    text.finish_bulks().unwrap();
+    let declared = rushdb_lmpg::index::by_id(&lmpg.store.read_view().unwrap(), TENANT, bodies)
+        .unwrap()
+        .unwrap();
+    assert!(text.segments(TENANT, &declared).unwrap() <= 4);
+    drop(text);
+    std::fs::remove_dir_all(&dir).ok();
 }

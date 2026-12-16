@@ -121,6 +121,11 @@ pub struct ConsumerLease {
     pub floor: u64,
     /// When the consumer last acknowledged (unix milliseconds).
     pub acknowledged_at_ms: u64,
+    /// The newest command format a replica reported it reads; `None` for a
+    /// consumer that reports none (any other consumer, or a replica of a
+    /// release before 3.0.21, which reads format 3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_format: Option<u32>,
 }
 
 /// A bounded registry of retention consumers. Each consumer acknowledges the
@@ -185,8 +190,34 @@ impl RetentionConsumers {
             .or_insert(ConsumerLease {
                 floor,
                 acknowledged_at_ms: now_ms,
+                command_format: None,
             });
         Ok(())
+    }
+
+    /// Record the newest command format `consumer` reads (a replica's poll
+    /// reports it with each acknowledgement).
+    pub fn report_command_format(&mut self, consumer: &str, format: Option<u32>) {
+        if let Some(lease) = self.floors.get_mut(consumer) {
+            lease.command_format = format;
+        }
+    }
+
+    /// The registered consumers named `prefix…` that read no command format
+    /// as new as `format` (a consumer that reported none reads format 3).
+    #[must_use]
+    pub fn below_command_format(&self, prefix: &str, format: u32) -> Vec<String> {
+        self.floors
+            .iter()
+            .filter(|(name, lease)| {
+                name.starts_with(prefix)
+                    && lease
+                        .command_format
+                        .unwrap_or(rushdb_types::command::COMMAND_VERSION)
+                        < format
+            })
+            .map(|(name, _)| name.clone())
+            .collect()
     }
 
     /// Retention reclaimed everything below `floor`: refuse acknowledgements
@@ -375,6 +406,23 @@ pub fn over_rss_limit(resident: Option<u64>, limit: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_replica_that_reports_no_command_format_reads_format_three() {
+        let mut consumers = RetentionConsumers::with_lease(std::time::Duration::ZERO);
+        for name in ["replica-a", "replica-b", "backup"] {
+            consumers.acknowledge(name, 1, 1).unwrap();
+        }
+        consumers.report_command_format("replica-b", Some(4));
+        assert_eq!(consumers.below_command_format("replica-", 4), ["replica-a"]);
+        // A lease persisted before formats were reported reads back as none.
+        let persisted: std::collections::BTreeMap<String, ConsumerLease> =
+            serde_json::from_str(r#"{"replica-c": {"floor": 3, "acknowledgedAtMs": 9}}"#).unwrap();
+        consumers.replace(persisted);
+        assert_eq!(consumers.below_command_format("replica-", 4), ["replica-c"]);
+        let snapshot = consumers.snapshot();
+        assert_eq!(snapshot["replica-c"].command_format, None);
+    }
 
     #[test]
     fn retention_policy_parses_commits_and_extremes() {

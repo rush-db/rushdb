@@ -285,6 +285,7 @@ fn value_facets_on_an_indexed_property_are_read_from_the_index() {
                         kind: "ordered".into(),
                         consistency: None,
                         dimensions: None,
+                        include: Vec::new(),
                     },
                 },
             },

@@ -202,6 +202,24 @@ ORDER BY t.score DESC;
 
 See [Full-text search](../indexes-and-search/full-text-search.md#from-statement-languages).
 
+Joined to the index's label on `__id`, the hits' records are fetched
+directly, and a filter on the label that an index answers drops the hits it
+excludes first. When the text index [includes](../indexes-and-search/full-text-search.md#included-columns)
+the label columns a statement counts, groups, filters or orders by, the index
+answers it without reading the records:
+
+```sql
+CREATE INDEX log_body ON Log(body) USING TEXT INCLUDE (service, severity, ts);
+
+SELECT l.severity, count(*) AS n
+FROM text_search('log_body', 'error', 1000000000) AS t
+JOIN log l ON l.__id = t.id
+WHERE l.service = 'checkout' AND l.ts >= '2025-09-23T00:00:00Z'
+GROUP BY l.severity;
+```
+
+`EXPLAIN` shows `TextAnswerExec` for such a plan.
+
 `EXPLAIN` is accepted and returns DataFusion's plan.
 
 ### Large labels

@@ -335,3 +335,308 @@ fn mongo_text_reports_what_it_cannot_answer() {
         assert!(error.message.contains(expected), "{statement}: {error:?}");
     }
 }
+
+/// 1,500 articles titled `graph n`, `kind` a, b, c in turn (indexed),
+/// under an `immediate` text index on `title`.
+fn many_articles() -> Node {
+    let mut cfg = super::tests::config(false);
+    cfg.languages.sql = true;
+    let node = Node::bootstrap(&mut cfg).unwrap();
+    for n in 0..1_500 {
+        let kind = ["a", "b", "c"][n % 3];
+        node.scope()
+            .create_record(
+                "Article",
+                &serde_json::json!({
+                    "title": format!("graph {n}"),
+                    "kind": kind,
+                    "n": n,
+                }),
+                &[],
+                &serde_json::json!({}),
+            )
+            .unwrap();
+    }
+    mutate(
+        &node,
+        StatementLanguage::Sql,
+        "CREATE INDEX kinds ON Article(kind)",
+    );
+    mutate(
+        &node,
+        StatementLanguage::Sql,
+        "CREATE INDEX titles ON Article(title) USING TEXT IMMEDIATE",
+    );
+    while node.step_index_builds(std::time::Duration::from_secs(5)) > 0 {}
+    node
+}
+
+#[test]
+fn sql_text_search_joined_on_id_fetches_hits_by_ordinal() {
+    let node = many_articles();
+    let join = "FROM text_search('titles', 'graph', 1000000) AS t \
+                JOIN article a ON a.__id = t.id";
+    let plan = rows(
+        &node,
+        StatementLanguage::Sql,
+        &format!("EXPLAIN SELECT a.n {join}"),
+    )
+    .iter()
+    .filter_map(|row| row["plan"].as_str().map(str::to_owned))
+    .collect::<Vec<_>>()
+    .join("\n");
+    assert!(plan.contains("TextJoinExec: label Article"), "{plan}");
+
+    // Every hit, each with its own record's id and a score.
+    let all = rows(
+        &node,
+        StatementLanguage::Sql,
+        &format!("SELECT t.id, a.__id AS record, t.score, a.n {join}"),
+    );
+    assert_eq!(all.len(), 1_500);
+    for row in &all {
+        assert_eq!(row["id"], row["record"], "{row}");
+        assert!(
+            row["score"].as_f64().is_some_and(|score| score > 0.0),
+            "{row}"
+        );
+    }
+
+    // A filter on an indexed column drops the other hits before any fetch;
+    // one the index cannot answer is still checked per row.
+    let counts = rows(
+        &node,
+        StatementLanguage::Sql,
+        &format!("SELECT a.kind, count(*) AS c {join} GROUP BY a.kind ORDER BY a.kind"),
+    );
+    assert_eq!(
+        counts,
+        vec![
+            serde_json::json!({"kind": "a", "c": 500}),
+            serde_json::json!({"kind": "b", "c": 500}),
+            serde_json::json!({"kind": "c", "c": 500}),
+        ]
+    );
+    let filtered = rows(
+        &node,
+        StatementLanguage::Sql,
+        &format!("SELECT a.n {join} WHERE a.kind = 'c' AND a.n >= 1000 ORDER BY a.n"),
+    );
+    let expected: Vec<serde_json::Value> = (1_000..1_500)
+        .filter(|n| n % 3 == 2)
+        .map(|n| serde_json::json!({ "n": n }))
+        .collect();
+    assert_eq!(filtered, expected);
+
+    // A limit without an order caps the rows (#490).
+    let limited = rows(
+        &node,
+        StatementLanguage::Sql,
+        &format!("SELECT a.n {join} WHERE a.kind = 'b' LIMIT 7"),
+    );
+    assert_eq!(limited.len(), 7);
+    assert!(limited
+        .iter()
+        .all(|row| row["n"].as_u64().unwrap() % 3 == 1));
+
+    // A cut search keeps its own top-k: the filter applies to those hits.
+    let top = |filter: &str| {
+        rows(
+            &node,
+            StatementLanguage::Sql,
+            &format!(
+                "SELECT a.n FROM text_search('titles', 'graph', 10) AS t \
+                 JOIN article a ON a.__id = t.id {filter} ORDER BY a.n"
+            ),
+        )
+    };
+    let unfiltered = top("");
+    assert_eq!(unfiltered.len(), 10);
+    let kept: Vec<serde_json::Value> = unfiltered
+        .into_iter()
+        .filter(|row| row["n"].as_u64().unwrap() % 3 == 0)
+        .collect();
+    assert_eq!(top("WHERE a.kind = 'a'"), kept);
+}
+
+#[test]
+fn a_text_index_includes_columns_from_sql_and_mongo() {
+    let node = many_articles();
+    mutate(
+        &node,
+        StatementLanguage::Sql,
+        "CREATE INDEX titled ON Article(title) USING TEXT IMMEDIATE INCLUDE (kind, n)",
+    );
+    mutate(
+        &node,
+        StatementLanguage::Mongo,
+        r#"{"createIndex": {"collection": "Article", "property": "title", "kind": "text", "name": "titled_kinds", "include": ["kind"]}}"#,
+    );
+    let view = node.scope().lmpg().store.read_view().unwrap();
+    let listed = node.scope().list_indexes_in_view(&view).unwrap();
+    let include = |name: &str| {
+        listed
+            .iter()
+            .find(|index| index["name"] == name)
+            .map(|index| index["include"].clone())
+            .unwrap()
+    };
+    assert_eq!(
+        include("titled"),
+        serde_json::json!([
+            {"property": "kind", "type": "utf8"},
+            {"property": "n", "type": "int64"},
+        ])
+    );
+    assert_eq!(
+        include("titled_kinds"),
+        serde_json::json!([{"property": "kind", "type": "utf8"}])
+    );
+    // Only a text index includes columns, and only columns it can keep.
+    for statement in [
+        "CREATE INDEX kinds_n ON Article(kind) INCLUDE (n)",
+        "CREATE INDEX titled_missing ON Article(title) USING TEXT INCLUDE (nothing)",
+        "CREATE INDEX titled_empty ON Article(title) USING TEXT INCLUDE ()",
+    ] {
+        let failed = run(
+            &node,
+            Operation::Mutate {
+                mutation: Mutation::Statement {
+                    language: StatementLanguage::Sql,
+                    statement: statement.into(),
+                    parameters: None,
+                },
+            },
+        );
+        assert!(failed.is_err(), "{statement}: {failed:?}");
+    }
+}
+
+/// A text index on `Article(title)` including `kind`, named `name`.
+fn including_kind(name: &str) -> rushdb_protocol::IndexDefinition {
+    rushdb_protocol::IndexDefinition {
+        name: name.into(),
+        label: "Article".into(),
+        property: "title".into(),
+        kind: "text".into(),
+        consistency: None,
+        dimensions: None,
+        include: vec!["kind".into()],
+    }
+}
+
+#[test]
+fn included_columns_wait_for_every_replica_to_read_their_format() {
+    let node = many_articles();
+    // A replica of 3.0.20 reports no format; one of this release reports
+    // the newest.
+    let newest = rushdb_types::command::NEWEST_COMMAND_VERSION;
+    crate::replication::build_wal_tail_response(&node, "old", 1, None).unwrap();
+    crate::replication::build_wal_tail_response(&node, "new", 1, Some(newest)).unwrap();
+    let refused = node
+        .scope()
+        .create_index(&including_kind("titled"))
+        .unwrap_err();
+    assert!(refused.contains("replica-old"), "{refused}");
+    assert!(!refused.contains("replica-new"), "{refused}");
+    // A plain text index does not need the newer format.
+    let mut plain = including_kind("plain");
+    plain.include.clear();
+    node.scope().create_index(&plain).unwrap();
+    // Once the old replica polls as upgraded, the index is declared.
+    crate::replication::build_wal_tail_response(&node, "old", 1, Some(newest)).unwrap();
+    node.scope()
+        .create_index(&including_kind("titled"))
+        .unwrap();
+}
+
+#[test]
+fn a_single_node_declares_included_columns() {
+    let node = many_articles();
+    let described = node
+        .scope()
+        .create_index(&including_kind("titled"))
+        .unwrap();
+    assert_eq!(described["include"][0]["property"], "kind");
+}
+
+fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// The command format of every batch in the node's log.
+fn formats(node: &Node) -> Vec<u32> {
+    node.store()
+        .try_log_commands_from(0)
+        .unwrap()
+        .iter()
+        .map(|(_, command)| {
+            rushdb_types::command_codec::decode(command)
+                .unwrap()
+                .command_version
+        })
+        .collect()
+}
+
+/// A store 3.0.20 wrote, with a text index on `Doc`, keeps writing commands
+/// 3.0.20 reads (a follower still on it keeps following) until a text index
+/// includes columns: that one batch takes the newer format.
+#[test]
+fn a_store_of_the_previous_release_writes_commands_it_reads() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/upgrade/3.0.20/single");
+    let dir = rushdb_storage::TempPath::dir("text-format-3.0.20");
+    copy_dir(&fixture, &dir);
+    let mut cfg = crate::ServerConfig {
+        data_dir: Some(dir.to_path_buf()),
+        ..Default::default()
+    };
+    cfg.languages.sql = true;
+    let node = Node::bootstrap(&mut cfg).unwrap();
+    let three = rushdb_types::command::COMMAND_VERSION;
+    assert!(formats(&node).iter().all(|&format| format <= three));
+
+    node.scope()
+        .create_record(
+            "Doc",
+            &serde_json::json!({ "rank": 4, "body": "quick again" }),
+            &[],
+            &serde_json::json!({}),
+        )
+        .unwrap();
+    let mut plain = including_kind("bodies");
+    plain.label = "Doc".into();
+    plain.property = "body".into();
+    plain.include.clear();
+    node.scope().create_index(&plain).unwrap();
+    while node.step_index_builds(std::time::Duration::from_secs(5)) > 0 {}
+    let hits = rows(
+        &node,
+        StatementLanguage::Sql,
+        "SELECT d.rank FROM text_search('docs', 'quick', 10) AS t \
+         JOIN doc d ON d.__id = t.id ORDER BY d.rank",
+    );
+    assert_eq!(hits.len(), 3, "{hits:?}");
+    assert!(formats(&node).iter().all(|&format| format <= three));
+
+    let mut ranked = plain.clone();
+    ranked.name = "ranked_bodies".into();
+    ranked.include = vec!["rank".into()];
+    node.scope().create_index(&ranked).unwrap();
+    let newer: Vec<u32> = formats(&node)
+        .into_iter()
+        .filter(|&format| format > three)
+        .collect();
+    assert_eq!(newer, [rushdb_types::command::NEWEST_COMMAND_VERSION]);
+    drop(node);
+    std::fs::remove_dir_all(&*dir).unwrap();
+}

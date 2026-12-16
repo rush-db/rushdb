@@ -128,16 +128,23 @@ impl Carrier<'_> {
     }
 }
 
-/// The label scan the base reads under `qualifier`, if it is one.
+/// The label scan the base reads under `qualifier`, if it is one; with
+/// `through_filters`, also under filters below its alias.
 fn label_scan<'p>(
     base: &'p LogicalPlan,
     qualifier: &TableReference,
+    through_filters: bool,
 ) -> Option<&'p datafusion_expr::logical_plan::TableScan> {
     let mut found = None;
     base.apply(|plan| {
         let scan = match plan {
             LogicalPlan::SubqueryAlias(alias) if &alias.alias == qualifier => {
-                match alias.input.as_ref() {
+                // Filters under the alias keep the table's rows whole.
+                let mut input = alias.input.as_ref();
+                while let (true, LogicalPlan::Filter(filter)) = (through_filters, input) {
+                    input = filter.input.as_ref();
+                }
+                match input {
                     LogicalPlan::TableScan(scan) => Some(scan),
                     _ => None,
                 }
@@ -174,8 +181,8 @@ fn padded_by_outer_join(base: &LogicalPlan, qualifier: &TableReference) -> bool 
                 // worth deferring through.
                 _ => (true, true),
             };
-            padded = (left && label_scan(&join.left, qualifier).is_some())
-                || (right && label_scan(&join.right, qualifier).is_some());
+            padded = (left && label_scan(&join.left, qualifier, false).is_some())
+                || (right && label_scan(&join.right, qualifier, false).is_some());
         }
         Ok(if padded {
             TreeNodeRecursion::Stop
@@ -223,10 +230,13 @@ struct Deferred {
 /// The top's label columns that can wait for the cut: carried unchanged,
 /// fixed by a record `__id` the top also outputs, not ordered by, and never
 /// null-padded by an outer join.
+/// `through_filters`: the table may sit under filters below its alias (a
+/// single label's top-k, whose cut reads that label alone).
 fn deferrable(
     top: &Carrier<'_>,
     outputs: &[(Column, Column)],
     order: &[SortExpr],
+    through_filters: bool,
 ) -> Vec<Deferred> {
     let ordered: Vec<Column> = order
         .iter()
@@ -245,7 +255,9 @@ fn deferrable(
         }) else {
             continue;
         };
-        if label_scan(top.base, qualifier).is_none() || padded_by_outer_join(top.base, qualifier) {
+        if label_scan(top.base, qualifier, through_filters).is_none()
+            || padded_by_outer_join(top.base, qualifier)
+        {
             continue;
         }
         match deferred
@@ -271,11 +283,12 @@ fn fetch_deferred(
     base: &LogicalPlan,
     narrow: LogicalPlan,
     deferred: &[Deferred],
+    through_filters: bool,
 ) -> Result<Option<Fetched>> {
     let mut joined = narrow;
     let mut late = Vec::new();
     for (index, table) in deferred.iter().enumerate() {
-        let Some(scan) = label_scan(base, &table.qualifier) else {
+        let Some(scan) = label_scan(base, &table.qualifier, through_filters) else {
             return Ok(None);
         };
         let provider_schema = scan.source.schema();
@@ -304,6 +317,10 @@ fn fetch_deferred(
     Ok(Some((joined, late)))
 }
 
+/// The output name of a record id a top-k carries only to fetch its
+/// deferred columns by.
+const HIDDEN_ID: &str = "__rushdb_late_id";
+
 /// `plan` rewritten to defer its wide label columns past its top-k, or
 /// `None` when it is not a top-k over carried columns or nothing defers.
 fn defer(plan: &LogicalPlan) -> Result<Option<LogicalPlan>> {
@@ -318,8 +335,91 @@ fn defer(plan: &LogicalPlan) -> Result<Option<LogicalPlan>> {
     let Some(top) = carrier(input) else {
         return Ok(None);
     };
+    if let Some(rewritten) = defer_top(order, *fetch, &top, None)? {
+        return Ok(Some(rewritten));
+    }
+    // A top-k of one label's columns without its `__id` (no DISTINCT: the
+    // id would change which rows are distinct) carries the id hidden.
+    let (Some(projection), None) = (top.projection, top.aggregate) else {
+        return Ok(None);
+    };
+    // Already carried (the narrowed top of an earlier pass).
+    if projection
+        .schema
+        .has_column_with_unqualified_name(HIDDEN_ID)
+    {
+        return Ok(None);
+    }
+    let Some((qualifier, base)) = with_record_id(top.base)? else {
+        return Ok(None);
+    };
+    let mut exprs = projection.expr.clone();
+    exprs.push(Expr::Column(Column::new(Some(qualifier), ID_FIELD)).alias(HIDDEN_ID));
+    let widened = LogicalPlanBuilder::from(base).project(exprs)?.build()?;
+    let Some(top) = carrier(&widened) else {
+        return Ok(None);
+    };
+    defer_top(order, *fetch, &top, Some(&Column::from_name(HIDDEN_ID)))
+}
+
+/// One label's scan, under filters and an alias, rebuilt to read its
+/// `__id` too, with the qualifier its columns go by. `None` for any other
+/// plan.
+fn with_record_id(plan: &LogicalPlan) -> Result<Option<(TableReference, LogicalPlan)>> {
+    Ok(match plan {
+        LogicalPlan::Filter(filter) => with_record_id(&filter.input)?
+            .map(|(qualifier, input)| {
+                datafusion_expr::logical_plan::Filter::try_new(
+                    filter.predicate.clone(),
+                    std::sync::Arc::new(input),
+                )
+                .map(|filter| (qualifier, LogicalPlan::Filter(filter)))
+            })
+            .transpose()?,
+        LogicalPlan::SubqueryAlias(alias) => with_record_id(&alias.input)?
+            .map(|(_, input)| {
+                datafusion_expr::logical_plan::SubqueryAlias::try_new(
+                    std::sync::Arc::new(input),
+                    alias.alias.clone(),
+                )
+                .map(|aliased| (alias.alias.clone(), LogicalPlan::SubqueryAlias(aliased)))
+            })
+            .transpose()?,
+        LogicalPlan::TableScan(scan)
+            if source_as_provider(&scan.source)
+                .is_ok_and(|provider| provider.downcast_ref::<LabelTable>().is_some()) =>
+        {
+            let id = scan.source.schema().index_of(ID_FIELD)?;
+            let projection = scan.projection.clone().map(|mut columns| {
+                if !columns.contains(&id) {
+                    columns.push(id);
+                }
+                columns
+            });
+            let rebuilt = datafusion_expr::logical_plan::TableScan::try_new(
+                scan.table_name.clone(),
+                scan.source.clone(),
+                projection,
+                scan.filters.clone(),
+                scan.fetch,
+            )?;
+            Some((scan.table_name.clone(), LogicalPlan::TableScan(rebuilt)))
+        }
+        _ => None,
+    })
+}
+
+/// The top-k `top` ordered by `order` and cut at `fetch`, with its wide
+/// label columns fetched after the cut; `hidden` names an output carried
+/// only for that fetch, which the result drops.
+fn defer_top(
+    order: &[SortExpr],
+    fetch: usize,
+    top: &Carrier<'_>,
+    hidden: Option<&Column>,
+) -> Result<Option<LogicalPlan>> {
     let outputs = top.outputs();
-    let deferred = deferrable(&top, &outputs, order);
+    let deferred = deferrable(top, &outputs, order, hidden.is_some());
     if deferred.is_empty() {
         return Ok(None);
     }
@@ -352,16 +452,18 @@ fn defer(plan: &LogicalPlan) -> Result<Option<LogicalPlan>> {
             builder = builder.aggregate(groups, Vec::<Expr>::new())?;
         }
         builder
-            .sort_with_limit(order.clone(), Some(*fetch))?
+            .sort_with_limit(order.to_vec(), Some(fetch))?
             .build()?
     };
     // The deferred columns, fetched by id for the k rows.
-    let Some((joined, late)) = fetch_deferred(top.base, narrow, &deferred)? else {
+    let Some((joined, late)) = fetch_deferred(top.base, narrow, &deferred, hidden.is_some())?
+    else {
         return Ok(None);
     };
     // The top's columns in its order, the deferred ones from the fetch.
     let columns: Vec<Expr> = outputs
         .iter()
+        .filter(|(out, _)| Some(out) != hidden)
         .map(|(out, _)| {
             late.iter()
                 .find_map(|(alias, columns)| {
@@ -376,7 +478,7 @@ fn defer(plan: &LogicalPlan) -> Result<Option<LogicalPlan>> {
     Ok(Some(
         LogicalPlanBuilder::from(joined)
             .project(columns)?
-            .sort_with_limit(order.clone(), Some(*fetch))?
+            .sort_with_limit(order.to_vec(), Some(fetch))?
             .build()?,
     ))
 }
@@ -456,7 +558,7 @@ fn reduce_counted_distinct(plan: &LogicalPlan) -> Result<Option<LogicalPlan>> {
             && base.relation.as_ref().is_some_and(|qualifier| {
                 outputs.iter().any(|(_, other)| {
                     other.relation.as_ref() == Some(qualifier) && other.name == ID_FIELD
-                }) && label_scan(top.base, qualifier).is_some()
+                }) && label_scan(top.base, qualifier, false).is_some()
             });
         if fixed_by_id {
             dropped = true;

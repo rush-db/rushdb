@@ -130,6 +130,18 @@ impl Lmpg {
             // is already held by the same record), not the old one's.
             let mut indexes = 0u64;
             for def in crate::index::definitions(&view, self.tenant).map_err(storage)? {
+                // The index's files keep the column under its name: a
+                // rename would leave them stale.
+                if def.label == label
+                    && !matches!(def.state, IndexState::Dropping { .. })
+                    && def.include.iter().any(|column| column.property == from)
+                {
+                    return Err(LmpgError::Conflict(format!(
+                        "property `{from}` is included by text index `{}`: drop the index, \
+                         rename the property and declare the index again",
+                        def.name
+                    )));
+                }
                 if def.label == label
                     && def.property == from
                     && !matches!(def.state, IndexState::Dropping { .. })
