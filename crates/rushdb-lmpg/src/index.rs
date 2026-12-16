@@ -15,7 +15,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use rushdb_storage::{DeriveRead, StorageError, Txn};
 use rushdb_types::command::Mutation;
 use rushdb_types::ids::{OwnerKind, TenantId};
-use rushdb_types::index::{DropReason, IndexDef, IndexKind, IndexState, TEXT_ALL_PROPERTIES};
+use rushdb_types::index::{
+    DropReason, IncludedColumn, IndexDef, IndexKind, IndexState, INCLUDABLE_TYPES,
+    MAX_INCLUDED_COLUMNS, TEXT_ALL_PROPERTIES,
+};
 use rushdb_types::keys::{self as k, key};
 use rushdb_types::model::{LogicalType, TypeState};
 use rushdb_types::occurrence::{decode_occ_value, OccurrenceValue};
@@ -81,7 +84,14 @@ pub(crate) fn expand(
             label,
             property,
             kind,
-        } => define(t, name, label, property, *kind, txn),
+        } => define(t, name, label, property, *kind, &[], txn),
+        Mutation::DefineIndexIncluding {
+            name,
+            label,
+            property,
+            kind,
+            include,
+        } => define(t, name, label, property, *kind, include, txn),
         Mutation::IndexBackfill { id, through } => backfill(t, ci, *id, *through, txn),
         Mutation::RebuildIndex { id } => {
             let mut def = def_by_id(txn, t, *id)?;
@@ -146,8 +156,10 @@ fn define(
     label: &str,
     property: &str,
     kind: IndexKind,
+    include: &[IncludedColumn],
     txn: &mut Txn,
 ) -> Result<(), StorageError> {
+    let include = included(kind, include)?;
     let property = if property == TEXT_ALL_PROPERTIES {
         if kind.ordered() {
             return Err(builder("an ordered index covers one named property"));
@@ -188,6 +200,7 @@ fn define(
         property,
         kind,
         state: IndexState::Building { cursor: 0 },
+        include,
     };
     if kind == IndexKind::Unique {
         // Every value the label holds is claimed in the declaring commit, so
@@ -202,6 +215,49 @@ fn define(
     txn.put(k::index_name_key(t, name), id.to_be_bytes().to_vec());
     txn.put(k::index_def_key(t, id), encode_def(&def));
     Ok(())
+}
+
+/// A text index's included columns, normalized: each a different
+/// property of a type a text index can keep, at most
+/// [`MAX_INCLUDED_COLUMNS`]. Only a text index includes columns.
+fn included(
+    kind: IndexKind,
+    include: &[IncludedColumn],
+) -> Result<Vec<IncludedColumn>, StorageError> {
+    if include.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !matches!(kind, IndexKind::Text { .. }) {
+        return Err(builder("only a text index includes columns"));
+    }
+    if include.len() > MAX_INCLUDED_COLUMNS {
+        return Err(builder(format!(
+            "a text index includes at most {MAX_INCLUDED_COLUMNS} columns"
+        )));
+    }
+    let mut seen = BTreeSet::new();
+    include
+        .iter()
+        .map(|column| {
+            let property = rushdb_types::value::normalize_name(&column.property);
+            if property.is_empty() || property == TEXT_ALL_PROPERTIES {
+                return Err(builder("an included column names one property"));
+            }
+            if !seen.insert(property.clone()) {
+                return Err(builder(format!("column `{property}` is included twice")));
+            }
+            if !INCLUDABLE_TYPES.contains(&column.ty) {
+                return Err(builder(format!(
+                    "column `{property}` holds {} values, which a text index cannot include",
+                    column.ty
+                )));
+            }
+            Ok(IncludedColumn {
+                property,
+                ty: column.ty,
+            })
+        })
+        .collect()
 }
 
 fn backfill(
@@ -907,6 +963,7 @@ impl crate::Lmpg {
         crate::run_mutation(self, None, move |ci, _txn| {
             let mut batch = crate::empty_batch(tenant, ci);
             batch.mutations.push(mutation);
+            batch.stamp();
             Ok((batch, ()))
         })
     }
@@ -940,6 +997,95 @@ impl crate::Lmpg {
         by_name(&view, self.tenant, name)
             .map_err(|e| crate::LmpgError::Conflict(e.to_string()))?
             .ok_or_else(|| crate::LmpgError::Conflict(format!("index {name} vanished")))
+    }
+
+    /// Declare a text index on `label`'s `property` that keeps `include`
+    /// (property names) next to its documents, each typed by the one type
+    /// the label's records hold it as. Without included columns, the same
+    /// as [`Self::define_index`].
+    ///
+    /// # Errors
+    /// As [`Self::define_index`], and [`crate::LmpgError::Conflict`] for an
+    /// included column no record of the label holds, or holds as arrays,
+    /// as several types, or as a type a text index cannot keep.
+    pub fn define_text_index(
+        &self,
+        name: &str,
+        label: &str,
+        property: &str,
+        consistency: rushdb_types::index::TextConsistency,
+        include: &[String],
+    ) -> crate::LmpgResult<IndexDef> {
+        let kind = IndexKind::Text { consistency };
+        if include.is_empty() {
+            return self.define_index(name, label, property, kind);
+        }
+        let conflict = |e: StorageError| crate::LmpgError::Conflict(e.to_string());
+        let view = self.store.read_view().map_err(conflict)?;
+        let include = include
+            .iter()
+            .map(|column| self.included_column(&view, label, column))
+            .collect::<crate::LmpgResult<Vec<_>>>()?;
+        self.index_commit(Mutation::DefineIndexIncluding {
+            name: name.to_owned(),
+            label: label.to_owned(),
+            property: property.to_owned(),
+            kind,
+            include,
+        })?;
+        let view = self.store.read_view().map_err(conflict)?;
+        by_name(&view, self.tenant, name)
+            .map_err(conflict)?
+            .ok_or_else(|| crate::LmpgError::Conflict(format!("index {name} vanished")))
+    }
+
+    /// `column` of `label` with the one scalar type the label's records
+    /// hold it as.
+    fn included_column(
+        &self,
+        view: &rushdb_storage::ReadView,
+        label: &str,
+        column: &str,
+    ) -> crate::LmpgResult<IncludedColumn> {
+        let conflict = |e: StorageError| crate::LmpgError::Conflict(e.to_string());
+        let property = rushdb_types::value::normalize_name(column);
+        let held: BTreeSet<u64> =
+            crate::derived::prop_support_of_label(view, self.tenant, OwnerKind::Record, label)
+                .map_err(conflict)?
+                .into_iter()
+                .filter(|(_, owners)| *owners > 0)
+                .map(|(pid, _)| pid)
+                .collect();
+        let mut types: Vec<LogicalType> = Vec::new();
+        for (ty, pid) in record_property_types(view, self.tenant, &property).map_err(conflict)? {
+            if !held.contains(&pid) {
+                continue;
+            }
+            let arrays = crate::derived::array_markers(view, self.tenant, OwnerKind::Record, pid)
+                .map_err(conflict)?
+                .1;
+            if arrays.iter().any(|marked| marked == label) {
+                return Err(crate::LmpgError::Conflict(format!(
+                    "column `{column}` holds arrays on `{label}`: a text index includes \
+                     single values only"
+                )));
+            }
+            if !types.contains(&ty) {
+                types.push(ty);
+            }
+        }
+        let [ty] = types[..] else {
+            return Err(crate::LmpgError::Conflict(format!(
+                "column `{column}` must hold values of one type on the records of `{label}` \
+                 to be included"
+            )));
+        };
+        if !INCLUDABLE_TYPES.contains(&ty) {
+            return Err(crate::LmpgError::Conflict(format!(
+                "column `{column}` holds {ty} values, which a text index cannot include"
+            )));
+        }
+        Ok(IncludedColumn { property, ty })
     }
 
     /// Refuse a unique index on data that already holds a value twice under

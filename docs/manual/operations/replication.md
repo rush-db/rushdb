@@ -29,7 +29,19 @@ internally, see [Replication internals](../architecture/replication.md).
 
 ## Requirements
 
-- Leader and followers should run the same RushDB version.
+- Leader and followers should run the same RushDB version. During an
+  upgrade, upgrade the followers first: a follower reads what an older
+  leader writes. A leader of 3.0.21 or later writes nothing an older
+  follower cannot read, except the declaration of a text index with
+  [included columns](../indexes-and-search/full-text-search.md#included-columns),
+  which it refuses until every registered follower reports 3.0.21 or
+  later. The error names the followers still on an earlier release. A
+  follower that is gone keeps its claim until its lease expires
+  (`retention-consumer-lease-seconds`). The leader only sees followers
+  that hold a claim: a follower stopped long enough for its lease to
+  expire, or one not started yet, is not checked. Upgrade every follower,
+  including stopped and new ones, before declaring such an index; one on
+  an earlier release stops at that commit and must be upgraded to go on.
 - Followers use the same tenancy mode as the leader, and normally the same
   language settings.
 - The follower can reach the leader's HTTP port, and presents the leader's

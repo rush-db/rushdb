@@ -7,7 +7,8 @@
 //! names. Byte keys therefore cost their length plus one or two bytes, not a
 //! JSON list of decimal numbers (the JSON command was ~3 KB per ingested
 //! record and 80% of WAL bytes). Changing a command type changes the format;
-//! [`COMMAND_VERSION`](crate::command::COMMAND_VERSION) is bumped with it.
+//! a batch that uses a new mutation is stamped with the new format
+//! ([`CommitBatch::stamp`](crate::command::CommitBatch::stamp)).
 
 use crate::command::CommitBatch;
 
@@ -52,7 +53,7 @@ pub fn decode(bytes: &[u8]) -> Result<CommitBatch, CommandCodecError> {
             "command version {} (expected {}..={})",
             batch.command_version,
             crate::command::OLDEST_COMMAND_VERSION,
-            crate::command::COMMAND_VERSION
+            crate::command::NEWEST_COMMAND_VERSION
         )));
     }
     Ok(batch)
@@ -178,7 +179,7 @@ mod tests {
         let mut foreign = batch(&mut rng);
         for version in [
             crate::command::OLDEST_COMMAND_VERSION - 1,
-            crate::command::COMMAND_VERSION + 1,
+            crate::command::NEWEST_COMMAND_VERSION + 1,
         ] {
             foreign.command_version = version;
             assert!(decode(&encode(&foreign)).is_err(), "version {version}");
@@ -189,7 +190,9 @@ mod tests {
     fn an_earlier_command_version_still_decodes() {
         let mut rng = Rng(7);
         let mut earlier = batch(&mut rng);
-        for version in crate::command::OLDEST_COMMAND_VERSION..crate::command::COMMAND_VERSION {
+        for version in
+            crate::command::OLDEST_COMMAND_VERSION..=crate::command::NEWEST_COMMAND_VERSION
+        {
             earlier.command_version = version;
             assert_eq!(
                 decode(&encode(&earlier)).unwrap(),
@@ -197,6 +200,42 @@ mod tests {
                 "version {version}"
             );
         }
+    }
+
+    #[test]
+    fn a_batch_is_stamped_with_the_oldest_format_that_holds_it() {
+        use crate::index::{IncludedColumn, IndexKind, TextConsistency};
+        use crate::model::LogicalType;
+        let mut rng = Rng(7);
+        let mut plain = batch(&mut rng);
+        plain.command_version = crate::command::COMMAND_VERSION;
+        plain.mutations = vec![Mutation::DefineIndex {
+            name: "notes".into(),
+            label: "Note".into(),
+            property: "body".into(),
+            kind: IndexKind::Text {
+                consistency: TextConsistency::Eventual,
+            },
+        }];
+        plain.stamp();
+        // A release that reads format 3 reads it.
+        assert_eq!(plain.command_version, 3);
+        let mut including = plain.clone();
+        including.mutations = vec![Mutation::DefineIndexIncluding {
+            name: "notes".into(),
+            label: "Note".into(),
+            property: "body".into(),
+            kind: IndexKind::Text {
+                consistency: TextConsistency::Eventual,
+            },
+            include: vec![IncludedColumn {
+                property: "service".into(),
+                ty: LogicalType::Utf8,
+            }],
+        }];
+        including.stamp();
+        assert_eq!(including.command_version, 4);
+        assert_eq!(decode(&encode(&including)).unwrap(), including);
     }
 
     #[test]

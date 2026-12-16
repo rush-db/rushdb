@@ -250,9 +250,20 @@ RESET ALL;
 ```
 
 `SET name = DEFAULT` and `RESET name` clear one setting. The settings can
-also be passed as startup parameters (for example `statement_timeout` in
-the connection options); a malformed value fails each statement with
-`22023`.
+also be passed at connection time, as startup parameters of their own or in
+the `options` startup parameter (libpq's `options`, psql's `PGOPTIONS`):
+
+```bash
+PGOPTIONS='-c statement_timeout=5s -c work_mem=256MB' psql "host=127.0.0.1 port=5432 user=rushdb"
+```
+
+`options` accepts `-c name=value` and `--name=value`, separated by spaces
+(`\` makes the next character literal); a setting in `options` overrides the
+same setting sent on its own. Any other option in `options` (a server flag,
+or an option a proxy or hosted service adds, such as `endpoint=…`) is skipped:
+the connection goes ahead, and the server logs a warning that names the
+skipped flags (the words starting with `-`, cut at any `=`) and counts the
+other words, never printing a value. A malformed value fails each statement with `22023`.
 
 ### Client parameters
 

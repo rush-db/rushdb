@@ -93,6 +93,19 @@ newly covers as pending together with the wider covered range, so a
 definition from before the step would skip those records and then clear
 them as applied. The structural applier follows the same rule.
 
+A large backlog, 20,000 pending records or more (an index declared over
+loaded records, a bulk load), is applied in bulk: 20,000 records a step,
+through one writer kept between steps (a 128 MiB indexing heap, charged
+to the managed memory budget). Each step still commits Tantivy and then
+its applied marker, so a crash replays at most one step, but it does not
+wait for the segment merges its commit starts; the applier waits for them
+once, when the backlog is applied, which leaves the usual logarithmic
+number of segments. One bulk writer runs at a time per server; another
+large backlog, or one when the memory budget has no room, applies in
+batches of 512. A search of an `immediate` index meanwhile writes through
+the bulk writer, and a base backup first waits for its merges, so the
+files it copies are at rest.
+
 The applier never pins the WAL.
 
 ## Consistency modes
@@ -124,8 +137,11 @@ A text search names the index, the query string, and a limit:
 - **Query building.** By default the query string is tokenized by the
   index's own analyzer and searched as terms combined with OR (AND with
   `allTerms`, a phrase with `phrase`); no character is special. With
-  `syntax: "query"` Tantivy's query parser reads it against the text field,
-  and a query that names any other field is refused.
+  `syntax: "query"` Tantivy's query grammar parses it and RushDB compiles
+  the tree against the text field: a query that names a field is refused, a
+  clause of only exclusions excludes from every record (so `a AND NOT b` is
+  `+a -b`), and prefix, wildcard, fuzzy and regular-expression terms become
+  automaton queries over the term dictionary.
 - **Candidate restriction.** In a hybrid query, the records that pass the
   predicate are applied inside Tantivy's collector, so the lexical top *k*
   is drawn only from records that pass the filters.

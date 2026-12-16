@@ -29,6 +29,9 @@ use base64::Engine as _;
 use crate::node::Node;
 use crate::retention::ReplicaConfig;
 
+/// The retention consumer name of a replica is this prefix and its id.
+pub(crate) const REPLICA_CONSUMER_PREFIX: &str = "replica-";
+
 /// Bound on records served per poll, keeping one response (and the backing
 /// WAL read) a reasonable size even when a follower is far behind.
 const WAL_TAIL_PAGE_LIMIT: usize = 2_000;
@@ -79,9 +82,12 @@ pub(crate) fn build_wal_tail_response(
     node: &Node,
     follower_id: &str,
     since: u64,
+    command_format: Option<u32>,
 ) -> Result<WalTailResponse, WalTailError> {
-    node.acknowledge_retention_consumer(format!("replica-{follower_id}"), since)
+    let consumer = format!("{REPLICA_CONSUMER_PREFIX}{follower_id}");
+    node.acknowledge_retention_consumer(consumer.clone(), since)
         .map_err(WalTailError::Resync)?;
+    node.report_replica_command_format(&consumer, command_format);
     let all = node
         .store()
         .try_log_commands_from(since)
@@ -132,7 +138,13 @@ pub(crate) async fn run_replication_follower(node: std::sync::Weak<Node>, replic
         url.set_path("/internal/replication/wal");
         url.query_pairs_mut()
             .append_pair("follower_id", &replica.follower_id)
-            .append_pair("since", &since.to_string());
+            .append_pair("since", &since.to_string())
+            // The newest command format this node reads: the leader declares
+            // nothing newer while a replica reads less.
+            .append_pair(
+                "command_format",
+                &rushdb_types::command::NEWEST_COMMAND_VERSION.to_string(),
+            );
 
         let page = match fetch_wal_page(&client, url, &replica.token).await {
             Ok(page) => page,

@@ -44,10 +44,12 @@ mod join_order;
 mod late_materialization;
 mod lazy_catalog;
 mod lookup_join;
+mod ordered_scan;
 mod pg_catalog;
 mod scan_provider;
 mod session;
 mod table_ddl;
+mod text_answers;
 mod text_search;
 
 pub use session::bind_session_functions;
@@ -1329,6 +1331,11 @@ fn session_context(
         datafusion::execution::SessionStateBuilder::new_from_existing(context.state())
             .with_physical_optimizer_rule(Arc::new(lookup_join::LookupJoins))
             .with_physical_optimizer_rule(Arc::new(distinct_topk::DistinctTopK))
+            // A single-key top-k over one label reads it as an ordered page.
+            .with_physical_optimizer_rule(Arc::new(ordered_scan::OrderedScans))
+            // A count, grouping or top-k of a text join answered by the
+            // text index's included columns, when it holds them.
+            .with_physical_optimizer_rule(Arc::new(text_answers::TextAnswers))
             .build(),
     );
     context.add_optimizer_rule(Arc::new(join_order::JoinOrder));

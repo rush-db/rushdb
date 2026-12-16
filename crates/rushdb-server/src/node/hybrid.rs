@@ -468,25 +468,28 @@ const MAX_PREFETCH_LIMIT: u64 = 10_000;
 
 /// The fusion parameters a hybrid query may use.
 fn validate(query: &rushdb_protocol::HybridQuery) -> Result<(), String> {
+    // The text leg's `prefetchLimit: 0` ranks nothing and only counts its
+    // matches (`textSearch.matches`), unscored.
     let legs = [
         query
             .vector
             .as_ref()
-            .map(|leg| ("vector", leg.weight, leg.prefetch_limit)),
+            .map(|leg| ("vector", leg.weight, leg.prefetch_limit, 1)),
         query
             .text
             .as_ref()
-            .map(|leg| ("text", leg.weight, leg.prefetch_limit)),
+            .map(|leg| ("text", leg.weight, leg.prefetch_limit, 0)),
     ];
-    for (name, weight, prefetch_limit) in legs.into_iter().flatten() {
+    for (name, weight, prefetch_limit, least) in legs.into_iter().flatten() {
         if !weight.is_finite() || weight < 0.0 {
             return Err(format!(
                 "invalid hybrid {name} leg: `weight` must be a finite number ≥ 0"
             ));
         }
-        if prefetch_limit.is_some_and(|n| n == 0 || n > MAX_PREFETCH_LIMIT) {
+        if prefetch_limit.is_some_and(|n| n < least || n > MAX_PREFETCH_LIMIT) {
             return Err(format!(
-                "invalid hybrid {name} leg: `prefetchLimit` must be between 1 and {MAX_PREFETCH_LIMIT}"
+                "invalid hybrid {name} leg: `prefetchLimit` must be between {least} and \
+                 {MAX_PREFETCH_LIMIT}"
             ));
         }
     }
@@ -536,6 +539,7 @@ mod tests {
                 kind: "text".into(),
                 consistency: Some(consistency.into()),
                 dimensions: None,
+                include: Vec::new(),
             })
             .unwrap();
         while node.step_index_builds(std::time::Duration::from_secs(5)) > 0 {}

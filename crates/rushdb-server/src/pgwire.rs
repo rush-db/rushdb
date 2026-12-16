@@ -348,6 +348,11 @@ impl StartupHandler for RushAuth {
             PgWireFrontendMessage::Startup(ref startup) => {
                 pgwire::api::auth::protocol_negotiation(client, startup).await?;
                 pgwire::api::auth::save_startup_parameters_to_metadata(client, startup);
+                if let Some(warning) =
+                    settings::apply_startup_options(client.metadata_mut()).warning()
+                {
+                    tracing::warn!("{warning}");
+                }
                 // Postgres `hostssl`: once TLS is configured, a session that
                 // skipped it is refused before any credential is sent.
                 if self.tls_required && !client.is_secure() {

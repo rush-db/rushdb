@@ -34,6 +34,15 @@ fn describe(def: &IndexDef) -> serde_json::Value {
                 TextConsistency::Eventual => "eventual",
             }
             .into();
+            if !def.include.is_empty() {
+                out["include"] = def
+                    .include
+                    .iter()
+                    .map(|column| {
+                        serde_json::json!({"property": column.property, "type": column.ty.name()})
+                    })
+                    .collect();
+            }
         }
         IndexKind::Structural { dimensions } => {
             out["kind"] = "structural".into();
@@ -125,15 +134,38 @@ impl RequestScope<'_> {
                 return Err(format!("vector index `{}` already exists", definition.name));
             }
         }
-        let def = self
-            .lmpg()
-            .define_index(
+        if !definition.include.is_empty() {
+            // Its commit is command format 4: a replica that reads less would
+            // stop at it.
+            let behind =
+                self.replicas_below_command_format(rushdb_types::command::NEWEST_COMMAND_VERSION);
+            if !behind.is_empty() {
+                return Err(format!(
+                    "a text index with included columns needs every replica on 3.0.21 or \
+                     later; still on an earlier release: {}. Upgrade them first",
+                    behind.join(", ")
+                ));
+            }
+        }
+        let def = match kind {
+            IndexKind::Text { consistency } => self.lmpg().define_text_index(
+                &definition.name,
+                &definition.label,
+                &definition.property,
+                consistency,
+                &definition.include,
+            ),
+            _ if !definition.include.is_empty() => {
+                return Err("only a text index includes columns".into());
+            }
+            _ => self.lmpg().define_index(
                 &definition.name,
                 &definition.label,
                 &definition.property,
                 kind,
-            )
-            .map_err(|e| e.to_string())?;
+            ),
+        }
+        .map_err(|e| e.to_string())?;
         if let IndexKind::Structural { dimensions } = def.kind {
             self.vector_engine()?
                 .ensure_space_similarity(
@@ -304,7 +336,7 @@ impl Node {
             }
             tracing::warn!(%tenant, index = def.name.as_str(),
                 "text index files are missing; rebuilding the index");
-            let rebuilt = self.text.create_empty(tenant, def.id).and_then(|()| {
+            let rebuilt = self.text.create_empty(tenant, def).and_then(|()| {
                 rushdb_lmpg::Lmpg::new(std::sync::Arc::clone(&self.store), tenant)
                     .rebuild_index(def.id)
                     .map_err(|error| error.to_string())
@@ -433,6 +465,7 @@ mod tests {
                 cursor: 0,
                 reason: Some(DropReason::RepeatedValue),
             },
+            include: Vec::new(),
         };
         let listed = describe(&def);
         assert_eq!(listed["state"], "dropping");

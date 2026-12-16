@@ -23,7 +23,38 @@ pub struct IndexDef {
     pub kind: IndexKind,
     /// Build/drop state.
     pub state: IndexState,
+    /// A text index's included columns: values of the label's records it
+    /// keeps next to each document, so a search can filter, count, group
+    /// and order by them without reading the records. Empty for every
+    /// other index, and for a text index declared without them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include: Vec<IncludedColumn>,
 }
+
+/// A column a text index keeps next to its documents.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IncludedColumn {
+    /// Normalized property name.
+    pub property: String,
+    /// The one type the label's records hold it as, fixed when the index
+    /// is declared: values of another type are not kept.
+    #[serde(rename = "type")]
+    pub ty: crate::model::LogicalType,
+}
+
+/// Types a text index can include a column of.
+pub const INCLUDABLE_TYPES: [crate::model::LogicalType; 6] = [
+    crate::model::LogicalType::Utf8,
+    crate::model::LogicalType::Int64,
+    crate::model::LogicalType::Float64,
+    crate::model::LogicalType::Boolean,
+    crate::model::LogicalType::DateTime,
+    crate::model::LogicalType::Date,
+];
+
+/// Most columns a text index includes.
+pub const MAX_INCLUDED_COLUMNS: usize = 16;
 
 /// What an index answers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

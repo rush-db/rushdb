@@ -202,7 +202,25 @@ pub(super) async fn replication_wal_tail(
             );
         }
     };
-    match crate::replication::build_wal_tail_response(&state.node, follower_id, since) {
+    // The newest command format the follower reads; a follower of a release
+    // before 3.0.21 sends none (format 3).
+    let command_format: Option<u32> = match params.get("command_format").map(|value| value.parse())
+    {
+        None => None,
+        Some(Ok(format)) => Some(format),
+        Some(Err(_)) => {
+            return json(
+                StatusCode::BAD_REQUEST,
+                &serde_json::json!({"error":"command_format must be a number"}),
+            );
+        }
+    };
+    match crate::replication::build_wal_tail_response(
+        &state.node,
+        follower_id,
+        since,
+        command_format,
+    ) {
         Ok(response) => json(
             StatusCode::OK,
             &serde_json::to_value(&response).unwrap_or(serde_json::Value::Null),

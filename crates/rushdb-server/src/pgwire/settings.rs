@@ -459,6 +459,103 @@ pub(super) struct SessionLimits {
     pub(super) read_only: bool,
 }
 
+/// What [`apply_startup_options`] skipped, without any value: a word of
+/// `options` can be a password.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct SkippedOptions {
+    /// The skipped words that start with `-`, cut at any `=`.
+    pub(super) flags: Vec<String>,
+    /// How many other words were skipped (values, bare words).
+    pub(super) other_words: usize,
+}
+
+impl SkippedOptions {
+    fn skip(&mut self, word: &str) {
+        if word.starts_with('-') {
+            let flag = word.split_once('=').map_or(word, |(flag, _)| flag);
+            self.flags.push(flag.to_owned());
+        } else {
+            self.other_words += 1;
+        }
+    }
+
+    /// The server log's warning, if anything was skipped.
+    pub(super) fn warning(&self) -> Option<String> {
+        (!self.flags.is_empty() || self.other_words > 0).then(|| {
+            format!(
+                "pgwire startup options skipped (only `-c name=value` and `--name=value` \
+                 apply): flags [{}], {} other word(s)",
+                self.flags.join(", "),
+                self.other_words
+            )
+        })
+    }
+}
+
+/// Applies the `options` startup parameter (libpq's `options`, psql's
+/// `PGOPTIONS`): each `-c name=value` or `--name=value` sets `name` as a
+/// startup parameter of its own would, over one sent directly. Words are
+/// separated by spaces, and `\` makes the next character literal, as in
+/// PostgreSQL. Any other word is skipped: drivers, proxies and hosted
+/// services put their own options there, and the connection goes ahead
+/// without them.
+pub(super) fn apply_startup_options(metadata: &mut HashMap<String, String>) -> SkippedOptions {
+    let mut skipped = SkippedOptions::default();
+    let Some(options) = metadata.get("options").cloned() else {
+        return skipped;
+    };
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut chars = options.chars();
+    while let Some(character) = chars.next() {
+        match character {
+            '\\' => word.extend(chars.next()),
+            _ if character.is_ascii_whitespace() => {
+                if !word.is_empty() {
+                    words.push(std::mem::take(&mut word));
+                }
+            }
+            _ => word.push(character),
+        }
+    }
+    if !word.is_empty() {
+        words.push(word);
+    }
+    let mut words = words.into_iter();
+    while let Some(option) = words.next() {
+        let (assignment, after_c) = if option == "-c" {
+            let Some(assignment) = words.next() else {
+                skipped.skip(&option);
+                continue;
+            };
+            (assignment, true)
+        } else if let Some(assignment) = option
+            .strip_prefix("--")
+            .or_else(|| option.strip_prefix("-c"))
+        {
+            (assignment.to_owned(), false)
+        } else {
+            skipped.skip(&option);
+            continue;
+        };
+        match assignment.split_once('=') {
+            Some((name, value)) if !name.is_empty() => {
+                metadata.insert(
+                    name.to_ascii_lowercase().replace('-', "_"),
+                    value.to_owned(),
+                );
+            }
+            // `-c x`: the flag, then a word that may be a value.
+            _ if after_c => {
+                skipped.skip("-c");
+                skipped.skip(&assignment);
+            }
+            _ => skipped.skip(&option),
+        }
+    }
+    skipped
+}
+
 /// The session's bounds. A startup parameter is read here, so a malformed
 /// one fails each statement with the reason.
 pub(super) fn limits(metadata: &HashMap<String, String>) -> PgWireResult<SessionLimits> {
@@ -608,6 +705,45 @@ fn split_word<'a>(rest: &'a str, word: &str) -> Option<(&'a str, &'a str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_options_set_parameters() {
+        let mut startup = HashMap::from([
+            ("statement_timeout".to_owned(), "1h".to_owned()),
+            (
+                "options".to_owned(),
+                "-c statement_timeout=250 --work-mem=64MB -capplication_name=my\\ tool".to_owned(),
+            ),
+        ]);
+        assert_eq!(
+            apply_startup_options(&mut startup),
+            SkippedOptions::default()
+        );
+        assert_eq!(startup["statement_timeout"], "250");
+        assert_eq!(startup["work_mem"], "64MB");
+        assert_eq!(startup["application_name"], "my tool");
+        assert_eq!(limits(&startup).unwrap().timeout_ms, Some(250));
+        // Other words are skipped. Flags are named (cut at `=`), anything
+        // else only counted: a value never reaches the log.
+        let mut startup = HashMap::from([(
+            "options".to_owned(),
+            "endpoint=ep-secret-123 -f s -c statement_timeout=40 -c =1 --password hunter2 \
+             --token=sekrit -c"
+                .to_owned(),
+        )]);
+        let skipped = apply_startup_options(&mut startup);
+        assert_eq!(skipped.flags, ["-f", "-c", "--password", "-c"]);
+        assert_eq!(skipped.other_words, 4);
+        assert_eq!(startup["statement_timeout"], "40");
+        assert_eq!(startup["token"], "sekrit");
+        let warning = skipped.warning().unwrap();
+        for secret in ["ep-secret-123", "hunter2", "sekrit", "=1"] {
+            assert!(!warning.contains(secret), "{warning}");
+        }
+        let mut none = HashMap::new();
+        assert_eq!(apply_startup_options(&mut none).warning(), None);
+        assert!(none.is_empty());
+    }
 
     #[test]
     fn transaction_characteristics_parse_as_jdbc_sends_them() {

@@ -189,7 +189,8 @@ impl ProtocolExecutor<'_> {
             let malformed = || {
                 ProtocolError::new(
                     ErrorCode::InvalidRequest,
-                    "expected CREATE INDEX <name> ON <label>(<property>) [USING TEXT [IMMEDIATE]]",
+                    "expected CREATE INDEX <name> ON <label>(<property>) \
+                     [USING TEXT [IMMEDIATE] [INCLUDE (<column>, ...)]]",
                 )
             };
             let name = trimmed
@@ -200,14 +201,32 @@ impl ProtocolExecutor<'_> {
             let on_idx = upper.find(" ON ").ok_or_else(malformed)?;
             let on_clause = trimmed[on_idx + 4..].trim();
             let paren = on_clause.find('(').ok_or_else(malformed)?;
-            let close = on_clause.rfind(')').ok_or_else(malformed)?;
+            let close = paren + on_clause[paren..].find(')').ok_or_else(malformed)?;
             let label = on_clause[..paren].trim().trim_matches('"');
             let property = on_clause[paren + 1..close].trim().trim_matches('"');
             if label.is_empty() || property.is_empty() || property.contains(',') {
                 return Err(malformed());
             }
-            // `… USING TEXT [IMMEDIATE]` declares a full-text index.
-            let tail = on_clause[close + 1..].trim().to_ascii_uppercase();
+            // `… USING TEXT [IMMEDIATE] [INCLUDE (<column>, ...)]` declares a
+            // full-text index that keeps those columns next to its documents.
+            let mut tail = on_clause[close + 1..].trim();
+            let mut include = Vec::new();
+            if let Some(at) = tail.to_ascii_uppercase().find("INCLUDE") {
+                let columns = tail[at + "INCLUDE".len()..].trim();
+                let columns = columns
+                    .strip_prefix('(')
+                    .and_then(|columns| columns.strip_suffix(')'))
+                    .ok_or_else(malformed)?;
+                for column in columns.split(',') {
+                    let column = column.trim().trim_matches('"');
+                    if column.is_empty() {
+                        return Err(malformed());
+                    }
+                    include.push(column.to_owned());
+                }
+                tail = tail[..at].trim();
+            }
+            let tail = tail.to_ascii_uppercase();
             let kind = match tail.as_str() {
                 "" if unique_index => rushdb_language::ddl::DdlKind::Unique,
                 "" => rushdb_language::ddl::DdlKind::Ordered,
@@ -218,8 +237,11 @@ impl ProtocolExecutor<'_> {
                 }
                 _ => return Err(malformed()),
             };
+            if !include.is_empty() && !matches!(kind, DdlKind::Fulltext { .. }) {
+                return Err(malformed());
+            }
             return self
-                .create_declared_index(name, label, property, kind)
+                .create_declared_index(name, label, property, kind, include)
                 .map(Some);
         }
         if upper.starts_with("DROP INDEX") {
@@ -281,6 +303,7 @@ impl ProtocolExecutor<'_> {
         label: &str,
         property: &str,
         kind: DdlKind,
+        include: Vec<String>,
     ) -> Result<Response, ProtocolError> {
         let (kind, consistency) = match kind {
             DdlKind::Ordered => ("ordered", None),
@@ -297,6 +320,7 @@ impl ProtocolExecutor<'_> {
                 kind: kind.into(),
                 consistency,
                 dimensions: None,
+                include,
             })
             .map_err(execution_failed)?;
         Ok(Response::StatementMutation {
@@ -341,7 +365,7 @@ impl ProtocolExecutor<'_> {
                         status: Some(name),
                     });
                 }
-                self.create_declared_index(&name, &label, &property, kind)
+                self.create_declared_index(&name, &label, &property, kind, Vec::new())
             }
             IndexDdl::Drop { name, if_exists } => {
                 if if_exists && !exists(&name)? {

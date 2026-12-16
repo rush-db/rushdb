@@ -468,6 +468,7 @@ async fn declared_index_builds_without_waiting_for_a_tick() {
             kind: "ordered".into(),
             consistency: None,
             dimensions: None,
+            include: Vec::new(),
         })
         .unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);

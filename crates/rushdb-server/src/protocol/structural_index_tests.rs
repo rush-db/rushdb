@@ -113,6 +113,7 @@ fn structural_index_is_searched_kept_fresh_and_dropped() {
                     kind: "structural".into(),
                     consistency: None,
                     dimensions: Some(32),
+                    include: Vec::new(),
                 },
             },
         },

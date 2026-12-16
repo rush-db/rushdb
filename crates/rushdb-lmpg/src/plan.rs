@@ -769,7 +769,9 @@ fn sort_key(m: &Mutation) -> String {
             format!("{}|{}", 'o', binding.vector_slot)
         }
         Mutation::ReclaimEmbeddingSlots { .. } => "z|reclaim-embedding".into(),
-        Mutation::DefineIndex { name, .. } | Mutation::DropIndex { name } => {
+        Mutation::DefineIndex { name, .. }
+        | Mutation::DefineIndexIncluding { name, .. }
+        | Mutation::DropIndex { name } => {
             format!("z|index|{name}")
         }
         Mutation::IndexBackfill { id, .. }

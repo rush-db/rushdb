@@ -656,6 +656,20 @@ impl LabelLookup {
             }
         }
         ordinals.sort_unstable();
+        let (batch, ids, _) = self.fetch_ordinals(ordinals, projection, filters)?;
+        Ok((batch, ids))
+    }
+
+    /// The records at `ordinals` (ascending members of this label), as a
+    /// batch of the scan's `projection` with its exact `filters` applied,
+    /// and each row's `__id` and ordinal.
+    pub(crate) fn fetch_ordinals(
+        &self,
+        ordinals: Vec<u64>,
+        projection: Option<&Vec<usize>>,
+        filters: &[Expr],
+    ) -> DFResult<(RecordBatch, Vec<String>, Vec<u64>)> {
+        let tenant = self.lmpg.tenant;
         let strict: Pushdown = filters
             .iter()
             .filter_map(|filter| exact_conjuncts(filter, &self.columns))
@@ -680,6 +694,7 @@ impl LabelLookup {
             strict,
             projected,
             reads: RowReads::Unresolved,
+            emitted: Some(Vec::new()),
         };
         let mut batches = Vec::new();
         while let Some(batch) = next_label_batch(&mut state) {
@@ -691,7 +706,128 @@ impl LabelLookup {
             Some(projection) => batch.project(projection)?,
             None => batch,
         };
-        Ok((batch, ids))
+        Ok((batch, ids, state.emitted.unwrap_or_default()))
+    }
+
+    /// The one type `column` holds on the label's records, when it holds a
+    /// single scalar type.
+    pub(crate) fn single_type(&self, column: &str) -> Option<LogicalType> {
+        let facts = self.columns.get(column).filter(|facts| !facts.array)?;
+        let mut known = facts.types.iter().filter_map(|state| match state {
+            TypeState::Known(ty) => Some(*ty),
+            TypeState::Unresolved => None,
+        });
+        let first = known.next()?;
+        known.all(|ty| ty == first).then_some(first)
+    }
+
+    /// The native conditions of `filters` and the property `column` names,
+    /// when a page of this label ordered by `column` can be read from the
+    /// engine's ordered page: every conjunct of `filters` is a native
+    /// condition (none is left for the rows alone), `column` holds one type
+    /// of scalar, and a condition on it keeps its nulls out (the engine and
+    /// SQL place them differently). `None` otherwise.
+    pub(crate) fn ordered_conditions(
+        &self,
+        filters: &[Expr],
+        column: &str,
+    ) -> Option<(Vec<rushdb_query::Expr>, String)> {
+        if column == ID_FIELD {
+            return None;
+        }
+        let facts = self.columns.get(column).filter(|facts| !facts.array)?;
+        let mut known = facts.types.iter().filter_map(|state| match state {
+            TypeState::Known(ty) => Some(*ty),
+            TypeState::Unresolved => None,
+        });
+        let first = known.next()?;
+        if known.any(|ty| ty != first) {
+            return None;
+        }
+        let mut conditions = Vec::new();
+        let mut constrained = false;
+        for filter in filters {
+            let mut conjuncts = Pushdown::new();
+            if !walk_filter(filter, &mut conjuncts) {
+                return None;
+            }
+            for (name, op, lit) in &conjuncts {
+                conditions.push(native_condition(name, *op, lit, &self.columns)?);
+                constrained |= name == column;
+            }
+        }
+        constrained.then(|| (conditions, rushdb_query::normalize(column)))
+    }
+
+    /// The first `keep` records of this label matching `conditions`,
+    /// ordered by `property` (`descending` or not), as the engine reads an
+    /// ordered page: walking an ordered index and stopping at `keep` when
+    /// that is cheaper than reading every match.
+    pub(crate) fn ordered_page(
+        &self,
+        conditions: &[rushdb_query::Expr],
+        property: &str,
+        descending: bool,
+        keep: usize,
+    ) -> DFResult<Vec<u64>> {
+        let request = rushdb_query::SearchRequest {
+            labels: vec![self.label.clone()],
+            where_: (!conditions.is_empty()).then(|| rushdb_query::Expr::And(conditions.to_vec())),
+            order_by: vec![(property.to_owned(), descending)],
+            ..rushdb_query::SearchRequest::default()
+        };
+        rushdb_query::matching_ordinals_first(
+            &self.lmpg,
+            &request,
+            &|| false,
+            Arc::clone(&self.snapshot),
+            keep,
+        )
+        .map_err(|error| datafusion::common::DataFusionError::External(Box::new(error)))
+    }
+
+    /// Which of `ordinals` are records of this label at the snapshot.
+    pub(crate) fn members(&self, ordinals: &[u64]) -> DFResult<Vec<bool>> {
+        ordinals
+            .iter()
+            .map(|&ordinal| {
+                let key =
+                    rushdb_types::keys::label_member_key(self.lmpg.tenant, &self.label, ordinal);
+                self.snapshot
+                    .get(&key)
+                    .map(|member| member.is_some())
+                    .map_err(|error| datafusion::common::DataFusionError::External(Box::new(error)))
+            })
+            .collect()
+    }
+
+    /// The index plan's candidates for the conditions of `filters` it can
+    /// state: a superset of the records matching them. `None` when no
+    /// condition can be stated or no index answers them (the records would
+    /// be walked instead). The request's deadline stops the index plan.
+    pub(crate) fn candidates(&self, filters: &[Expr]) -> DFResult<Option<roaring::RoaringTreemap>> {
+        let conditions: Vec<rushdb_query::Expr> = translate_filters(filters)
+            .iter()
+            .filter_map(|(column, op, lit)| native_condition(column, *op, lit, &self.columns))
+            .collect();
+        if conditions.is_empty() {
+            return Ok(None);
+        }
+        match rushdb_query::planned_candidates(
+            &self.lmpg,
+            &self.snapshot,
+            std::slice::from_ref(&self.label),
+            &conditions,
+            &|| self.lmpg.limits().expired(),
+        ) {
+            Ok(planned) => Ok(planned.map(Iterator::collect)),
+            // No index answers and a walk is over budget: the rows are
+            // checked one by one instead, as a lookup join would.
+            Err(rushdb_query::QueryError::UnindexedWalk(_)) => Ok(None),
+            Err(error) => Err(datafusion::common::DataFusionError::External(Box::new(
+                error,
+            ))),
+        }
     }
 }
 
@@ -762,6 +898,7 @@ impl PartitionStream for LabelPartition {
             selected: with_strict(&self.projected, &self.strict),
             projected: Arc::clone(&self.projected),
             reads: RowReads::Unresolved,
+            emitted: None,
         };
         Box::pin(RecordBatchStreamAdapter::new(
             Arc::clone(&self.schema),
@@ -814,6 +951,8 @@ struct LabelScanState {
     projected: Arc<HashSet<String>>,
     /// How `selected` is read.
     reads: RowReads,
+    /// The ordinal of each row returned, when the caller tracks them.
+    emitted: Option<Vec<u64>>,
 }
 
 /// How a scan reads its selected columns.
@@ -895,6 +1034,9 @@ fn next_label_batch(
     if state.selected.is_empty() && state.strict.is_empty() {
         // Nothing to read or check (`count(*)`, `EXISTS`): every candidate
         // is a live row of the label, so only how many there are matters.
+        if let Some(emitted) = &mut state.emitted {
+            emitted.extend(&ordinals);
+        }
         return Some(Ok(null_rows(&state.schema, ordinals.len())));
     }
     let mut rows = Vec::with_capacity(BATCH_ROWS);
@@ -945,6 +1087,9 @@ fn next_label_batch(
             }
         }
         rows.push(external);
+        if let Some(emitted) = &mut state.emitted {
+            emitted.push(ordinal);
+        }
     }
     if rows.is_empty() {
         // An empty filtered batch is not end-of-stream when unvisited members

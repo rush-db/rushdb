@@ -1421,6 +1421,7 @@ fn operation_kind_labels_every_operation_for_metrics_and_slow_logs() {
                         kind: "ordered".into(),
                         consistency: None,
                         dimensions: None,
+                        include: Vec::new(),
                     },
                 },
             },
@@ -2482,6 +2483,7 @@ fn text_index(node: &Node, name: &str, label: &str, consistency: &str) {
             kind: "text".into(),
             consistency: Some(consistency.into()),
             dimensions: None,
+            include: Vec::new(),
         })
         .unwrap();
     while node.step_index_builds(std::time::Duration::from_secs(5)) > 0 {}
@@ -2666,42 +2668,7 @@ fn hybrid_text_only_scores_by_bm25_and_reports_matches() {
             .unwrap();
     }
     let search = |query: &str, all_terms: bool, phrase: bool, limit: u64| {
-        let response = run(
-            &node,
-            Operation::Query {
-                query: Query::Hybrid {
-                    query: rushdb_protocol::HybridQuery {
-                        labels: vec!["Doc".into()],
-                        predicate: serde_json::json!({ "tag": "keep" }),
-                        vector: None,
-                        text: Some(rushdb_protocol::HybridTextLeg {
-                            index: "docs".into(),
-                            query: query.into(),
-                            all_terms,
-                            phrase,
-                            syntax: rushdb_protocol::TextSyntax::Terms,
-                            weight: 1.0,
-                            prefetch_limit: None,
-                        }),
-                        offset: 0,
-                        limit,
-                        rrf_k: 60.0,
-                        fusion: rushdb_protocol::Fusion::Rrf,
-                    },
-                },
-            },
-        );
-        let Response::Records {
-            records,
-            text_search,
-            vector_search,
-            ..
-        } = response
-        else {
-            panic!("expected records, got {response:?}");
-        };
-        assert!(vector_search.is_none());
-        (records, text_search.expect("textSearch report"))
+        hybrid_text(&node, query, all_terms, phrase, limit, None, true)
     };
 
     let (records, report) = search("quick brown", false, false, 1);
@@ -2718,6 +2685,70 @@ fn hybrid_text_only_scores_by_bm25_and_reports_matches() {
         phrase.matches, 0,
         "the words are not adjacent in that order"
     );
+
+    // `prefetchLimit: 0` ranks nothing and counts every match, inside the
+    // predicate's candidates or over the whole index, as the ranked search.
+    for (filtered, matches) in [(true, 3), (false, 4)] {
+        let (records, report) =
+            hybrid_text(&node, "quick brown", false, false, 10, Some(0), filtered);
+        assert!(records.is_empty(), "{records:?}");
+        assert_eq!(report.matches, matches, "filtered {filtered}");
+        let (_, ranked) = hybrid_text(&node, "quick brown", false, false, 10, None, filtered);
+        assert_eq!(ranked.matches, report.matches, "filtered {filtered}");
+    }
+}
+
+/// A hybrid query with only a text leg over `Doc`, filtered to `tag: keep`
+/// when `filtered`; its records and its `textSearch` report.
+fn hybrid_text(
+    node: &Node,
+    query: &str,
+    all_terms: bool,
+    phrase: bool,
+    limit: u64,
+    prefetch_limit: Option<u64>,
+    filtered: bool,
+) -> (Vec<serde_json::Value>, rushdb_protocol::TextSearchReport) {
+    let response = run(
+        node,
+        Operation::Query {
+            query: Query::Hybrid {
+                query: rushdb_protocol::HybridQuery {
+                    labels: vec!["Doc".into()],
+                    predicate: if filtered {
+                        serde_json::json!({ "tag": "keep" })
+                    } else {
+                        serde_json::json!({})
+                    },
+                    vector: None,
+                    text: Some(rushdb_protocol::HybridTextLeg {
+                        index: "docs".into(),
+                        query: query.into(),
+                        all_terms,
+                        phrase,
+                        syntax: rushdb_protocol::TextSyntax::Terms,
+                        weight: 1.0,
+                        prefetch_limit,
+                    }),
+                    offset: 0,
+                    limit,
+                    rrf_k: 60.0,
+                    fusion: rushdb_protocol::Fusion::Rrf,
+                },
+            },
+        },
+    );
+    let Response::Records {
+        records,
+        text_search,
+        vector_search,
+        ..
+    } = response
+    else {
+        panic!("expected records, got {response:?}");
+    };
+    assert!(vector_search.is_none());
+    (records, text_search.expect("textSearch report"))
 }
 
 /// Three `Doc`s with a vector and a text index. Vector order for `[1, 0]`:
@@ -2857,13 +2888,8 @@ fn hybrid_fusion_honours_prefetch_limits_weights_and_method() {
         ((0.0, 0.0), None, "at least one leg `weight`"),
         (
             (1.0, 1.0),
-            Some(0),
-            "`prefetchLimit` must be between 1 and 10000",
-        ),
-        (
-            (1.0, 1.0),
             Some(10_001),
-            "`prefetchLimit` must be between 1 and 10000",
+            "`prefetchLimit` must be between 0 and 10000",
         ),
     ] {
         let error = fusion_query(&node, Fusion::Rrf, weights, prefetch).unwrap_err();
@@ -6178,6 +6204,7 @@ fn declared_index_lifecycle_over_the_protocol() {
                     kind: "ordered".into(),
                     consistency: None,
                     dimensions: None,
+                    include: Vec::new(),
                 },
             },
         },

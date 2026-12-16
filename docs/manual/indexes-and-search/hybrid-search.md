@@ -105,7 +105,7 @@ At least one leg is required; with both set the query is a true hybrid.
 | `allTerms` | no | Unmarked terms must all match (AND) instead of any (OR). Default `false`. |
 | `phrase` | no | Match the whole query as one phrase. Default `false`. |
 | `weight` | no | This leg's share of the fused score (≥ 0). Default 1. |
-| `prefetchLimit` | no | Hits this leg ranks before fusion, 1 to 10,000. Default `4 × (offset + limit)`. |
+| `prefetchLimit` | no | Hits this leg ranks before fusion, 0 to 10,000. Default `4 × (offset + limit)`. `0` ranks nothing and only counts: the response's `textSearch.matches` without scoring a hit, the cheapest way to count a text query's matches. |
 
 Hybrid search covers **records** only. For relationship vectors, use
 `query.vector` directly.

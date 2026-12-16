@@ -365,6 +365,7 @@ fn spatial_filters_and_distance_order_match_a_brute_force_oracle() {
             kind: "ordered".into(),
             consistency: None,
             dimensions: None,
+            include: Vec::new(),
         })
         .unwrap();
     while node.step_index_builds(std::time::Duration::from_secs(5)) > 0 {}

@@ -446,6 +446,10 @@ impl Node {
         // A follower commits only its leader's records; its text indexes
         // follow the leader's `IndexApplied` (`replication::decode_and_apply`).
         if self.is_following() {
+            // A bulk build this node ran as leader stops here: release it.
+            if let Err(error) = self.text.finish_bulks() {
+                tracing::warn!(%error, "text applier cannot finish its bulk writer");
+            }
             return 0;
         }
         let started = std::time::Instant::now();
