@@ -282,7 +282,7 @@ They therefore use the same planner and indexes. See
 | Query-phase reservation | 8 MiB per request, from a pool the size of `managed-limit` | Concurrency of executing requests. |
 | Planner materialization cap | 2 million owners | Above it the planner scans instead of building an owner set. |
 | Cursor page | 10 000 records | Per continuation. |
-| Request deadline | `request-timeout-ms` (0 = none) and the envelope's `context.deadlineMs` (the shorter wins) | Checked between phases and scan batches, including SQL label scans; expiry returns `cancelled`. |
+| Request deadline | `request-timeout-ms` (0 = none) and the envelope's `context.deadlineMs` (the shorter wins) | Checked between phases and scan batches, including SQL label scans and each batch of `text_search` hits; expiry returns `cancelled`. One text index search, once started, runs to its end. |
 
 Exceeding a budget returns `resource_exhausted` with a message naming the
 limit; an oversized response is rejected, never truncated. Scans poll for

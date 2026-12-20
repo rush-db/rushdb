@@ -190,6 +190,10 @@ k best distinct rows as they stream (`DistinctTopKExec`) instead of every
 distinct row. Always give a search a `LIMIT`: without one, every match is read
 in full and returned.
 
+`EXPLAIN` is accepted and returns DataFusion's plan.
+
+### Full-text search
+
 Search a text index with the `text_search` table function, which returns
 `(id, score)` rows best first; join them to a label table on `__id`:
 
@@ -200,11 +204,41 @@ JOIN doc d ON d.__id = t.id
 ORDER BY t.score DESC;
 ```
 
-See [Full-text search](../indexes-and-search/full-text-search.md#from-statement-languages).
+`text_search(index, query [, limit [, options]])` takes literals only:
+
+| Argument | Meaning |
+|---|---|
+| `index` | The text index's name, as declared with `CREATE INDEX … USING TEXT`. |
+| `query` | The search, in the [operator syntax](../indexes-and-search/full-text-search.md#query-syntax): phrases, `+`/`-`, `AND`/`OR`/`NOT`, and the term patterns `conn*`, `*tion`, `connection~1`, `/c.che/`. |
+| `limit` | The most hits returned, best first; default 10, never negative. |
+| `options` | JSON text: `'{"allTerms": true}'` (every term must match) or `'{"phrase": true}'` (the query is one phrase). |
+
+The result is a table of `id TEXT` (the hit's record id, the `__id` of its
+label table) and `score DOUBLE` (BM25; a hit of a term pattern scores a
+constant 1).
+
+- **What it sees.** The search reads the index as applied when the
+  statement runs (an `immediate` index first applies its pending changes),
+  and returns only hits whose records the statement's snapshot holds: a hit
+  for a record the snapshot does not hold (written after the statement
+  began, or already deleted) is skipped and the next hit takes its place, so
+  `limit` counts the rows returned.
+- **When it runs.** The index, the query and the arguments are checked
+  while the statement is planned, so an unknown index or a query that does
+  not parse fails the statement with `invalid_request` before any row is
+  read. The search itself runs when the table is first read, and the hits'
+  record ids are resolved a batch at a time as rows are returned.
+- **Every match.** To count, group or join every match, give a limit at
+  least as large as the matches, such as `1000000000`. Only the hits the
+  statement reads are resolved to records.
+- **In DML.** An `INSERT`, `UPDATE` or `DELETE` that reads `text_search`
+  depends on the whole tenant (see [Writing data](#writing-data)).
 
 Joined to the index's label on `__id`, the hits' records are fetched
-directly, and a filter on the label that an index answers drops the hits it
-excludes first. When the text index [includes](../indexes-and-search/full-text-search.md#included-columns)
+directly, best first, and a `LIMIT` above the join is kept, with
+or without `ORDER BY`. A filter on the label that an index answers drops the
+hits it excludes before any record is read; the other conditions are checked
+on each record. When the text index [includes](../indexes-and-search/full-text-search.md#included-columns)
 the label columns a statement counts, groups, filters or orders by, the index
 answers it without reading the records:
 
@@ -218,9 +252,17 @@ WHERE l.service = 'checkout' AND l.ts >= '2025-09-23T00:00:00Z'
 GROUP BY l.severity;
 ```
 
-`EXPLAIN` shows `TextAnswerExec` for such a plan.
+`EXPLAIN` shows `TextAnswerExec` for such a plan, `TextJoinExec` for a join
+that reads the records, and `TextHitsExec` for the hits read on their own.
 
-`EXPLAIN` is accepted and returns DataFusion's plan.
+The statement's [deadline](#limits) stops `text_search`: it is checked
+before the search, when the search returns, and before each batch of hits
+is read or joined; past it the statement fails with `cancelled` (`57014`
+over pgwire). The index search itself runs to its end once started, so one
+costly search (a pattern starting with `*` reads every term of the index)
+can run past the deadline by its own duration before the statement stops.
+See [Full-text search](../indexes-and-search/full-text-search.md#from-statement-languages)
+for the other statement languages.
 
 ### Large labels
 
