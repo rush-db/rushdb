@@ -225,10 +225,11 @@ impl Bulk {
 pub struct TextIndexes {
     store: Arc<rushdb_storage::Store>,
     open: Mutex<HashMap<(TenantId, u32), Arc<OpenIndex>>>,
-    /// Indexes whose files [`Self::remove`] deleted in this process. Index
-    /// ids are never reused, so an applier that read the catalog before the
-    /// drop must not open one again: opening creates its directory. Locked
-    /// inside `open`.
+    /// Indexes whose files [`Self::remove`] deleted in this process. An
+    /// applier that read the catalog before the drop must not open one
+    /// again: opening creates its directory. Ids are reused only after a
+    /// purge, which forgets the tenant's entries ([`Self::remove_tenant`]).
+    /// Locked inside `open`.
     dropped: Mutex<HashSet<(TenantId, u32)>>,
     /// Held shared by everything that writes or removes index files, and
     /// exclusively by [`Self::paused`]: a base backup copies the files with
@@ -470,16 +471,22 @@ impl TextIndexes {
         }
     }
 
-    /// Forget and delete every text index of a purged tenant.
+    /// Forget and delete every text index of a purged tenant, dropped ones
+    /// included: a purge starts the tenant's index ids over, so an index
+    /// declared after it may take the id of one dropped before it.
     ///
     /// # Errors
     /// Returns an error if the tenant's directory cannot be removed.
     pub fn remove_tenant(&self, tenant: TenantId) -> Result<(), String> {
         let _gate = self.gate.read().map_err(|_| "text index gate poisoned")?;
-        self.open
-            .lock()
-            .map_err(|_| "text index cache poisoned")?
-            .retain(|(owner, _), _| *owner != tenant);
+        {
+            let mut open = self.open.lock().map_err(|_| "text index cache poisoned")?;
+            open.retain(|(owner, _), _| *owner != tenant);
+            self.dropped
+                .lock()
+                .map_err(|_| "text index cache poisoned")?
+                .retain(|(owner, _)| *owner != tenant);
+        }
         match self.store.data_dir() {
             Some(data) => {
                 let dir = data

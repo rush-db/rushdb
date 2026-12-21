@@ -1434,3 +1434,30 @@ fn finishing_the_bulk_writer_releases_its_heap() {
     drop(text);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// A purge starts the tenant's index ids over, so a text index declared
+/// after it can take the id of one dropped before it: that index builds and
+/// answers instead of being refused as dropped.
+#[test]
+fn a_text_index_declared_after_a_purge_can_reuse_a_dropped_id() {
+    let (lmpg, text) = setup();
+    let dropped = define(
+        &lmpg,
+        "articles",
+        "Article",
+        "*",
+        TextConsistency::Immediate,
+    );
+    article(&lmpg, "graph", "corpus");
+    assert_eq!(search(&lmpg, &text, "articles", "graph").0.len(), 1);
+    lmpg.drop_index("articles").unwrap();
+    while lmpg.index_step(dropped, 7).unwrap() != IndexStep::Finished {}
+    text.remove(TENANT, dropped).unwrap();
+    lmpg.purge_tenant().unwrap();
+    text.remove_tenant(TENANT).unwrap();
+
+    let note = article(&lmpg, "graph again", "corpus");
+    let declared = define(&lmpg, "notes", "Article", "*", TextConsistency::Immediate);
+    assert_eq!(declared, dropped, "the purge started the index ids over");
+    assert_eq!(search(&lmpg, &text, "notes", "graph").0, vec![note.ordinal]);
+}

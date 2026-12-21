@@ -4,6 +4,18 @@ This project follows [Semantic Versioning](https://semver.org/). Release notes
 describe observable engine and protocol changes; migration instructions belong
 in [`docs/manual/operations/upgrading-from-2x.md`](docs/manual/operations/upgrading-from-2x.md).
 
+## Unreleased
+
+### Fixed
+
+- **A text index declared after `purgeTenant` builds.** A purge starts the
+  tenant's index ids over, but the server still remembered the text indexes
+  dropped before it, so a text index that took one of their ids was never
+  built, and every search of it failed with `internal execution error`
+  until the server restarted. It happened only when a tenant dropped a
+  text index, was purged and declared a text index again in the same server
+  run. Introduced in 3.0.18.
+
 ## 3.0.21 — 2026-12-16
 
 A patch release: full-text queries gain prefix, wildcard, fuzzy and
