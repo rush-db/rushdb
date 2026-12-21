@@ -100,12 +100,25 @@ def call(port, method, path, body=None, tenant=None):
 
 
 def execute(port, operation, tenant=None):
-    status, text = call(
-        port, "POST", "/protocol/v1/execute",
-        {"protocolVersion": 1, "context": {"scope": tenant} if tenant else {},
-         "operation": operation},
-        tenant,
-    )
+    # The workload reads its text index right after declaring it; a release
+    # may answer 503 (retryable) while that index builds, so retry for a minute.
+    deadline = time.time() + 60
+    while True:
+        status, text = call(
+            port, "POST", "/protocol/v1/execute",
+            {"protocolVersion": 1, "context": {"scope": tenant} if tenant else {},
+             "operation": operation},
+            tenant,
+        )
+        if status != 503 or time.time() > deadline:
+            break
+        try:
+            retryable = json.loads(text)["error"]["retryable"] is True
+        except (ValueError, KeyError, TypeError):
+            retryable = False
+        if not retryable:
+            break
+        time.sleep(0.2)
     if status != 200:
         raise SystemExit(f"{operation['kind']} failed with {status}: {text}")
     return json.loads(text)["response"]
