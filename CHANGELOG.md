@@ -4,7 +4,9 @@ This project follows [Semantic Versioning](https://semver.org/). Release notes
 describe observable engine and protocol changes; migration instructions belong
 in [`docs/manual/operations/upgrading-from-2x.md`](docs/manual/operations/upgrading-from-2x.md).
 
-## Unreleased
+## 3.0.22 — 2026-12-21
+
+A patch release with one fix for text indexes.
 
 ### Fixed
 
