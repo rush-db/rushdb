@@ -1004,6 +1004,10 @@ impl VectorEngine {
                 };
                 let target_status = if !source_alive {
                     BindingStatus::Retired
+                } else if b.status == BindingStatus::Retired {
+                    // Retiring queued the vector for reclamation: a source
+                    // that returns needs a new vector.
+                    BindingStatus::Stale
                 } else if b.source_hash_tracked {
                     match source_hash(
                         txn,

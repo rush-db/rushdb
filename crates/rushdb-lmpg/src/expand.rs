@@ -647,9 +647,10 @@ pub fn expand_commit(ci: u64, batch: &CommitBatch, txn: &mut Txn) -> Result<(), 
                         binding.vector_slot + 1,
                     )?;
                 }
-                let status = if *expect_live_hash {
+                let retired = rushdb_types::occurrence::BindingStatus::Retired;
+                let mut status = if *expect_live_hash {
                     match lookup_live_hash(txn, t, binding)? {
-                        None => rushdb_types::occurrence::BindingStatus::Retired,
+                        None => retired,
                         Some(h) if h != binding.source_hash => {
                             rushdb_types::occurrence::BindingStatus::Stale
                         }
@@ -658,6 +659,19 @@ pub fn expand_commit(ci: u64, batch: &CommitBatch, txn: &mut Txn) -> Result<(), 
                 } else {
                     binding.status
                 };
+                let was_retired = previous.as_ref().is_some_and(|old| old.status == retired);
+                if status == retired && (!was_retired || vector.is_some()) {
+                    // Retiring frees the slot as a re-bind does: deleted, with
+                    // history, once the GC floor passes this commit.
+                    txn.put(
+                        emb_reclaim_key(t, ci, binding.space_id, binding.vector_slot),
+                        emb_reclaim_value(ci, binding.space_id, binding.vector_slot),
+                    );
+                } else if was_retired && vector.is_none() && status != retired {
+                    // The retirement queued this slot for reclamation: the
+                    // binding needs a new vector before it serves again.
+                    status = rushdb_types::occurrence::BindingStatus::Stale;
+                }
                 let mut to_store = binding.clone();
                 to_store.status = status;
                 txn.put(bkey, to_store.encode_value().to_vec());

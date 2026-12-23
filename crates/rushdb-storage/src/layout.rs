@@ -83,7 +83,8 @@ fn shard_name(path: &Path, shard: usize) -> String {
     }
 }
 
-fn shard_path(path: &Path, shard: usize) -> PathBuf {
+/// The file of `shard`: shard 0 keeps the single-file name, shard N adds `-N`.
+pub(crate) fn shard_path(path: &Path, shard: usize) -> PathBuf {
     if shard == 0 {
         path.to_path_buf()
     } else {

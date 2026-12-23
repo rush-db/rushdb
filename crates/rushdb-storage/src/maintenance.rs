@@ -2,7 +2,7 @@
 //! All fallible operations consult store health before accessing shared state.
 
 use super::{
-    wal, Op, Ordering, ReadLimits, ScanProjection, StorageError, StorageStatistics, Store,
+    layout, wal, Op, Ordering, ReadLimits, ScanProjection, StorageError, StorageStatistics, Store,
     RETENTION_CURSOR_KEY,
 };
 
@@ -485,13 +485,18 @@ impl Store {
         }
     }
 
-    /// Apparent size of the primary durable file, if this store is
-    /// disk-backed. Operator metric only; not a durability or capacity input.
+    /// Apparent size of the durable files, every shard summed, if this store
+    /// is disk-backed and each shard file can be read. Feeds the operator
+    /// metric and the idle-compaction growth gate; not a durability or
+    /// capacity input.
     ///
     /// Lock poisoning fences the store until reopen.
     pub fn storage_file_bytes(&self) -> Option<u64> {
         let path = self.health.cleanup(self.data_path.lock()).clone()?;
-        std::fs::metadata(path).ok().map(|meta| meta.len())
+        (0..self.resource_config.shard_count).try_fold(0u64, |total, shard| {
+            let meta = std::fs::metadata(layout::shard_path(&path, shard)).ok()?;
+            Some(total.saturating_add(meta.len()))
+        })
     }
 
     /// Durable byte accounting by key family (see [`StorageStatistics`]).

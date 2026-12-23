@@ -436,8 +436,8 @@ pub struct Store {
     /// Resumable GC cursor: the last history key the background worker
     /// processed. `None` means no sweep is in progress.
     gc_cursor: Mutex<Option<Vec<u8>>>,
-    /// Primary durable file path (shard 0), set by `attach_redb`. Used only
-    /// for operator-facing size metrics.
+    /// Primary durable file path (shard 0), set by `attach_redb`; the other
+    /// shard files are named from it ([`layout::shard_path`]).
     data_path: Mutex<Option<std::path::PathBuf>>,
     /// Copy-on-write state of the data files, recorded at open.
     copy_on_write: Mutex<Option<CopyOnWrite>>,

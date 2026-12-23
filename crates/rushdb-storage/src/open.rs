@@ -231,15 +231,7 @@ impl Store {
             .map_err(|e| StorageError::ResourceExhausted(e.to_string()))?;
         let mut backends: Vec<Option<Arc<dyn StorageBackend>>> = Vec::with_capacity(shard_count);
         for shard in 0..shard_count {
-            // Shard 0 keeps the historical single-file name; shard N uses a
-            // suffixed file. With shard_count == 1 the layout is unchanged.
-            let shard_path = if shard == 0 {
-                path.to_path_buf()
-            } else {
-                let mut os = path.as_os_str().to_os_string();
-                os.push(format!("-{shard}"));
-                std::path::PathBuf::from(os)
-            };
+            let shard_path = layout::shard_path(path, shard);
             // Split the configured page cache across physical shards.
             let shard_cache_bytes = self.resource_config.page_cache_bytes / shard_count;
             let cache = cache_pool

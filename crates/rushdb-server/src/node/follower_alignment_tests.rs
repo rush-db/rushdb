@@ -158,3 +158,99 @@ fn a_follower_running_its_background_jobs_keeps_the_leaders_log() {
     assert_eq!(first_divergence(&leader, &follower), None);
     std::fs::remove_dir_all(&root).ok();
 }
+
+/// The leader reclaims a deleted record's vector by its own history floor,
+/// which does not see a follower's pinned reads. The reclamation keeps
+/// history, so a view the follower pinned before the delete still reads the
+/// vector after the reclamation reaches it.
+#[test]
+fn a_follower_view_pinned_before_a_delete_reads_the_vector_after_reclaim() {
+    use rushdb_protocol::{VectorIndexDefinition, VectorItem};
+    let root = rushdb_storage::TempPath::dir("follower-reclaim");
+    let (leader_dir, follower_dir) = (root.join("leader"), root.join("follower"));
+    std::fs::create_dir_all(&leader_dir).unwrap();
+    std::fs::create_dir_all(&follower_dir).unwrap();
+
+    let leader = Arc::new(Node::bootstrap(&mut config(&leader_dir)).unwrap());
+    leader
+        .scope()
+        .create_vector_index(&VectorIndexDefinition {
+            name: Some("emb".into()),
+            label: "Doc".into(),
+            property: "embedding".into(),
+            dimensions: 2,
+            similarity: "cosine".into(),
+            model: None,
+            owner: None,
+        })
+        .unwrap();
+    let id = leader
+        .scope()
+        .create_record("Doc", &json!({ "body": "gone soon" }), &[], &json!({}))
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    leader
+        .scope()
+        .upsert_vector_index(
+            "emb",
+            &[VectorItem {
+                record_id: id.clone(),
+                vector: vec![1.0, 0.0],
+                source_hash: None,
+                index_generation: None,
+            }],
+        )
+        .unwrap();
+    let leader_port = serve(&leader, config(&leader_dir));
+    let mut follower_cfg = config(&follower_dir);
+    follower_cfg.resources.replica_of = Some(format!("http://127.0.0.1:{leader_port}"));
+    follower_cfg.resources.replica_id = "f-reclaim".into();
+    let follower = Arc::new(Node::bootstrap(&mut follower_cfg).unwrap());
+    serve(&follower, follower_cfg);
+    let caught_up = |target: u64| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while follower.committed_version() < target {
+            assert!(std::time::Instant::now() < deadline, "follower caught up");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    caught_up(leader.committed_version());
+
+    let engine = rushdb_vector::VectorEngine::new(Arc::new(rushdb_lmpg::Lmpg::new(
+        follower.store(),
+        rushdb_types::ids::TenantId::SINGLE,
+    )));
+    let space = engine.lookup_space_by_alias("emb").unwrap().unwrap();
+    let slot = engine.bindings_of(space.space_id).unwrap()[0].vector_slot;
+    let key = rushdb_types::keys::emb_vector_key(
+        rushdb_types::ids::TenantId::SINGLE,
+        space.space_id,
+        slot,
+    );
+    let pinned = follower
+        .store()
+        .read_at(follower.committed_version())
+        .unwrap();
+    let bytes = pinned
+        .get(&key)
+        .unwrap()
+        .expect("the follower holds the vector");
+
+    leader.scope().delete_record(&id).unwrap();
+    leader.scope().revalidate_vector_index("emb").unwrap();
+    leader.store().gc(u64::MAX).unwrap();
+    assert!(leader.reclaim_vector_slots(u64::MAX).unwrap() >= 1);
+    assert!(leader.store().try_get(&key).unwrap().is_none());
+    caught_up(leader.committed_version());
+
+    assert!(
+        follower.store().try_get(&key).unwrap().is_none(),
+        "reclaimed on the follower"
+    );
+    assert_eq!(pinned.get(&key).unwrap(), Some(bytes));
+    assert_eq!(first_divergence(&leader, &follower), None);
+    drop(pinned);
+    std::fs::remove_dir_all(&root).ok();
+}
