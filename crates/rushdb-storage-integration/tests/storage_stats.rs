@@ -332,3 +332,48 @@ fn a_file_over_the_cap_is_compacted_online() {
     assert!(written.applied_bytes > written.wal_bytes_appended / 4);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// A sharded store's size is every shard file's, so a tenant whose data
+/// lands on shard 1 counts toward the size metric and the growth gate.
+#[test]
+fn file_bytes_and_the_growth_gate_count_every_shard() {
+    use std::time::Duration;
+    let tenant = (1..256)
+        .map(TenantId::from_ordinal)
+        .find(|t| rushdb_storage::resources::physical_shard_for(Some(t), 2) == 1)
+        .expect("a tenant routes to shard 1");
+    let dir = path("shards");
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("rushdb.redb");
+    let resources = rushdb_storage::resources::StorageResources {
+        shard_count: 2,
+        experimental_multi_shard: true,
+        ..Default::default()
+    };
+    let store = Arc::new(Store::open_with_resources(&db, resources).unwrap());
+    let primary_at_open = std::fs::metadata(&db).unwrap().len();
+    let lmpg = Lmpg::new(store.clone(), tenant);
+    for i in 0..COMMITS {
+        lmpg.create_record(
+            "S",
+            None,
+            vec![("u".into(), FieldChange::Set(json!(format!("{i:0>200}"))))],
+        )
+        .unwrap();
+    }
+    store.wait_materialized().unwrap();
+    store.checkpoint().unwrap();
+
+    let primary = std::fs::metadata(&db).unwrap().len();
+    let shard = std::fs::metadata(dir.join("rushdb.redb-1")).unwrap().len();
+    assert_eq!(store.storage_file_bytes(), Some(primary + shard));
+    assert_eq!(primary, primary_at_open, "the writes went to shard 1 only");
+    // Only shard 1 grew; the gate sees it.
+    assert!(matches!(
+        store.compact_if_needed(Duration::ZERO, 150, None).unwrap(),
+        CompactOutcome::Compacted(_)
+    ));
+    drop(lmpg);
+    drop(store);
+    std::fs::remove_dir_all(&dir).ok();
+}

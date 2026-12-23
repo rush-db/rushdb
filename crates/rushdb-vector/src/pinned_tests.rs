@@ -1062,6 +1062,166 @@ fn rebinding_reclaims_superseded_slots_once_the_floor_passes() {
 }
 
 #[test]
+fn deleting_a_record_reclaims_its_vector_slot_once_the_floor_passes() {
+    on_backends(|engine| {
+        let root = engine
+            .lmpg
+            .create_record(
+                "Doc",
+                None,
+                vec![("name".into(), FieldChange::Set(json!("a")))],
+            )
+            .unwrap();
+        let source = SourceRef {
+            kind: OwnerKind::Record,
+            owner_ord: root.ordinal,
+            pid: 0,
+            elem: 0,
+        };
+        let space = engine.ensure_space("retire", 2).unwrap();
+        let slot = engine.bind_external("retire", source, &[1., 0.]).unwrap();
+        let vector = emb_vector_key(engine.tenant(), space.space_id, slot);
+        engine.lmpg.delete_record(root).unwrap();
+        assert_eq!(engine.revalidate_bindings("retire").unwrap(), (0, 1));
+        let retired_ci = engine.store.committed_version();
+
+        // A pinned view from before the retirement may still read the slot.
+        let pinned = engine.store.read_at(retired_ci - 1).unwrap();
+        engine.store.gc(u64::MAX).unwrap();
+        assert_eq!(engine.reclaim_slots(u64::MAX).unwrap(), 0);
+        assert!(engine.store.try_get(&vector).unwrap().is_some());
+        drop(pinned);
+
+        engine.store.gc(u64::MAX).unwrap();
+        assert!(engine.reclaim_slots(u64::MAX).unwrap() >= 1);
+        assert!(
+            engine.store.try_get(&vector).unwrap().is_none(),
+            "a retired binding's vector is reclaimed"
+        );
+        assert_eq!(
+            engine.bindings_of(space.space_id).unwrap()[0].status,
+            BindingStatus::Retired
+        );
+    });
+}
+
+#[test]
+fn a_view_pinned_before_the_delete_still_reads_the_vector_after_reclaim() {
+    on_backends(|engine| {
+        let root = engine
+            .lmpg
+            .create_record(
+                "Doc",
+                None,
+                vec![("name".into(), FieldChange::Set(json!("a")))],
+            )
+            .unwrap();
+        let source = SourceRef {
+            kind: OwnerKind::Record,
+            owner_ord: root.ordinal,
+            pid: 0,
+            elem: 0,
+        };
+        let space = engine.ensure_space("pinned", 2).unwrap();
+        let slot = engine.bind_external("pinned", source, &[1., 0.]).unwrap();
+        let vector = emb_vector_key(engine.tenant(), space.space_id, slot);
+        let bytes = engine
+            .store
+            .try_get(&vector)
+            .unwrap()
+            .expect("vector stored");
+        let pinned = engine
+            .store
+            .read_at(engine.store.committed_version())
+            .unwrap();
+        engine.lmpg.delete_record(root).unwrap();
+        assert_eq!(engine.revalidate_bindings("pinned").unwrap(), (0, 1));
+
+        // A follower's pins are not in the leader's floor: apply the leader's
+        // reclamation as a follower does, with this view still pinned.
+        let t = engine.tenant();
+        let committed = engine
+            .store
+            .commit_for_tenant(&t, uuid_v7(), move |_ci, _txn| {
+                let mut batch = empty_batch(t);
+                batch.mutations.push(Mutation::ReclaimEmbeddingSlots {
+                    through_ci: u64::MAX,
+                });
+                Ok((batch, ()))
+            });
+        assert!(matches!(committed, Ok(CommitOutcome::Committed { .. })));
+        assert!(
+            engine.store.try_get(&vector).unwrap().is_none(),
+            "reclaimed"
+        );
+        assert_eq!(
+            pinned.get(&vector).unwrap(),
+            Some(bytes),
+            "the reclamation keeps history for views pinned before it"
+        );
+    });
+}
+
+#[test]
+fn a_retired_binding_whose_source_returns_needs_a_new_vector() {
+    on_backends(|engine| {
+        let root = engine
+            .lmpg
+            .create_record(
+                "Doc",
+                None,
+                vec![("name".into(), FieldChange::Set(json!("value")))],
+            )
+            .unwrap();
+        let source = SourceRef {
+            kind: OwnerKind::Record,
+            owner_ord: root.ordinal,
+            pid: 0,
+            elem: 0,
+        };
+        let space = engine.ensure_space("returns", 2).unwrap();
+        let slot = engine.bind("returns", source, &[1., 0.]).unwrap();
+        engine
+            .lmpg
+            .update_fields(root, vec![("name".into(), FieldChange::Delete)])
+            .unwrap();
+        assert_eq!(engine.revalidate_bindings("returns").unwrap(), (0, 1));
+        engine.store.gc(u64::MAX).unwrap();
+        engine.reclaim_slots(u64::MAX).unwrap();
+        let vector = emb_vector_key(engine.tenant(), space.space_id, slot);
+        assert!(engine.store.try_get(&vector).unwrap().is_none());
+
+        // The same value again: the binding's vector is gone, so it waits for
+        // a new one instead of serving a freed slot.
+        engine
+            .lmpg
+            .update_fields(
+                root,
+                vec![("name".into(), FieldChange::Set(json!("value")))],
+            )
+            .unwrap();
+        assert_eq!(engine.revalidate_bindings("returns").unwrap(), (1, 0));
+        assert_eq!(
+            engine.bindings_of(space.space_id).unwrap()[0].status,
+            BindingStatus::Stale
+        );
+        assert!(engine
+            .search_exact("returns", &[1., 0.], 1, Candidates::All)
+            .unwrap()
+            .is_empty());
+        let rebound = engine.bind("returns", source, &[1., 0.]).unwrap();
+        assert_ne!(rebound, slot);
+        assert_eq!(
+            engine
+                .search_exact("returns", &[1., 0.], 1, Candidates::All)
+                .unwrap()
+                .len(),
+            1
+        );
+    });
+}
+
+#[test]
 fn unrelated_commit_does_not_rebuild_a_space_generation() {
     // An unrelated global commit must not invalidate a space's cached
     // ANN generation; only a change to that space's bindings rebuilds it.

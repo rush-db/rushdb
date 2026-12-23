@@ -4,6 +4,23 @@ This project follows [Semantic Versioning](https://semver.org/). Release notes
 describe observable engine and protocol changes; migration instructions belong
 in [`docs/manual/operations/upgrading-from-2x.md`](docs/manual/operations/upgrading-from-2x.md).
 
+## Unreleased
+
+### Fixed
+
+- **Deleted records' vectors are reclaimed.** Deleting a record (or the
+  property an embedding was made from) retired its embedding bindings but
+  left their vectors stored for good, so disk used by deleted records'
+  vectors was never freed. Retiring a binding now queues its vector for
+  reclamation, like re-binding already did: it is deleted once no read can
+  still need it, and a view pinned before the deletion keeps reading it. A
+  binding whose source returns after its vector was reclaimed is `Stale`
+  and needs a new vector before searches return it.
+- **The storage size counts every shard.** On a store with more than one
+  storage shard, `rushdb_storage_file_bytes` and the growth check of idle
+  compaction read only the first shard's file, so growth in the others
+  went unseen. Both now sum every shard file.
+
 ## 3.0.22 — 2026-12-21
 
 A patch release with one fix for text indexes.
