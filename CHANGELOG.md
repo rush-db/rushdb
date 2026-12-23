@@ -16,6 +16,12 @@ in [`docs/manual/operations/upgrading-from-2x.md`](docs/manual/operations/upgrad
   still need it, and a view pinned before the deletion keeps reading it. A
   binding whose source returns after its vector was reclaimed is `Stale`
   and needs a new vector before searches return it.
+- **The first search of a new text index no longer fails.** Right after a
+  text index was declared, a background check could look at its directory
+  before its files were written, take the index for lost and rebuild it;
+  a search during that rebuild failed with `internal execution error`
+  instead of answering or reporting the index as building. The check now
+  skips an index the server has open. Introduced in 3.0.16.
 - **The storage size counts every shard.** On a store with more than one
   storage shard, `rushdb_storage_file_bytes` and the growth check of idle
   compaction read only the first shard's file, so growth in the others
