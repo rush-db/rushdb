@@ -306,11 +306,18 @@ impl TextIndexes {
 
     /// Whether the files of text index `id` are gone (a restore from a base
     /// that did not carry them, or a deleted directory): its documents must
-    /// be rebuilt. Always `false` for an in-memory store.
+    /// be rebuilt. Always `false` for an in-memory store, and for an index
+    /// this process holds open: opening one creates its directory before its
+    /// files, under the same lock.
     #[must_use]
     pub fn lost(&self, tenant: TenantId, id: u32) -> bool {
-        self.dir(tenant, id)
-            .is_some_and(|dir| !dir.join("meta.json").exists())
+        let Ok(open) = self.open.lock() else {
+            return false;
+        };
+        !open.contains_key(&(tenant, id))
+            && self
+                .dir(tenant, id)
+                .is_some_and(|dir| !dir.join("meta.json").exists())
     }
 
     /// Create an empty text index `id` (its files included), so that
@@ -387,6 +394,8 @@ impl TextIndexes {
         let index = match self.dir(tenant, id) {
             Some(dir) => {
                 std::fs::create_dir_all(&dir).map_err(err)?;
+                #[cfg(test)]
+                tests::DIR_CREATED.with(|hook| hook.borrow().as_ref().map(|hook| hook()));
                 let directory = tantivy::directory::MmapDirectory::open(&dir).map_err(err)?;
                 tantivy::Index::open_or_create(directory, schema).map_err(err)?
             }
@@ -1368,6 +1377,77 @@ mod tests {
     thread_local! {
         /// Collector passes `ranked` made on this thread.
         pub(super) static PASSES: Cell<usize> = const { Cell::new(0) };
+        /// Runs when this thread has created an index's directory, before
+        /// the index writes its files there.
+        pub(super) static DIR_CREATED: std::cell::RefCell<Option<Box<dyn Fn()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// An index being created has its directory before its `meta.json`: a
+    /// look for lost files in between must not take it for lost (it would
+    /// be rebuilt under a search's feet).
+    #[test]
+    fn an_index_being_created_is_not_lost() {
+        let path = rushdb_storage::TempPath::store("text-created");
+        let store = Arc::new(Store::open(&path).unwrap());
+        let lmpg = Lmpg::new(Arc::clone(&store), TenantId::from_ordinal(3));
+        let text = Arc::new(TextIndexes::new(store));
+        let def = lmpg
+            .define_index(
+                "notes",
+                "Note",
+                "body",
+                IndexKind::Text {
+                    consistency: TextConsistency::Immediate,
+                },
+            )
+            .unwrap();
+        while lmpg.index_step(def.id, 1_000).unwrap() != rushdb_lmpg::index::IndexStep::Finished {}
+        let (tenant, id) = (lmpg.tenant, def.id);
+        let checker = Arc::new(std::sync::Mutex::new(None));
+        let early = Arc::new(std::sync::Mutex::new(None::<bool>));
+        {
+            let (text, checker, early) =
+                (Arc::clone(&text), Arc::clone(&checker), Arc::clone(&early));
+            DIR_CREATED.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    let looking = Arc::clone(&text);
+                    *checker.lock().unwrap() = Some(std::thread::spawn(move || {
+                        let lost = looking.lost(tenant, id);
+                        tx.send(lost).ok();
+                        lost
+                    }));
+                    // Either it answers while the files are not written yet,
+                    // or it waits for the index to be created.
+                    *early.lock().unwrap() =
+                        rx.recv_timeout(std::time::Duration::from_millis(300)).ok();
+                }));
+            });
+        }
+        let view = lmpg.store.read_view().unwrap();
+        text.search(
+            tenant,
+            &view,
+            TextQuery {
+                index: "notes",
+                query: "anything",
+                opts: LexicalOptions::default(),
+                top_k: 10,
+                count: false,
+            },
+            None,
+        )
+        .unwrap();
+        DIR_CREATED.with(|hook| hook.borrow_mut().take());
+        assert_eq!(
+            *early.lock().unwrap(),
+            None,
+            "answered before the index was created"
+        );
+        let after = checker.lock().unwrap().take().unwrap().join().unwrap();
+        assert!(!after, "an index this process created is not lost");
+        drop(text);
     }
 
     #[test]
