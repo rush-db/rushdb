@@ -556,3 +556,85 @@ fn predicates_read_by_point_match_the_rebuilt_records() {
         assert_eq!(page.total_matched, expected.len() as u64, "{predicate}");
     }
 }
+
+/// Index entries a plan read, and the plan, for `where_` over label `A`.
+fn index_entry_reads(l: &Lmpg, where_: &serde_json::Value) -> (u64, IndexPlan) {
+    let snap: QuerySnapshot = Arc::new(l.store.read_view().unwrap());
+    let mut req = request(l, where_);
+    req.labels = vec!["A".into()];
+    // Accounting is switched on and left on: other tests in this binary may
+    // flip the global flag, and this thread's own tally is what is checked.
+    rushdb_storage::read_accounting::enable(true);
+    let _ = rushdb_storage::read_accounting::take_local();
+    let plan = index_candidates(l, &snap, &req).unwrap().expect("plan");
+    let reads = rushdb_storage::read_accounting::take_local()
+        .iter()
+        .filter(|((_, family), _)| family == "index-entry")
+        .map(|(_, count)| count)
+        .sum();
+    (reads, plan)
+}
+
+#[test]
+fn a_range_bounded_on_both_sides_scans_only_its_entries() {
+    let l = lmpg();
+    seed(&l, 4_000, &|seq| serde_json::json!({"n": seq}));
+    let def = l
+        .define_index("A_n", "A", "n", rushdb_types::index::IndexKind::Ordered)
+        .unwrap();
+    while l.index_step(def.id, 512).unwrap() != rushdb_lmpg::index::IndexStep::Finished {}
+    // Bounds from one object, across nested `AND`s, inclusive or not, and
+    // more than one on a side (the tightest decides the scan).
+    for (where_, expected) in [
+        (serde_json::json!({"n": {"$gte": 1_000, "$lte": 1_039}}), 40),
+        (serde_json::json!({"n": {"$gt": 1_000, "$lt": 1_039}}), 38),
+        (
+            serde_json::json!({"$and": [{"n": {"$gte": 2_000}}, {"$and": [{"n": {"$lt": 2_010}}]}]}),
+            10,
+        ),
+        (
+            serde_json::json!({"n": {"$gte": 100, "$lte": 3_500}, "$and": [{"n": {"$gt": 3_000}}, {"n": {"$lte": 3_019.5}}]}),
+            19,
+        ),
+    ] {
+        let (reads, plan) = index_entry_reads(&l, &where_);
+        assert!(plan.exact, "{where_}");
+        assert_eq!(plan.ords.len(), expected, "{where_}");
+        // About two reads an entry (the scan edges included) plus a few per
+        // scan; each half alone covers a thousand entries or more.
+        assert!(
+            reads <= 2 * (expected + 2) + 8,
+            "{where_}: {reads} index entries read"
+        );
+    }
+    // One side only is still a half-open scan.
+    let (reads, plan) = index_entry_reads(&l, &serde_json::json!({"n": {"$gte": 3_990}}));
+    assert_eq!(plan.ords.len(), 10);
+    assert!(reads <= 2 * 10 + 8, "{reads} index entries read");
+}
+
+#[test]
+fn a_range_over_an_array_property_matches_each_bound_on_any_element() {
+    // `[1, 100]` has an element `>= 40` and one `<= 60` but none inside
+    // `[40, 60]`: the bounds are read one by one, as the evaluator does.
+    let l = lmpg();
+    seed(&l, 200, &|seq| match seq {
+        0 => serde_json::json!({"n": [1, 100]}),
+        1 => serde_json::json!({"n": [45]}),
+        2 => serde_json::json!({"n": [10, 20]}),
+        _ => serde_json::json!({"n": seq + 1_000}),
+    });
+    let def = l
+        .define_index("A_n", "A", "n", rushdb_types::index::IndexKind::Ordered)
+        .unwrap();
+    while l.index_step(def.id, 512).unwrap() != rushdb_lmpg::index::IndexStep::Finished {}
+    let where_ = serde_json::json!({"n": {"$gte": 40, "$lte": 60}});
+    let (_, plan) = index_entry_reads(&l, &where_);
+    assert!(plan.exact);
+    let snap: QuerySnapshot = Arc::new(l.store.read_view().unwrap());
+    let mut req = request(&l, &where_);
+    req.force_scan = true;
+    let scanned = matching_ordinals(&l, &req, &|| false, snap).unwrap();
+    assert_eq!(scanned.len(), 2);
+    assert_eq!(plan.ords.into_iter().collect::<Vec<u64>>(), scanned);
+}

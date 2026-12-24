@@ -4,6 +4,21 @@ This project follows [Semantic Versioning](https://semver.org/). Release notes
 describe observable engine and protocol changes; migration instructions belong
 in [`docs/manual/operations/upgrading-from-2x.md`](docs/manual/operations/upgrading-from-2x.md).
 
+## Unreleased
+
+### Fixed
+
+- **A range bounded on both sides reads only the values inside it.** A
+  filter such as `{price: {$gte: 10, $lte: 20}}`, the same bounds across
+  nested `$and`s, or SQL `price BETWEEN 10 AND 20` was planned as two
+  half-open ranges, each reading from its bound to the end of the
+  property's values, and then intersected: a narrow range over a large
+  label read a large part of it, slower than a scan. The bounds of one
+  property now plan as one range, read from an ordered index between them
+  when one is declared. Results are unchanged: a property some record holds
+  as an array is still matched bound by bound, as each bound matches any of
+  its values.
+
 ## 3.0.23 — 2026-12-24
 
 A patch release: deleted records' vectors are reclaimed, the first search

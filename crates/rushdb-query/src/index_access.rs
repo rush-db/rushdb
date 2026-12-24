@@ -12,7 +12,7 @@ use rushdb_types::index::IndexDef;
 use rushdb_types::model::LogicalType;
 use rushdb_types::value::{normalize_name, Scalar};
 
-use crate::planner::{scalar_variants, BoundedOwners, OwnerSet, RangeBound, RangeOp};
+use crate::planner::{range_bounds, scalar_variants, BoundedOwners, OwnerSet, RangeBound, RangeOp};
 use crate::{Expr, FieldPred, QueryError};
 
 type Json = serde_json::Value;
@@ -118,32 +118,39 @@ fn equal<R: TryRead>(
     Ok(Some(owners))
 }
 
-/// Owners holding a value of an ordered type satisfying `op bound`.
+/// Owners holding a value of an ordered type satisfying every bound: one
+/// scan per type, from the tightest lower bound to the tightest upper one.
 fn range<R: TryRead>(
     snap: &R,
     tenant: TenantId,
     defs: &[IndexDef],
-    op: RangeOp,
-    bound: &serde_json::Value,
+    bounds: &[(RangeOp, &serde_json::Value)],
     owner_limit: usize,
 ) -> Result<Option<OwnerSet>, QueryError> {
     let mut owners = OwnerSet::new();
-    let above = matches!(op, RangeOp::Gt | RangeOp::Gte);
-    for ty in LogicalType::ALL.into_iter().filter(|ty| ty.rangeable()) {
-        let Some(range_bound) = RangeBound::of(ty, bound) else {
-            continue;
-        };
+    'types: for ty in LogicalType::ALL.into_iter().filter(|ty| ty.rangeable()) {
         let tag = logical_tag(ty);
-        // Bound the scan at the bound's encoding, rounded outward for the
+        // Bound the scan at each bound's encoding, rounded outward for the
         // integer domain; the exact comparison happens on each entry.
-        let Some(edge) = entry_of(ty, &range_bound.edge(ty, above)) else {
+        let (mut start, mut end) = (vec![tag], vec![tag + 1]);
+        let mut typed = Vec::with_capacity(bounds.len());
+        for &(op, bound) in bounds {
+            let Some(range_bound) = RangeBound::of(ty, bound) else {
+                continue 'types;
+            };
+            let Some(edge) = entry_of(ty, &range_bound.edge(ty, op.lower())) else {
+                continue 'types;
+            };
+            if op.lower() {
+                start = start.max(edge);
+            } else {
+                end = end.min(rushdb_storage::prefix_range(&edge).1);
+            }
+            typed.push((op, range_bound));
+        }
+        if start >= end {
             continue;
-        };
-        let (start, end) = if above {
-            (edge, vec![tag + 1])
-        } else {
-            (vec![tag], rushdb_storage::prefix_range(&edge).1)
-        };
+        }
         scan(
             snap,
             tenant,
@@ -152,8 +159,9 @@ fn range<R: TryRead>(
             &|entry| {
                 entry.split_first().is_some_and(|(&found, payload)| {
                     found == tag
-                        && decode_order_preserving(ty, payload)
-                            .is_ok_and(|scalar| range_bound.matches(&scalar, op))
+                        && decode_order_preserving(ty, payload).is_ok_and(|scalar| {
+                            typed.iter().all(|(op, bound)| bound.matches(&scalar, *op))
+                        })
                 })
             },
             &mut owners,
@@ -228,14 +236,13 @@ fn within<R: TryRead>(
 
 /// The leaf's property name when an ordered index can answer it.
 fn indexed_property(expr: &Expr) -> Option<&str> {
+    if let Some((name, _)) = range_bounds(expr) {
+        return Some(name);
+    }
     match expr {
         Expr::Field(
             FieldPred::Eq(name, _)
             | FieldPred::In(name, _)
-            | FieldPred::Gt(name, _)
-            | FieldPred::Gte(name, _)
-            | FieldPred::Lt(name, _)
-            | FieldPred::Lte(name, _)
             | FieldPred::StartsWith(name, _)
             | FieldPred::Within(name, _),
         ) => Some(name),
@@ -362,6 +369,9 @@ fn leaf_owners_uncached<R: TryRead>(
     owner_limit: usize,
 ) -> Result<Option<OwnerSet>, QueryError> {
     let defs = defs.to_vec();
+    if let Some((_, bounds)) = range_bounds(expr) {
+        return range(snap, tenant, &defs, &bounds, owner_limit);
+    }
     match expr {
         Expr::Field(FieldPred::Eq(_, value)) if !value.is_null() => equal(
             snap,
@@ -372,18 +382,6 @@ fn leaf_owners_uncached<R: TryRead>(
         ),
         Expr::Field(FieldPred::In(_, values)) if values.iter().all(|v| !v.is_null()) => {
             equal(snap, tenant, &defs, values, owner_limit)
-        }
-        Expr::Field(FieldPred::Gt(_, bound)) => {
-            range(snap, tenant, &defs, RangeOp::Gt, bound, owner_limit)
-        }
-        Expr::Field(FieldPred::Gte(_, bound)) => {
-            range(snap, tenant, &defs, RangeOp::Gte, bound, owner_limit)
-        }
-        Expr::Field(FieldPred::Lt(_, bound)) => {
-            range(snap, tenant, &defs, RangeOp::Lt, bound, owner_limit)
-        }
-        Expr::Field(FieldPred::Lte(_, bound)) => {
-            range(snap, tenant, &defs, RangeOp::Lte, bound, owner_limit)
         }
         Expr::Field(FieldPred::StartsWith(_, prefix)) => {
             starts_with(snap, tenant, &defs, prefix, owner_limit)
