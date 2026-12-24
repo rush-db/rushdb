@@ -560,3 +560,96 @@ fn planner_uses_only_ready_indexes() {
     lmpg.drop_index("A_n").unwrap();
     assert_eq!(explain(&lmpg), None, "a dropping index is not a candidate");
 }
+
+/// A range bounded on both sides plans as one closed range. Over integers
+/// and floats under one property, values of other types (strings, dates,
+/// booleans), nulls, missing values and arrays (on label `B` only), random
+/// closed ranges, inclusive or not, with extra bounds and nested `$and`s,
+/// match the scan, with and without declared ordered indexes.
+#[test]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "the fixture divides small random integers into f64 values and bounds"
+)]
+fn closed_ranges_match_the_scan_oracle() {
+    let lmpg = Lmpg::new(
+        Arc::new(Store::new_in_memory()),
+        TenantId::from_ordinal(990),
+    );
+    let mut state = 0x0C10_5ED0_u64;
+    let mut next = move || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        state >> 33
+    };
+    for i in 0..400u64 {
+        let label = if i % 4 == 0 { "B" } else { "A" };
+        let m = match next() % 10 {
+            0 => Some(json!(format!("{}", next() % 50))),
+            1 => Some(json!(format!("2024-01-{:02}T00:00:00Z", 1 + next() % 28))),
+            2 => Some(json!(next() % 2 == 0)),
+            3 => None,
+            4 => Some(Value::Null),
+            5 | 6 => Some(json!((next() % 200) as f64 / 4.0)),
+            _ => Some(json!(next() % 50)),
+        };
+        let mut fields: Vec<(String, FieldChange)> = Vec::new();
+        match m {
+            Some(Value::Null) => fields.push(("m".into(), FieldChange::ExplicitNull)),
+            Some(value) => fields.push(("m".into(), FieldChange::Set(value))),
+            None => {}
+        }
+        let a = if label == "B" && i % 8 == 0 {
+            json!([next() % 50, next() % 50])
+        } else {
+            json!(next() % 50)
+        };
+        fields.push(("a".into(), FieldChange::Set(a)));
+        lmpg.create_record(label, None, fields).unwrap();
+    }
+    let bound = |next: &mut dyn FnMut() -> u64| match next() % 6 {
+        0 => json!((next() % 220) as f64 / 4.0 - 2.0),
+        1 => json!(format!("2024-01-{:02}T00:00:00Z", 1 + next() % 28)),
+        _ => json!(next() % 55),
+    };
+    let mut cases = vec![
+        json!({"a": {"$gte": 40, "$lte": 60}}),
+        json!({"m": {"$gt": 10, "$lt": 10}}),
+        json!({"m": {"$gte": 10, "$lte": 10}}),
+        json!({"m": {"$gte": 30, "$lte": 10}}),
+        json!({"m": {"$gte": 5, "$lte": "2024-01-10T00:00:00Z"}}),
+        json!({"m": {"$gte": "2024-01-05T00:00:00Z", "$lt": "2024-01-20T00:00:00Z"}}),
+    ];
+    for _ in 0..160 {
+        let field = if next() % 3 == 0 { "a" } else { "m" };
+        let lower = if next() % 2 == 0 { "$gte" } else { "$gt" };
+        let upper = if next() % 2 == 0 { "$lte" } else { "$lt" };
+        let (lo, hi) = (bound(&mut next), bound(&mut next));
+        cases.push(match next() % 3 {
+            0 => json!({field: {lower: lo, upper: hi}}),
+            1 => json!({"$and": [{field: {lower: lo}}, {"$and": [{field: {upper: hi}}]}]}),
+            _ => {
+                json!({field: {lower: lo, upper: hi}, "$and": [{field: {"$gt": bound(&mut next)}}]})
+            }
+        });
+    }
+    let check = |lmpg: &Lmpg, stage: &str| {
+        for labels in [vec![], vec!["A"], vec!["B"], vec!["A", "B"]] {
+            for case in &cases {
+                let mut document = json!({"where": case});
+                if !labels.is_empty() {
+                    document["labels"] = json!(labels);
+                }
+                assert_paths(lmpg, &document, &format!("{stage} {labels:?}"));
+            }
+        }
+    };
+    check(&lmpg, "unindexed");
+    for label in ["A", "B"] {
+        for property in ["m", "a"] {
+            declare_ready(&lmpg, label, property);
+        }
+    }
+    check(&lmpg, "indexed");
+}

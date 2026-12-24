@@ -11,11 +11,13 @@ mod explain;
 mod leaf_walk;
 #[cfg(test)]
 mod leaf_walk_tests;
+mod ranges;
 mod values;
 pub(super) use expansion::{expansions, target_estimate};
 pub use explain::{explain_cardinality, explain_expansion, explain_walk};
 pub(crate) use leaf_walk::typed_pids;
 use leaf_walk::{each_presence_owner, owners_matching, owners_within};
+pub(crate) use ranges::range_bounds;
 use values::{estimate_values, owners_for_values};
 
 /// Index-only candidate plan for a `where` conjunction. Eligible positive
@@ -106,6 +108,8 @@ pub(super) fn index_candidates_with_budget(
     if leaves.is_empty() {
         return Ok(None);
     }
+    let (mut leaves, closed) = ranges::merge_closed(leaves);
+    leaves.extend(closed.iter());
     let mut eligible: Vec<(u64, &Expr)> = Vec::new();
     let mut residual: Vec<Expr> = Vec::new();
     let mut has_residual = false;
@@ -346,47 +350,33 @@ fn leaf_estimate<R: TryRead>(
         ) => Some(u64::MAX),
         // A bounded estimate from the on-demand value distribution
         // (never surfaced as EXPLAIN's exact field, see `is_range_leaf`).
-        Expr::Field(FieldPred::Gt(name, bound)) => {
-            range_leaf_estimate(snap, tenant, name, RangeOp::Gt, bound)?
-        }
-        Expr::Field(FieldPred::Gte(name, bound)) => {
-            range_leaf_estimate(snap, tenant, name, RangeOp::Gte, bound)?
-        }
-        Expr::Field(FieldPred::Lt(name, bound)) => {
-            range_leaf_estimate(snap, tenant, name, RangeOp::Lt, bound)?
-        }
-        Expr::Field(FieldPred::Lte(name, bound)) => {
-            range_leaf_estimate(snap, tenant, name, RangeOp::Lte, bound)?
-        }
-        _ => None,
+        _ => match ranges::range_bounds(expr) {
+            Some((name, bounds)) => range_leaf_estimate(snap, tenant, name, &bounds)?,
+            None => None,
+        },
     })
 }
 
-/// Whether `expr` is a range leaf (`Gt`/`Gte`/`Lt`/`Lte`). Used to exclude
-/// range leaves from [`explain_cardinality`] *structurally* — not by
-/// coincidentally filtering on the `u64::MAX` sentinel value — so a future
-/// improvement to the histogram estimate can never silently leak an
-/// approximation into EXPLAIN's exact `estimatedCardinality` field.
+/// Whether `expr` is a range leaf (`Gt`/`Gte`/`Lt`/`Lte`, or a closed range
+/// of them). Used to exclude range leaves from [`explain_cardinality`]
+/// *structurally* — not by coincidentally filtering on the `u64::MAX`
+/// sentinel value — so a future improvement to the histogram estimate can
+/// never silently leak an approximation into EXPLAIN's exact
+/// `estimatedCardinality` field.
 fn is_range_leaf(expr: &Expr) -> bool {
-    matches!(
-        expr,
-        Expr::Field(
-            FieldPred::Gt(..) | FieldPred::Gte(..) | FieldPred::Lt(..) | FieldPred::Lte(..)
-        )
-    )
+    ranges::range_bounds(expr).is_some()
 }
 
 /// Resolves a range leaf's selectivity against the value distribution of the
 /// property, computed on demand from the value dictionary:
 /// `(estimated owners, owner-occurrences the distribution covers)` for the
 /// first numeric typed definition that holds values, or `None` when none
-/// does.
+/// does. A closed range estimates each side and counts what they share.
 fn range_leaf_histogram_estimate<R: TryRead>(
     snap: &R,
     tenant: rushdb_types::ids::TenantId,
     name: &str,
-    op: RangeOp,
-    bound: &Json,
+    bounds: &[(RangeOp, &Json)],
 ) -> Result<Option<(u64, u64)>, QueryError> {
     let norm = normalize(name);
     if norm.is_empty() || rushdb_types::value::is_reserved_name(name) {
@@ -395,8 +385,7 @@ fn range_leaf_histogram_estimate<R: TryRead>(
     let Some(fid) = family_id(snap, tenant, &norm)? else {
         return Ok(None);
     };
-    let above = matches!(op, RangeOp::Gt | RangeOp::Gte);
-    for ty in LogicalType::ALL.into_iter().filter(|ty| ty.rangeable()) {
+    'types: for ty in LogicalType::ALL.into_iter().filter(|ty| ty.rangeable()) {
         let Some(pid) = property_id(snap, tenant, fid, ty)? else {
             continue;
         };
@@ -410,21 +399,38 @@ fn range_leaf_histogram_estimate<R: TryRead>(
         else {
             continue;
         };
-        let Some(range_bound) = RangeBound::of(ty, bound) else {
-            continue;
-        };
-        let Ok(enc) =
-            rushdb_types::encoding::encode_order_preserving(ty, &range_bound.edge(ty, above))
-        else {
-            continue;
-        };
+        let mut typed = Vec::with_capacity(bounds.len());
+        for &(op, bound) in bounds {
+            let Some(range_bound) = RangeBound::of(ty, bound) else {
+                continue 'types;
+            };
+            let Ok(enc) = rushdb_types::encoding::encode_order_preserving(
+                ty,
+                &range_bound.edge(ty, op.lower()),
+            ) else {
+                continue 'types;
+            };
+            typed.push((op, range_bound, enc));
+        }
         // Few distinct values is where bucket interpolation is weakest and an
         // exact dictionary sum is cheapest (a partial walk saw too few to know).
         if !hist.partial && hist.distinct <= LOW_CARDINALITY_EXACT_THRESHOLD {
-            let exact = exact_low_cardinality_range_count(snap, tenant, pid, ty, op, &range_bound)?;
+            let exact = exact_low_cardinality_range_count(snap, tenant, pid, ty, &typed)?;
             return Ok(Some((exact, hist.total())));
         }
-        return Ok(Some((hist.estimate(&enc, above), hist.total())));
+        let side = |lower: bool| {
+            typed
+                .iter()
+                .filter(|(op, _, _)| op.lower() == lower)
+                .map(|(_, _, enc)| hist.estimate(enc, lower))
+                .min()
+        };
+        let estimate = match (side(true), side(false)) {
+            (Some(above), Some(below)) => above.saturating_add(below).saturating_sub(hist.total()),
+            (Some(one), None) | (None, Some(one)) => one,
+            (None, None) => hist.total(),
+        };
+        return Ok(Some((estimate, hist.total())));
     }
     Ok(None)
 }
@@ -433,14 +439,13 @@ fn range_leaf_histogram_estimate<R: TryRead>(
 const LOW_CARDINALITY_EXACT_THRESHOLD: u64 = 256;
 
 /// Exact owner-occurrence count for a range predicate: the sum of the value
-/// dictionary's refcounts over matching values.
+/// dictionary's refcounts over values satisfying every bound.
 fn exact_low_cardinality_range_count<R: TryRead>(
     snap: &R,
     tenant: rushdb_types::ids::TenantId,
     pid: u64,
     ty: LogicalType,
-    op: RangeOp,
-    bound: &RangeBound,
+    bounds: &[(RangeOp, RangeBound, Vec<u8>)],
 ) -> Result<u64, QueryError> {
     let tag = rushdb_types::encoding::logical_tag(ty);
     let mut total = 0u64;
@@ -460,7 +465,10 @@ fn exact_low_cardinality_range_count<R: TryRead>(
         let Ok(scalar) = rushdb_types::encoding::decode_order_preserving(ty, payload) else {
             continue;
         };
-        if bound.matches(&scalar, op) {
+        if bounds
+            .iter()
+            .all(|(op, bound, _)| bound.matches(&scalar, *op))
+        {
             total = total.saturating_add(count);
         }
     }
@@ -473,11 +481,10 @@ fn range_leaf_estimate<R: TryRead>(
     snap: &R,
     tenant: rushdb_types::ids::TenantId,
     name: &str,
-    op: RangeOp,
-    bound: &Json,
+    bounds: &[(RangeOp, &Json)],
 ) -> Result<Option<u64>, QueryError> {
     Ok(Some(
-        range_leaf_histogram_estimate(snap, tenant, name, op, bound)?
+        range_leaf_histogram_estimate(snap, tenant, name, bounds)?
             .map_or(u64::MAX, |(estimate, _total)| estimate),
     ))
 }
@@ -504,19 +511,13 @@ pub fn explain_range_selectivity<R: TryRead>(
 ) -> Result<Option<f64>, QueryError> {
     let mut leaves = Vec::new();
     collect_leaves(where_, &mut leaves);
+    let (mut leaves, closed) = ranges::merge_closed(leaves);
+    leaves.extend(closed.iter());
     for leaf in leaves {
-        let Expr::Field(pred) = leaf else {
+        let Some((name, bounds)) = ranges::range_bounds(leaf) else {
             continue;
         };
-        let (name, op, bound) = match pred {
-            FieldPred::Gt(name, bound) => (name, RangeOp::Gt, bound),
-            FieldPred::Gte(name, bound) => (name, RangeOp::Gte, bound),
-            FieldPred::Lt(name, bound) => (name, RangeOp::Lt, bound),
-            FieldPred::Lte(name, bound) => (name, RangeOp::Lte, bound),
-            _ => continue,
-        };
-        if let Some((estimate, total)) =
-            range_leaf_histogram_estimate(snap, tenant, name, op, bound)?
+        if let Some((estimate, total)) = range_leaf_histogram_estimate(snap, tenant, name, &bounds)?
         {
             if total > 0 {
                 return Ok(Some((estimate as f64 / total as f64).clamp(0.0, 1.0)));
@@ -595,6 +596,11 @@ fn leaf_owners<R: TryRead + Sync>(
     scope: &LeafScope<'_>,
 ) -> Result<Option<OwnerSet>, QueryError> {
     let (labels, owner_limit) = (scope.labels, scope.owner_limit);
+    if let Expr::And(bounds) = expr {
+        if ranges::is_closed(expr) && closed_range_by_bound(snap, tenant, expr, labels)? {
+            return range_by_bound(snap, tenant, bounds, scope);
+        }
+    }
     if let Some(owners) = crate::index_access::leaf_owners(snap, tenant, expr, labels, owner_limit)?
     {
         return Ok(Some(owners));
@@ -628,20 +634,51 @@ fn leaf_owners<R: TryRead + Sync>(
         Expr::Field(FieldPred::Within(name, region)) => {
             owners_within(snap, tenant, name, region, scope)
         }
-        Expr::Field(FieldPred::Gt(name, bound)) => {
-            owners_with_range(snap, tenant, name, RangeOp::Gt, bound, scope)
-        }
-        Expr::Field(FieldPred::Gte(name, bound)) => {
-            owners_with_range(snap, tenant, name, RangeOp::Gte, bound, scope)
-        }
-        Expr::Field(FieldPred::Lt(name, bound)) => {
-            owners_with_range(snap, tenant, name, RangeOp::Lt, bound, scope)
-        }
-        Expr::Field(FieldPred::Lte(name, bound)) => {
-            owners_with_range(snap, tenant, name, RangeOp::Lte, bound, scope)
-        }
-        _ => Ok(None),
+        _ => match ranges::range_bounds(expr) {
+            Some((name, bounds)) => owners_with_range(snap, tenant, name, &bounds, scope),
+            None => Ok(None),
+        },
     }
+}
+
+/// Whether a closed range must be answered bound by bound: some owner in
+/// scope may hold the property as an array, where one value inside the range
+/// is not the same as each bound matching some value.
+fn closed_range_by_bound<R: TryRead>(
+    snap: &R,
+    tenant: rushdb_types::ids::TenantId,
+    expr: &Expr,
+    labels: &[String],
+) -> Result<bool, QueryError> {
+    match ranges::range_bounds(expr) {
+        Some((name, _)) => ranges::arrays_in_scope(snap, tenant, name, labels),
+        None => Ok(false),
+    }
+}
+
+/// A closed range's owners as the intersection of its bounds' owners, each
+/// bound checked on the owners the earlier ones left.
+fn range_by_bound<R: TryRead + Sync>(
+    snap: &R,
+    tenant: rushdb_types::ids::TenantId,
+    bounds: &[Expr],
+    scope: &LeafScope<'_>,
+) -> Result<Option<OwnerSet>, QueryError> {
+    let mut acc: Option<OwnerSet> = None;
+    for bound in bounds {
+        let narrowed = LeafScope {
+            candidates: acc.as_ref().or(scope.candidates),
+            ..*scope
+        };
+        let Some(owners) = leaf_owners(snap, tenant, bound, &narrowed)? else {
+            return Ok(None);
+        };
+        acc = Some(match acc {
+            None => owners,
+            Some(prev) => prev & owners,
+        });
+    }
+    Ok(acc)
 }
 
 /// Leaf resolving through the record-id index (`$id`).
@@ -697,14 +734,14 @@ pub(super) struct LeafScope<'a> {
     pub(super) is_cancelled: &'a dyn Fn() -> bool,
 }
 
-/// Owner ordinals whose value satisfies a range predicate. String and boolean
-/// properties never satisfy `numeric_cmp_any`, so they contribute nothing.
+/// Owner ordinals holding a value that satisfies every bound of a range
+/// predicate. Types without an order contribute nothing, nor does a type
+/// some bound names no value of.
 fn owners_with_range<R: TryRead + Sync>(
     snap: &R,
     tenant: rushdb_types::ids::TenantId,
     name: &str,
-    op: RangeOp,
-    bound: &Json,
+    bounds: &[(RangeOp, &Json)],
     scope: &LeafScope<'_>,
 ) -> Result<Option<OwnerSet>, QueryError> {
     let norm = normalize(name);
@@ -716,7 +753,11 @@ fn owners_with_range<R: TryRead + Sync>(
     };
     let mut owners = OwnerSet::new();
     for ty in LogicalType::ALL.into_iter().filter(|ty| ty.rangeable()) {
-        let Some(range_bound) = RangeBound::of(ty, bound) else {
+        let Some(typed) = bounds
+            .iter()
+            .map(|&(op, bound)| RangeBound::of(ty, bound).map(|bound| (op, bound)))
+            .collect::<Option<Vec<_>>>()
+        else {
             continue;
         };
         let Some(pid) = property_id(snap, tenant, fid, ty)? else {
@@ -725,7 +766,7 @@ fn owners_with_range<R: TryRead + Sync>(
         let keep = |occ: &access::Occurrence| {
             matches!(occ.value, rushdb_types::occurrence::OccurrenceValue::Stored { ty: stored } if stored == ty)
                 && rushdb_types::encoding::decode_order_preserving(ty, &occ.payload)
-                    .is_ok_and(|scalar| range_bound.matches(&scalar, op))
+                    .is_ok_and(|scalar| typed.iter().all(|(op, bound)| bound.matches(&scalar, *op)))
         };
         if !owners_matching(snap, tenant, pid, scope, &mut owners, &keep)? {
             return Ok(None);
@@ -740,6 +781,13 @@ pub(super) enum RangeOp {
     Gte,
     Lt,
     Lte,
+}
+
+impl RangeOp {
+    /// Whether the operator bounds values from below (`Gt`/`Gte`).
+    pub(super) fn lower(self) -> bool {
+        matches!(self, Self::Gt | Self::Gte)
+    }
 }
 
 /// Round a float range bound to an integer threshold without leaving the i64
