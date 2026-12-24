@@ -70,14 +70,20 @@ fn tenant(records: u64) -> Lmpg {
     lmpg
 }
 
-/// Median milliseconds and mean matches of `QUERIES` 1% ranges on `property`.
+/// Median milliseconds and mean matches of `QUERIES` 1% ranges on `property`,
+/// drawn from `seed`.
 #[expect(
     clippy::cast_precision_loss,
     reason = "match counts and durations are reported approximately"
 )]
-fn latency(lmpg: &Lmpg, records: u64, property: &str, force_scan: bool) -> (f64, f64) {
+fn latency(
+    lmpg: &Lmpg,
+    records: u64,
+    property: &str,
+    force_scan: bool,
+    mut seed: u64,
+) -> (f64, f64) {
     let width = records / 100;
-    let mut seed = 0x2545_F491_4F6C_DD1D_u64;
     let mut times = Vec::with_capacity(QUERIES);
     let mut matched = 0usize;
     for _ in 0..QUERIES {
@@ -108,9 +114,11 @@ fn closed_range_latency() {
         ("no index", "plain", false),
         ("forced scan", "indexed", true),
     ] {
-        // One untimed round first, so every case starts warm.
-        latency(&lmpg, records, property, force_scan);
-        let (p50, matched) = latency(&lmpg, records, property, force_scan);
+        // One untimed round first, so every case starts warm, on other ranges
+        // than the timed round: a repeated range is answered from the
+        // resident owner sets.
+        latency(&lmpg, records, property, force_scan, 0x9E37_79B9_7F4A_7C15);
+        let (p50, matched) = latency(&lmpg, records, property, force_scan, 0x2545_F491_4F6C_DD1D);
         println!("{records} records, {name}: p50 {p50:.2} ms, {matched:.0} matches");
     }
 }
